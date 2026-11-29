@@ -1,0 +1,11 @@
+var lib = "C:/Users/41482/Desktop/总Impor文件/ImporWorkAI/Impor 5.2.0/bindings/native/impor_native.dll"
+print("im_version =", ffi_call(lib, "im_version", [], "int", []))
+var rc = ffi_call(lib, "im_clip_set", ["Impor A 档剪贴板测试"], "int", ["cstr"])
+print("im_clip_set =", rc)
+var buf = ffi_alloc(1024)
+var n = ffi_call(lib, "im_clip_get", [buf, 1024], "int", ["addr", "int"])
+print("im_clip_get 字节数 =", n)
+if n > 0
+    print("读回内容 =", ffi_read_str(buf))
+var shot = ffi_call(lib, "im_screenshot", ["C:/Users/41482/AppData/Local/Temp/ffi_s/shot.bmp"], "int", ["cstr"])
+print("im_screenshot =", shot)

@@ -1,4 +1,4 @@
-# 版本：v5.6.0（与仓库根 VERSION 同步；release-check 读本行作为自举编译器版本）
+# 版本：v5.14.0（与仓库根 VERSION 同步；release-check 读本行作为自举编译器版本）
 # imporc.impor —— Impor (I++) 自举种子编译器（v2.14 阶段二）
 # 用 Impor 语言写的编译器：词法扫描 + 递归下降表达式解析 + C 转译。
 # 由 imporc（C 编译器）编译本文件，得到第一个"Impor 编译器编译出的 Impor 编译器"，
@@ -21,6 +21,8 @@ var glocals = "" # 当前函数的局部变量表（| 分隔）
 var gindstack = "0|" # 缩进栈（| 分隔的数字）
 var g_swinds = "" # switch 缩进栈（支持嵌套 switch）
 var gprev_nl = true # 上次扫描后是否跨行（行首缩进判定）
+var gline_cpos = 0 # mi_line_at 单调缓存：已扫描到的字符位置
+var gline_cline = 1 # mi_line_at 单调缓存：该位置对应的行号
 var gfail = false # 编译失败标志
 var gded_pending = false # 多级缩进减少时，待补发的 DED
 var gded_target = 0 # DED 补发到哪一层缩进为止
@@ -2327,13 +2329,20 @@ def mi_split_import(rest)
     return mod2 + "|" + alias2
 
 def mi_line_at(pos)
+    # 单调缓存：pos 不小于缓存位置时从缓存继续，摊还 O(1)；回退则从头扫描。
+    var n = len(gsrc)
     var i = 0
     var line = 1
-    var n = len(gsrc)
+    if pos >= gline_cpos
+        set i = gline_cpos
+        set line = gline_cline
     while i < pos and i < n
         if strcut(gsrc, i, i + 1) == "\n"
             set line = line + 1
         set i = i + 1
+    if i > gline_cpos
+        set gline_cpos = i
+        set gline_cline = line
     return line
 
 def mi_src_line(no)
@@ -2604,7 +2613,7 @@ var goutname = "out2.exe"
 if len(gt2) > 0
     set gmode = gt2
     if gmode == "version" or gmode == "--version"
-        print("imporc (Impor 自举编译器) v5.6.0 · 子集模式")
+        print("imporc (Impor 自举编译器) v5.14.0 · 子集模式")
         exit(0)
     if gmode == "" or gmode == "help" or gmode == "--help"
         print("用法：imporc [run|build] <脚本> [-o 输出]  或  imporc version")
@@ -2661,6 +2670,8 @@ if strfind(src, "important") == 0
 # patch8b：花括号写法先归一化成缩进写法（纯缩进文件原样返回）
 set src = mi_brace_to_indent(src)
 set gsrc = src
+set gline_cpos = 0
+set gline_cline = 1
 
 set gpos = 0
 set gprev_nl = true

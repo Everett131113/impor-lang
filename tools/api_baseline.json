@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "version": "5.6.0",
+  "version": "5.14.0",
   "obligation": "冻结公开面；半年内不删除、不改义。变更必须修改本文件并提交 docs/rfc/NNNN-*.md。",
   "keywords": [
     "abstract",
@@ -232,7 +232,9 @@
     "lsp",
     "mem",
     "migrate-cn",
+    "native",
     "new",
+    "opt",
     "pkg",
     "release-check",
     "reload",
@@ -245,12 +247,15 @@
     "sys-check",
     "teach",
     "test",
+    "vm",
     "wasm"
   ],
   "std_modules": [
     "algo",
     "atomic",
     "bench",
+    "browser",
+    "bytes",
     "cache",
     "channel",
     "cli",
@@ -262,17 +267,26 @@
     "encoding",
     "fs",
     "http",
+    "httpd",
+    "httpdbin",
     "image",
+    "ipc",
     "json",
     "log",
     "mathx",
+    "mem",
     "metrics",
+    "ncollections",
+    "netbin",
+    "nfs",
+    "nstr",
     "path",
     "pool",
     "process",
     "random",
     "regex",
     "semver",
+    "socket",
     "sort",
     "stats",
     "sync",
@@ -282,6 +296,7 @@
     "text",
     "thread",
     "time",
+    "ui",
     "units",
     "uuid",
     "validate"
@@ -320,5 +335,5 @@
     "E2007": "默认参数 / 变参写法不支持",
     "E2099": "其他语法错误"
   },
-  "rfc": "docs/rfc/0006-sci-and-builtins.md"
+  "rfc": "docs/rfc/0015-httpdbin-browser.md"
 }

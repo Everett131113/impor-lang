@@ -1,0 +1,136 @@
+// bindings/webview2/selftest.impor — WebView2 命名管道链路无人值守验收（纯 .impor）
+//
+// 做法：ShellExecuteW 拉起 impor_webview_host.exe（--pipe + --shot，2.5 秒后截图自退），
+// 再用 std.ipc 当客户端：收宿主 #log 与页面 postMessage，发一行 JS 回去。
+// 轮询一律带超时（ipc.poll(h, 200)），就绪段用 poll(h, 0) 排空，不写无超时的死循环。
+//
+// 跑法（仓库根）：python Impor.py run bindings/webview2/selftest.impor
+
+import std.ipc as ipc
+import std.json as json
+
+var ROOT = "C:\\Users\\41482\\Desktop\\总Impor文件\\ImporWorkAI\\Impor 5.2.0"
+var HERE = ROOT + "\\bindings\\webview2"
+var HOST = HERE + "\\impor_webview_host.exe"
+var SHOT = "C:\\TempShots\\_wv_selftest.png"
+var BUS = "impor_wv_selftest"
+
+var PASS = 0
+var FAIL = 0
+
+def ok(name, cond, detail) {
+    if cond {
+        set PASS = PASS + 1
+        print("  [PASS] " + name)
+    } else {
+        set FAIL = FAIL + 1
+        print("  [FAIL] " + name + "  " + to_str(detail))
+    }
+}
+
+// poll 失败时 FFI 的 -1 会被解释成 4294967295，不夹住就会把 while k<n 跑成死循环
+def _poll(h) {
+    var n = ipc.poll(h, 200)
+    if n >= 100000 {
+        set n = 0
+    }
+    return n
+}
+
+def main() {
+    print("== 启动 WebView2 宿主（管道 " + BUS + "）==")
+    if !fileexists(HOST) {
+        print("没找到宿主 exe，先跑 build.bat")
+        exit(2)
+    }
+
+    var par = "--html demo/index.html --title \"Impor selftest\" --w 900 --h 620 --pipe " + BUS + " --shot " + SHOT + " --shot-delay 2500"
+    var rc = ffi_call("C:/Windows/System32/shell32.dll", "ShellExecuteW",[0, "open", HOST, par, HERE, 1], "int",["int", "str", "str", "str", "str", "int"])
+    print("宿主启动 rc=" + to_str(rc) + "（> 32 表示成功）")
+
+    var h = ipc.open(BUS, 8000)
+    ok("连上宿主管道", h > 0, ipc.why())
+    if h <= 0 {
+        exit(1)
+    }
+
+    var logs = []
+    var msgs = []
+    var deadline = clock() + 6.0
+    while clock() < deadline and len(msgs) == 0 {
+        var n = _poll(h)
+        if n >= 1 {
+            var k = 0
+            while k < n {
+                var line = ipc.line(h)
+                if len(line) >= 4 and strstart(line, "#log") {
+                    arrappend(logs, line)
+                } else {
+                    arrappend(msgs, line)
+                }
+                set k = k + 1
+            }
+        }
+        if ipc.closed(h) {
+            break
+        }
+    }
+
+    ok("收到宿主 #log（管道有回写）", len(logs) > 0, strjoin(logs, " | "))
+    ok("收到页面 postMessage（双向通）", len(msgs) > 0, strjoin(msgs, " | "))
+
+    var obj = nil
+    if len(msgs) > 0 {
+        set obj = json.try_parse(msgs[0])
+        if obj != nil and type_of(obj) == "str" {
+            set obj = json.try_parse(obj)
+        }
+    }
+    ok("页面消息是合法 JSON", obj != nil and type_of(obj) == "dict", to_str(msgs))
+
+    var wr = ipc.write_line(h, "imporLog('selftest ping')")
+    ok("Impor → 页面 写入 JS", wr > 0, "ret=" + to_str(wr))
+
+    // 等宿主回执行结果；只认带 exec error 的 #log，轮询带超时
+    var saw_err = false
+    var watch = clock() + 3.0
+    while clock() < watch {
+        var m = _poll(h)
+        if m >= 1 {
+            var k = 0
+            while k < m {
+                var line = ipc.line(h)
+                if strfind(line, "exec error") >= 0 {
+                    set saw_err = true
+                }
+                set k = k + 1
+            }
+        }
+        if ipc.closed(h) {
+            break
+        }
+    }
+    ok("宿主没有报 JS 执行错误", !saw_err, "见宿主日志")
+
+    var shot_ok = false
+    var tries = 0
+    while tries < 40 {
+        if fileexists(SHOT) {
+            set shot_ok = true
+            break
+        }
+        sleep(0.2)
+        set tries = tries + 1
+    }
+    ok("截图落盘（WebView2 真的渲染了）", shot_ok, "size=" + to_str(fileexists(SHOT)))
+
+    ipc.close(h)
+
+    print("")
+    print("通过 " + to_str(PASS) + " / " + to_str(PASS + FAIL))
+    if FAIL > 0 {
+        exit(1)
+    }
+}
+
+main()

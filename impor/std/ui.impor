@@ -1,0 +1,294 @@
+// std/ui.impor — 用 Impor 操作页面 DOM（经命名管道，纯 Impor，v5.11.0）
+//
+// 这是什么：
+//   WebView2 宿主的管道收到的每一行都会被当作 JS 执行（ExecuteScriptAsync）。
+//   所以「DOM 绑定」不需要编译器给 WASM 加导入节 —— 我们用 Impor 生成 JS 文本发过去，
+//   页面上什么都不用装。这就是当前能做到的「最小 DOM 绑定」，且 100% 由 .impor 驱动。
+//
+// 用法（宿主侧先起好 --pipe <名字>）：
+//    import std.ui as ui
+//    var c = ui.connect("impor_ui_demo", 6000)
+//    ui.text(c, "#title", "你好，DOM")
+//    ui.on(c, "#btn", "click")
+//    var e = ui.poll_event(c, 2000)      // {"k":"ev","sel":"#btn","ev":"click"}
+//
+// 边界（照实写）：
+//   - 只能「写」不能「读」：ExecuteScriptAsync 不返回结果，取值请让页面把结果 postMessage 回来。
+//   - 页面必须允许 window.chrome.webview（WebView2 默认就允许），事件靠它回传。
+//   - 这是 WebView2 通道，不是浏览器/WASM 通道；将来 WASM 有了导入节可以复用同一套 API 形状。
+
+import std.ipc as ipc
+import std.json as json
+import std.json as js
+
+// 句柄有效性：绑定层是 1..64 的小整数；失败时 ffi 的 -1 会被解释成 4294967295，
+// 所以不能只写 c <= 0，必须这样判。
+def _ok(c) {
+    var h = int(c)
+    if h >= 1 {
+        if h <= 4096 {
+            return true
+        }
+    }
+    return false
+}
+
+// 对外暴露句柄有效性（demo/测试里判连接是否真的成功）
+export def valid(c) {
+    return _ok(c)
+}
+
+// 连宿主管道。
+// 两个坑（5.11.0 实测）：
+//  1) 只调一次 ipc.open —— 服务端实例数为 1，反复短超时重连会把实例占满，把自己锁死。
+//  2) 连上之后**不能立刻写** —— 宿主接受连接后还要建窗口/加载页面，那时它的读循环还没起来，
+//     同步 WriteFile 会一直阻塞。判据是：等它先吐第一行（#log pipe connected），说明已在读。
+//     等到的行不开读，留在缓冲里，交给 poll_event 处理（#log 会被跳过）。
+export def connect(name, timeout_ms) {
+    var t = int(timeout_ms)
+    var h = ipc.open(to_str(name), t)
+    if !_ok(h) {
+        return - 1
+    }
+    var deadline = clock() + t / 1000.0
+    while clock() < deadline {
+        var n = ipc.poll(int(h), 100)
+        if n >= 1 {
+            if n <= 100000 {
+                return h
+            }
+        }
+        if ipc.closed(int(h)) {
+            return - 1
+        }
+    }
+    return h
+}
+
+export def close(c) {
+    if _ok(c) {
+        ipc.close(int(c))
+    }
+    return 0
+}
+
+// ---------- 内部：字符串转义 ----------
+
+def _hex2(b) {
+    var d = "0123456789abcdef"
+    return d[int(b / 16) % 16] + d[b % 16]
+}
+
+// 把任意 Impor 字符串变成合法的 JS 字符串字面量（含引号）
+//   " -> \"   \ -> \\   换行/回车/制表 -> \n \r \t   其他控制字符 -> \u00XX
+def _q(s) {
+    var t = to_str(s)
+    var out = "\""
+    var i = 0
+    while i < len(t) {
+        var ch = t[i]
+        var cp = ord(ch)
+        if ch == "\\" {
+            out += "\\\\"
+        } elif ch == "\"" {
+            out += "\\\""
+        } elif cp == 10 {
+            out += "\\n"
+        } elif cp == 13 {
+            out += "\\r"
+        } elif cp == 9 {
+            out += "\\t"
+        } elif cp < 32 {
+            out += "\\u00" + _hex2(cp)
+        } else {
+            out += ch
+        }
+        set i = i + 1
+    }
+    out += "\""
+    return out
+}
+
+// 发一行 JS 给宿主（宿主按行读，一行必须是一条完整语句或一个 IIFE）
+def _send(c, code) {
+    if !_ok(c) {
+        return - 2
+    }
+    return ipc.write_line(int(c), code)
+}
+
+// 取元素的安全包装：找不到就什么都不做，不抛异常打断整段脚本
+def _with(sel, body) {
+    return "(function(){var e=document.querySelector(" + _q(sel) + ");if(!e){return null;}" + body + "})()"
+}
+
+// ---------- 基本写操作 ----------
+
+export def text(c, sel, value) {
+    return _send(c, _with(sel, "e.textContent=" + _q(value) + ";return 1;"))
+}
+
+// 写输入框的 .value（textContent 不会同步到表单控件的值）
+export def value(c, sel, value) {
+    return _send(c, _with(sel, "e.value=" + _q(value) + ";return 1;"))
+}
+
+export def html(c, sel, value) {
+    return _send(c, _with(sel, "e.innerHTML=" + _q(value) + ";return 1;"))
+}
+
+export def attr(c, sel, name, value) {
+    return _send(c, _with(sel, "e.setAttribute(" + _q(name) + "," + _q(value) + ");return 1;"))
+}
+
+export def add_class(c, sel, klass) {
+    return _send(c, _with(sel, "e.classList.add(" + _q(klass) + ");return 1;"))
+}
+
+export def remove_class(c, sel, klass) {
+    return _send(c, _with(sel, "e.classList.remove(" + _q(klass) + ");return 1;"))
+}
+
+// 切换一个类名（有就去掉，没有就加上）
+export def toggle_class(c, sel, klass) {
+    return _send(c, _with(sel, "e.classList.toggle(" + _q(klass) + ");return 1;"))
+}
+
+// 写 data-* 数据集（e.dataset[name] = value）
+export def dataset_set(c, sel, name, value) {
+    return _send(c, _with(sel, "e.dataset[" + _q(name) + "]=" + _q(value) + ";return 1;"))
+}
+
+// 勾选框 / 单选框置勾选态
+export def set_checked(c, sel, on) {
+    var flag = "false"
+    if on {
+        set flag = "true"
+    }
+    return _send(c, _with(sel, "e.checked=" + flag + ";return 1;"))
+}
+
+export def remove_attr(c, sel, name) {
+    return _send(c, _with(sel, "e.removeAttribute(" + _q(name) + ");return 1;"))
+}
+
+// 写 localStorage：value 先 JSON 序列化再存；读回用 browser.load。
+export def local_set(c, key, value) {
+    var payload = js.stringify(value)
+    return _send(c, "try{localStorage.setItem(" + _q(key) + "," + _q(payload) + ")}catch(e){}")
+}
+
+export def local_remove(c, key) {
+    return _send(c, "try{localStorage.removeItem(" + _q(key) + ")}catch(e){}")
+}
+
+export def css(c, sel, prop, value) {
+    return _send(c, _with(sel, "e.style.setProperty(" + _q(prop) + "," + _q(value) + ");return 1;"))
+}
+
+export def remove(c, sel) {
+    return _send(c, _with(sel, "e.parentNode&&e.parentNode.removeChild(e);return 1;"))
+}
+
+// 纯文本追加到某个容器末尾（比 html() 安全：不解释标签）
+export def append_text(c, sel, value) {
+    return _send(c, _with(sel, "var t=document.createTextNode(" + _q(value) + ");e.appendChild(t);return 1;"))
+}
+
+// 直接执行任意 JS（高级口子；返回值拿不到，要结果请让页面 postMessage 回来）
+export def eval_js(c, code) {
+    return _send(c, to_str(code))
+}
+
+// ---------- 事件 ----------
+
+// 给元素装监听：触发时把完整事件载荷回传到管道。
+// 载荷字段：k / sel / ev / value（输入框当前值）/ text（目标文本）/
+// checked（勾选态）/ data（data-* 数据集）。poll_event 原样返回这个字典。
+// 实现用 document 级事件委托（closest 匹配选择器）：注入到元素上的直连监听
+// 在 WebView2 里偶发不触发，委托模式和页面内联脚本走同一条已验证链路。
+export def on(c, sel, event) {
+    var p = []
+    arrappend(p, "(function(){document.addEventListener(" + _q(event) + ",function(ev){")
+    arrappend(p, "var t=(ev.target&&ev.target.closest)?ev.target.closest(" + _q(sel) + "):null;")
+    arrappend(p, "if(!t){return;}var d={};for(var k in t.dataset){d[k]=t.dataset[k];}")
+    arrappend(p, "window.chrome.webview.postMessage(JSON.stringify({k:'ev',sel:" + _q(sel) + ",ev:" + _q(event))
+    arrappend(p, ",v:(t.dataset&&t.dataset.i!=null?t.dataset.i:\"\"),")
+    arrappend(p, "value:(t.value!=null?t.value:\"\"),text:((t.textContent||\"\")+\"\").trim(),")
+    arrappend(p, "checked:!!t.checked,data:d}));});return 1;})()")
+    return _send(c, strjoin(p, ""))
+}
+
+// 等一个事件（最多 timeout_ms）。返回字典，超时返回 nil。会跳过宿主自己的 #log 行。
+export def poll_event(c, timeout_ms) {
+    if !_ok(c) {
+        return nil
+    }
+    var h = int(c)
+    var deadline = clock() + int(timeout_ms) / 1000.0
+    while clock() <= deadline {
+        var left = int((deadline - clock()) * 1000.0)
+        if left < 1 {
+            set left = 1
+        }
+        if left > 200 {
+            set left = 200
+        }
+        var n = ipc.poll(h, left)
+        var k = 0
+        # poll 失败时 ffi 的 -1 会变成 4294967295，直接把 k<n 变成死循环 —— 必须先夹住
+        if n >= 100000 {
+            set n = 0
+        }
+        while k < n {
+            var line = ipc.line(h)
+            set k = k + 1
+            if len(line) >= 4 {
+                if strcut(line, 0, 4) == "#log" {
+                    continue
+                }
+            }
+            var obj = json.try_parse(line)
+            # 宿主的两种写法都要认：直接对象，或"被再包一层引号的 JSON 字符串"
+            if obj != nil {
+                if type_of(obj) == "str" {
+                    set obj = json.try_parse(obj)
+                }
+            }
+            if obj != nil {
+                if type_of(obj) == "dict" {
+                    if json.get(obj, "k", "") == "ev" {
+                        return obj
+                    }
+                }
+            }
+        }
+        if ipc.closed(h) {
+            return nil
+        }
+    }
+    return nil
+}
+
+// ---------- 导出表 ----------
+export valid
+export connect
+export close
+export text
+export value
+export html
+export attr
+export add_class
+export remove_class
+export toggle_class
+export dataset_set
+export set_checked
+export remove_attr
+export css
+export remove
+export append_text
+export eval_js
+export local_set
+export local_remove
+export on
+export poll_event

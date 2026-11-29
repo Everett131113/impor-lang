@@ -1,0 +1,38 @@
+﻿Impor 编辑器（独立版）
+======================
+
+一、这是什么
+  一个自带 Python 运行时的 Impor 图形编辑器。不需要本机装 Python，
+  也不依赖桌面「总Impor文件」里的那一份代码，整个文件夹可以随便搬，
+  搬到 U 盘、另一台电脑也能双击打开。
+
+二、目录结构
+  Impor 编辑器.exe        启动器（双击它）
+  runtime\python311\      私有 Python 3.11.5（约 39 MB，只留编辑器用的部分）
+  app\                    本次打包的 Impor 代码快照（5.9.0）
+    Impor.py              命令行入口
+    impor\                语言本体（含 imporc.exe 与 tcc，C 后端可用）
+    launcher\impor_open.py 启动桥接：把拖进来的文件交给界面打开
+    examples\             示例脚本
+  launcher\ImporEditorLauncher.cs  启动器源码（改完可用重建脚本重编）
+  卸载 Impor 编辑器.bat   一键卸载
+
+三、怎么用
+  1. 双击桌面「Impor 编辑器 (独立版)」。
+  2. 把 .impor 文件拖到快捷方式 / exe 上，会用编辑器打开该文件。
+  3. 编辑器里 F5 运行、Ctrl+B 构建 exe、Ctrl+Shift+P 命令面板照旧。
+  4. 默认工作区沿用你原来的设置（%USERPROFILE%\.impor_studio.json），
+     想换项目就在编辑器里切换工作区，指向 D:\ImporWork\impor471 之类。
+
+四、怎么升级（每次 Impor 升版后）
+  在主工作树的 tools\standalone_editor\ 下运行：
+      powershell -ExecutionPolicy Bypass -File build_standalone_editor.ps1
+  它会按当前树里的代码和 VERSION 重新生成这个目录，并刷新快捷方式。
+
+五、怎么卸载
+  双击「卸载 Impor 编辑器.bat」即可。它只删本目录和桌面快捷方式，
+  不会动你的源码、%USERPROFILE%\.impor_studio.json 和 D:\编程软件\python3.11。
+
+六、说明
+  app\ 是快照：这里的 impor 代码不会跟着主工作树自动变，主树改了要重跑重建脚本。
+  编辑器内运行/测试/构建都用这份快照里的 impor，与外部 Python 无关。

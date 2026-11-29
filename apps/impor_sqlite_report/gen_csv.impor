@@ -1,0 +1,48 @@
+# apps/impor_sqlite_report/gen_csv.impor
+#
+# 生成销售明细 CSV（report.impor 的数据源）。
+# 用法（仓库根目录）：
+#   python Impor.py run apps/impor_sqlite_report/gen_csv.impor            # 默认 10 万行
+#   python Impor.py run apps/impor_sqlite_report/gen_csv.impor 1000      # 自定义行数
+#   python Impor.py run apps/impor_sqlite_report/gen_csv.impor 100000 apps/impor_sqlite_report/data/sales_100k.csv
+#
+# 与旧 gen_csv.py 对齐：固定种子、区域/类目按序号轮转；金额取到分（整数分币
+# 10.00..2000.00），两位小数零填充。分布与旧浮点 uniform 略有差异，仅作演示数据。
+
+import std.text as text
+
+var REGIONS = ["华东", "华北", "华南", "西南", "东北"]
+var CATS = ["硬件", "软件", "服务", "培训"]
+
+def main() {
+    var argv = args()
+    var rows = 100000
+    var out = "apps/impor_sqlite_report/data/sales_100k.csv"
+    if len(argv) > 0 {
+        rows = int(argv[0])
+    }
+    if len(argv) > 1 {
+        out = argv[1]
+    }
+
+    seed(20261119)
+
+    var lines = ["region,category,amount"]
+    var i = 0
+    while i < rows {
+        var region = REGIONS[i % len(REGIONS)]
+        var cat = CATS[div(i, len(REGIONS)) % len(CATS)]
+        # 金额：分币 1000..200000（10.00 .. 2000.00）
+        var cents = randi(1000, 200000)
+        var yuan = div(cents, 100)
+        var frac = cents % 100
+        var amount = to_str(yuan) + "." + text.pad_left(to_str(frac), 2, "0")
+        arrappend(lines, region + "," + cat + "," + amount)
+        i += 1
+    }
+
+    filewrite(out, strjoin(lines, "\n") + "\n")
+    print("rows " + to_str(rows) + " -> " + out)
+}
+
+main()

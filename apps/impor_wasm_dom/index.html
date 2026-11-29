@@ -1,0 +1,31 @@
+<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'><title>Impor WASM</title><style>
+body{margin:0;height:100vh;background:#0f1420;color:#e8eefc;font-family:'Segoe UI',sans-serif;display:flex;align-items:center;justify-content:center}
+.card{width:720px;background:#182035;border:1px solid #2a3a54;border-radius:14px;padding:28px 32px}
+h1{font-size:22px;margin:0 0 8px} p.sub{color:#93a3c0;font-size:13px;margin:0 0 20px}
+#out{font-size:20px;font-weight:600;color:#7dd3fc;border-left:3px solid #38bdf8;padding:10px 0 10px 14px;margin:18px 0;background:#101828}
+#st{font-size:12px;color:#86efac;font-family:Consolas,monospace}
+.badge{display:inline-block;font-size:11px;color:#c4b5fd;border:1px solid #7c3aed;border-radius:99px;padding:2px 10px;margin-bottom:14px}
+</style></head><body><div class='card'>
+<div class='badge'>WebAssembly · 纯 .impor 生成</div>
+<h1>WASM 导出 + DOM 绑定</h1>
+<p class='sub'>dom.wasm 由 emit.impor 亲手拼字节生成；它只有一条 import：env.dom_text。这行字下面就是被它改写的 DOM。</p>
+<div id='out'>（等 WASM 调用 dom_text…）</div>
+<div id='st'>加载中…</div>
+</div><script>
+// glue.js — 由 apps/impor_wasm_dom/emit.impor 生成，别手改
+// WASM 不认识 DOM，所以 env.dom_text 由浏览器这边的 JS 实现
+const B64 = 'AGFzbQEAAAABCgJgAn9/AGAAAX8CEAEDZW52CGRvbV90ZXh0AAADAgEBBQMBAAEHEAIGbWVtb3J5AgADcnVuAAEKDAEKAEEAQTQQAEEBCws6AQBBAAs06L+Z5LiA6KGM5pivIFdBU00g5qih5Z2X6YCa6L+HIGltcG9ydCDlhpnov5sgRE9NIOeahA==';
+let inst = null;
+const wasmBytes = Uint8Array.from(atob(B64), (c) => c.charCodeAt(0));
+const env = { dom_text: (ptr, len) => {
+  const mem = new Uint8Array(inst.exports.memory.buffer, ptr, len);
+  document.getElementById('out').textContent = new TextDecoder().decode(mem);
+} };
+const mod = new WebAssembly.Module(wasmBytes);
+inst = new WebAssembly.Instance(mod, { env: env });
+const rc = inst.exports.run();
+document.getElementById('st').textContent =
+  'run() 返回 ' + rc + '，WASM 内存第 0 字节 = 0x' +
+  (new Uint8Array(inst.exports.memory.buffer)[0] | 0).toString(16) +
+  '（就是那行字的第一个字母）';
+</script></body></html>

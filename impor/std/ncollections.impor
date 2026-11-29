@@ -1,0 +1,168 @@
+// std/ncollections.impor — native64 可用的纯 Impor 集合工具
+// 仅使用 native64 支持的特性：list/append、for-in、while、标量比较与算术。
+// 不使用函数参数（高阶函数）、type_of、arrappend 等 native64 不支持的能力，
+// 因此可被零工具链纯机器码后端编译。
+
+// 反转列表（不修改原列表）
+def n_reverse(lst) {
+    var out = []
+    var i = len(lst) - 1
+    while i >= 0 {
+        out.append(lst[i])
+        i -= 1
+    }
+    return out
+}
+
+// 是否包含某值
+def n_contains(lst, x) {
+    for v in lst {
+        if v == x {
+            return true
+        }
+    }
+    return false
+}
+
+// 统计某值出现次数
+def n_count(lst, x) {
+    var c = 0
+    for v in lst {
+        if v == x {
+            c += 1
+        }
+    }
+    return c
+}
+
+// 按值查找下标，找不到返回 -1
+def n_index_of(lst, x) {
+    var i = 0
+    while i < len(lst) {
+        if lst[i] == x {
+            return i
+        }
+        i += 1
+    }
+    return - 1
+}
+
+// 去重（保留首次出现顺序）
+def n_uniq(lst) {
+    var out = []
+    for v in lst {
+        if not n_contains(out, v) {
+            out.append(v)
+        }
+    }
+    return out
+}
+
+// 首元素，空列表返回 0
+def n_first(lst) {
+    if len(lst) == 0 {
+        return 0
+    }
+    return lst[0]
+}
+
+// 尾元素，空列表返回 0
+def n_last(lst) {
+    if len(lst) == 0 {
+        return 0
+    }
+    return lst[len(lst) - 1]
+}
+
+// 取前 n 个元素
+def n_take(lst, n) {
+    var out = []
+    var i = 0
+    while i < len(lst) {
+        if i >= n {
+            set i = len(lst)
+        } else {
+            out.append(lst[i])
+            i += 1
+        }
+    }
+    return out
+}
+
+// 跳过前 n 个元素
+def n_drop(lst, n) {
+    var out = []
+    var i = n
+    while i < len(lst) {
+        out.append(lst[i])
+        i += 1
+    }
+    return out
+}
+
+// 求和（空列表为 0）
+def n_sum(lst) {
+    var s = 0
+    for v in lst {
+        s += v
+    }
+    return s
+}
+
+// 最小值（空列表返回 0）
+def n_min(lst) {
+    if len(lst) == 0 {
+        return 0
+    }
+    var m = lst[0]
+    var i = 1
+    while i < len(lst) {
+        if lst[i] < m {
+            set m = lst[i]
+        }
+        i += 1
+    }
+    return m
+}
+
+// 最大值（空列表返回 0）
+def n_max(lst) {
+    if len(lst) == 0 {
+        return 0
+    }
+    var m = lst[0]
+    var i = 1
+    while i < len(lst) {
+        if lst[i] > m {
+            set m = lst[i]
+        }
+        i += 1
+    }
+    return m
+}
+
+// 拼接两个列表（不改原列表）
+def n_concat(a, b) {
+    var out = []
+    for v in a {
+        out.append(v)
+    }
+    for v in b {
+        out.append(v)
+    }
+    return out
+}
+
+export n_reverse
+export n_contains
+export n_count
+export n_index_of
+export n_uniq
+export n_first
+export n_last
+export n_take
+export n_drop
+export n_sum
+export n_min
+export n_max
+export n_concat

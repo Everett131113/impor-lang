@@ -26,6 +26,8 @@ import std.channel as channel
 import std.pool as pool
 import std.sync as sync
 import std.image as image
+import std.bytes as bytes
+import std.ui as ui
 
 export text
 export mathx
@@ -47,3 +49,5 @@ export channel
 export pool
 export sync
 export image
+export bytes
+export ui

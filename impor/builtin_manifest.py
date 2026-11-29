@@ -36,6 +36,8 @@ RUNTIME_BUILTINS = frozenset({
     "cond_new", "cond_wait", "cond_wait_ms", "cond_notify", "cond_notify_all",
     "atomic_new", "atomic_load", "atomic_store", "atomic_add", "atomic_sub",
     "atomic_exchange", "atomic_cas",
+    # 5.15：子进程句柄（解释器走 subprocess，C 后端走 CreateProcessW + 句柄表）
+    "proc_spawn", "proc_wait", "proc_kill",
     # 4.5：码点转换（解释器与 C 运行时同一口径，按 Unicode 码点而非字节）
     "ord", "chr",
     # 5.2：字符串/数组/数值/函数式补充
@@ -53,7 +55,7 @@ INTERPRETER_ONLY_BUILTINS = frozenset({
     "autogc", "ffi_alloc", "ffi_alloc_str", "ffi_buffer_size",
     "ffi_buffers", "ffi_read_f64", "ffi_read_i64",
     "ffi_read_str", "ffi_read_str_at", "ffi_write_f64", "ffi_write_i64", "ffi_write_str",
-    "filesize", "filewritebytes", "gc", "mem", "memstats",
+    "filesize", "filewritebytes", "gc", "mem", "memstats", "mem_get8",
     "regex_find", "regex_replace", "reload", "run_tasks",
     "system", "task_status",
 })

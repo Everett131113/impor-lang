@@ -77,13 +77,14 @@ def _section_header(name, vsize, rva, raw_size, raw_ptr, flags):
                            vsize, rva, raw_size, raw_ptr, 0, 0, 0, 0, flags)
 
 
-def link_exe(asm, strings, imports, entry_symbol):
+def link_exe(asm, strings, imports, entry_symbol, data=None, return_symbols=False):
     """组装 PE 字节。
 
     asm: 已构造好的 x64asm.Asm（无需先 finish，本函数统一处理）
     strings: {符号: bytes} 字符串字面量
     imports: {dll名: [函数名, ...]}
     entry_symbol: 入口标签（asm 内）
+    data: 可选 {符号: bytes}，组装为可写 .data 段（符号可经 RIP 相对寻址）
     """
     # 1) 先解析内部标签，得到含外部占位（仍为0）的代码
     code = bytearray(asm.finish())
@@ -98,9 +99,9 @@ def link_exe(asm, strings, imports, entry_symbol):
     symbol_rva = {}
 
     # 3.1 字符串字面量（2 字节对齐）
-    for sym, data in strings.items():
+    for sym, content in strings.items():
         rd.align(2)
-        off = rd.add(data)
+        off = rd.add(content)
         symbol_rva[sym] = rdata_rva + off
 
     # 3.2 IMAGE_IMPORT_BY_NAME（每个函数一个）
@@ -153,6 +154,22 @@ def link_exe(asm, strings, imports, entry_symbol):
     rdata_raw = _align(len(rd.buf), FILE_ALIGN)
     rdata_mem = _align(len(rd.buf), SECTION_ALIGN)
 
+    # 3.7 可写 .data 段（GC 全局状态等），符号并入 symbol_rva 供 RIP 寻址
+    has_data = bool(data)
+    if has_data:
+        data_rva = rdata_rva + rdata_mem
+        dbuild = _RData()
+        for sym, content in data.items():
+            dbuild.align(8)
+            off = dbuild.add(content)
+            symbol_rva[sym] = data_rva + off
+        data_content = bytes(dbuild.buf)
+        data_raw = _align(len(data_content), FILE_ALIGN)
+        data_mem = _align(len(data_content), SECTION_ALIGN)
+    else:
+        data_rva = data_raw = data_mem = 0
+        data_content = b""
+
     # 4) 回填外部 fixup（IAT 与字符串），RIP 相对
     for at, target, length, start in asm.extern_fixups():
         if target not in symbol_rva:
@@ -167,10 +184,11 @@ def link_exe(asm, strings, imports, entry_symbol):
     entry_rva = TEXT_RVA + asm.labels[entry_symbol]
 
     # 6) 组装头部
-    num_sections = 2
+    num_sections = 3 if has_data else 2
     opt_size = 240
     headers_size = _align(64 + 4 + 20 + opt_size + num_sections * 40, FILE_ALIGN)
-    size_of_image = rdata_rva + rdata_mem
+    size_of_image = (data_rva + data_mem) if has_data \
+        else (rdata_rva + rdata_mem)
 
     data_dir = [(0, 0)] * 16
     data_dir[1] = (iid_rva, iid_size)          # Import
@@ -190,7 +208,13 @@ def link_exe(asm, strings, imports, entry_symbol):
                                SCN_CNT_CODE | SCN_MEM_EXEC | SCN_MEM_READ)
     headers += _section_header(".rdata", rdata_mem, rdata_rva, rdata_raw,
                                headers_size + text_raw,
-                               SCN_CNT_INIT | SCN_MEM_READ)
+                               # 5.10.0 加 WRITE：strcut 需在静态字符串的码点缓存槽写表指针
+                               SCN_CNT_INIT | SCN_MEM_READ | SCN_MEM_WRITE)
+    if has_data:
+        headers += _section_header(
+            ".data", data_mem, data_rva, data_raw,
+            headers_size + text_raw + rdata_raw,
+            SCN_CNT_INIT | SCN_MEM_READ | SCN_MEM_WRITE)
     headers = bytes(headers)
     if len(headers) < headers_size:
         headers += bytes(headers_size - len(headers))
@@ -198,6 +222,10 @@ def link_exe(asm, strings, imports, entry_symbol):
     out = bytearray(headers)
     out += bytes(code) + bytes(text_raw - len(code))
     out += bytes(rd.buf) + bytes(rdata_raw - len(rd.buf))
+    if has_data:
+        out += data_content + bytes(data_raw - len(data_content))
+    if return_symbols:
+        return bytes(out), symbol_rva
     return bytes(out)
 
 

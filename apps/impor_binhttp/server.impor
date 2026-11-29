@@ -1,0 +1,143 @@
+# apps/impor_binhttp/server.impor — 真·二进制 HTTP 服务（纯 .impor，v5.12.0）
+#
+# 跑法：
+#   python Impor.py run apps/impor_binhttp/server.impor
+# 然后浏览器打开 http://127.0.0.1:18100/   或在 PowerShell 里 curl。
+#
+# 与 std/httpd 的区别：
+#   std/httpd 走 bindings/socket（cstr），只能发 UTF-8 文本；
+#   这里走 std/netbin（winsock send + 内存地址），Content-Length 是真实字节数，PNG/二进制原样发出。
+
+import std.netbin as net
+import std.mem as mem
+
+var PORT = 18100
+var ROOT = "C:/Users/41482/Desktop/总Impor文件/ImporWorkAI/Impor 5.2.0/apps/impor_binhttp/public"
+var TMPREQ = "C:/TempShots/_impor_req.txt"
+var CRLF = chr(13) + chr(10)
+
+// 从请求首行取路径：GET /xxx HTTP/1.1
+def path_of(req) {
+    var sp = 0
+    var i = 0
+    while i < len(req) {
+        if req[i] == " " {
+            set sp = i
+            set i = len(req)
+        } else {
+            set i = i + 1
+        }
+    }
+    var e = sp + 1
+    var j = sp + 1
+    while j < len(req) {
+        if req[j] == " " {
+            set e = j
+            set j = len(req)
+        } else {
+            set j = j + 1
+        }
+    }
+    if e <= sp + 1 {
+        return "/"
+    }
+    return strcut(req, sp + 1, e)
+}
+
+def html_page() {
+    return "<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'><title>Impor 真·二进制</title>" + "<style>body{margin:0;padding:26px 30px;background:#0e1220;color:#e8ecf5;font-family:Segoe UI,Microsoft YaHei,sans-serif}" + "h1{font-size:26px;color:#8ab4ff;margin:0 0 8px}.k{font-size:13px;color:#8b94a8;margin:0 0 18px}" + "img{border:1px solid #24304d;border-radius:10px;max-width:100%}" + "p{font-size:13px;line-height:1.9;color:#a9b6d0}</style></head><body>" + "<h1>Impor 正在发真二进制</h1>" + "<p class='k'>这张图不是 base64，也不是 data URI：Content-Length 是真实字节数，字节由 winsock send 原样发出。</p>" + "<img src='/shot.png' alt='png'>" + "<p>/shot.png —— PNG 原始字节<br>/bytes.bin —— 256 个字节（0x00 到 0xFF，含 NUL）</p>" + "</body></html>"
+}
+
+def send_code(c, code, reason, ctype, body) {
+    var n = len(body)
+    var head = "HTTP/1.1 " + to_str(code) + " " + reason + CRLF
+    set head = head + "Content-Type: " + ctype + CRLF
+    set head = head + "Content-Length: " + to_str(n) + CRLF
+    set head = head + "Connection: close" + CRLF + CRLF
+    net.send_text(c, head)
+    net.send_text(c, body)
+    return n
+}
+
+def handle(c) {
+    var wait = 0
+    while wait < 6 {
+        var got = net.recv_to_file(c, TMPREQ, 4096)
+        if got > 0 {
+            set wait = 99
+        } else {
+            sleep(0.05)
+            set wait = wait + 1
+        }
+    }
+    var req = fileread(TMPREQ)
+    if len(req) == 0 {
+        net.close_sock(c)
+        return 0
+    }
+    var p = path_of(req)
+    print("REQ " + p)
+
+    if p == "/" or p == "/index.html" {
+        send_code(c, 200, "OK", "text/html; charset=utf-8", html_page())
+    } elif p == "/shot.png" {
+        var f = ROOT + "/shot.png"
+        var size = net.file_size(f)
+        if size <= 0 {
+            send_code(c, 404, "Not Found", "text/plain", "no file")
+        } else {
+            var head = "HTTP/1.1 200 OK" + CRLF
+            set head = head + "Content-Type: image/png" + CRLF
+            set head = head + "Content-Length: " + to_str(size) + CRLF
+            set head = head + "Connection: close" + CRLF + CRLF
+            net.send_text(c, head)
+            var sent = net.send_file(c, f)
+            print("  PNG " + to_str(size) + " 字节，实际发出 " + to_str(sent))
+        }
+    } elif p == "/bytes.bin" {
+        var all = []
+        var k = 0
+        while k < 256 {
+            set all = all + [k]
+            set k = k + 1
+        }
+        var a = mem.alloc(512)
+        mem.put_bytes(a, all)
+        var head = "HTTP/1.1 200 OK" + CRLF
+        set head = head + "Content-Type: application/octet-stream" + CRLF
+        set head = head + "Content-Length: 256" + CRLF
+        set head = head + "Connection: close" + CRLF + CRLF
+        net.send_text(c, head)
+        net.send_buf(c, a, 256)
+        print("  bytes.bin 发 256 字节（含 0x00）")
+    } else {
+        send_code(c, 404, "Not Found", "text/plain; charset=utf-8", "404")
+    }
+    net.close_sock(c)
+    return 1
+}
+
+print("=== Impor 真·二进制 HTTP ===")
+var wsa = net.startup()
+print("WSAStartup = " + to_str(wsa))
+var lfd = net.listen(PORT, 8)
+if lfd < 0 {
+    print("监听失败 " + to_str(lfd))
+    exit(1)
+}
+print("监听 http://127.0.0.1:" + to_str(PORT) + "/")
+
+var served = 0
+var running = true
+while running {
+    var c = net.accept(lfd)
+    if c > 0 {
+        set served = served + handle(c)
+    } else {
+        sleep(0.02)
+    }
+}
+net.close_sock(lfd)
+net.cleanup()
+print("共处理 " + to_str(served) + " 个请求")
+

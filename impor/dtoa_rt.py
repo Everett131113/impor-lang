@@ -61,17 +61,26 @@ def _align16(v):
 
 
 class Layout:
-    """计算 dtoa 帧内各对象相对 rbp 的（负）偏移。"""
+    """计算 dtoa 帧内各对象相对 rbp 的（负）偏移。
+
+    多精度原语从 rdi 开始向【高地址】写 N 个 u64（R[i] 在 rdi+i*8），
+    故每个数组的符号必须指向其【低地址】端。局部区从保存区边界 rbp-48
+    开始向下分配，确保任何数组的最高元素都不越过 rbp-48 进入保存区。
+    """
+
+    SAVE_BOUND = -48           # push rdi 之后的 rsp，局部区的最高边界
 
     def __init__(self):
+        self.cursor = self.SAVE_BOUND   # 下一个块的高地址边界
         self.off = 0
         self.syms = {}
 
     def take(self, name, size):
-        start = -(self.off + size)
+        low = self.cursor - size       # 块的低地址（数组起始/标量起始）
+        self.syms[name] = low
+        self.cursor = low
         self.off += size
-        self.syms[name] = start
-        return start
+        return low
 
     @property
     def frame_size(self):
@@ -464,8 +473,6 @@ class DtoaRt:
         a.mov_rr(R13, RAX)                 # f = mant
         a.mov_imm64(R14, -1074)
         a.label("__d_havefe")
-        # 【诊断】decompose 后 R13 → F
-        a.store(R13, rbp, self.d("F"))
         # 符号
         a.mov_rr(RAX, R12)
         a.shift_imm("shr", RAX, 63)
@@ -475,8 +482,7 @@ class DtoaRt:
         a.test_rr(R15, R15)
         a.jcc("je", "__d_notpow")
         a.mov_imm64(RCX, 1 << 52)
-        a.mov_rr(RAX, R13)
-        a.alu_rr("cmp", RAX, RCX)
+        a.alu_rr("cmp", R13, RCX)
         a.jcc("jne", "__d_notpow")
         a.mov_imm32(RAX, 1)
         a.label("__d_notpow")
@@ -513,17 +519,19 @@ class DtoaRt:
         a.label("__fp_lo")
         self._fp_ge(rbp, rsp, "A", R10)
         a.test_rr(R11, R11)
-        a.jcc("jne", "__fp_lo_keep")
+        a.jcc("jne", "__fp_lo_done")
         a.alu_ri("sub", R10, 1)
-        a.label("__fp_lo_keep")
+        a.jmp("__fp_lo")
+        a.label("__fp_lo_done")
         # while ge(p+1): p += 1
+        a.label("__fp_hi")
         a.mov_rr(R8, R10)
         a.alu_ri("add", R8, 1)
         self._fp_ge(rbp, rsp, "B", R8)
         a.test_rr(R11, R11)
         a.jcc("je", "__fp_done")
         a.mov_rr(R10, R8)
-        a.jmp("__fp_lo_keep")
+        a.jmp("__fp_hi")
         a.label("__fp_done")
         a.store(R10, rbp, self.d("P"))
 
@@ -572,19 +580,14 @@ class DtoaRt:
         a.label("__ini_en0")
         # e < 0, 普通
         self._mp1_reg(LBL_SET, "R", R13)
-        # 【诊断】set 后 R[0] → E
-        a.load(RAX, rbp, self.d("R")); a.store(RAX, rbp, self.d("E"))
         a.mov_imm64(RSI, 1)
         self._mp1_reg(LBL_SHL, "R", RSI)
-        # 【诊断】shl 后 R[0] → Q
-        a.load(RAX, rbp, self.d("R")); a.store(RAX, rbp, self.d("Q"))
         self._mp1_imm(LBL_SET, "S", 1)
         a.mov_rr(RSI, R14); a.neg(RSI); a.alu_ri("add", RSI, 1)
         self._mp1_reg(LBL_SHL, "S", RSI)
         self._mp1_imm(LBL_SET, "ML", 1)
         self._mp1_imm(LBL_SET, "MR", 1)
         a.label("__ini_done")
-        a.load(RAX, rbp, self.d("S")); a.store(RAX, rbp, self.d("EVEN"))  # EVEN: ini_done S[0]
 
         # ---- q = p+1 缩放（计数存 GECNT，mul10 会破坏 r9） ----
         a.load(R10, rbp, self.d("P"))
@@ -627,8 +630,6 @@ class DtoaRt:
         self._mp1(LBL_MUL10, "MR")
         a.mov_imm32(RAX, 0)
         a.store(RAX, rbp, self.d("D"))
-        # 【诊断】mul10 后、试商前 R[0] → Q
-        a.load(RAX, rbp, self.d("R")); a.store(RAX, rbp, self.d("Q"))
         # 试商 d = r//s
         a.label("__ml_div")
         self._mp2(LBL_CMP, "R", "S")
@@ -672,14 +673,6 @@ class DtoaRt:
         a.xor_rr(R11, R11); a.test_rr(RCX, RCX)
         a.setcc("jl", R11)
         a.label("__high_done")
-        # 【诊断】仅第一轮：试商后 R[0]→I，low→NDIG，high→GESAVE
-        a.load(RAX, rbp, self.d("K")); a.test_rr(RAX, RAX)
-        a.jcc("jne", "__diag_skip")
-        a.load(RAX, rbp, self.d("R")); a.store(RAX, rbp, self.d("I"))
-        a.store(R10, rbp, self.d("NDIG"))
-        a.store(R11, rbp, self.d("GESAVE"))
-        a.mov_imm32(RAX, 1); a.store(RAX, rbp, self.d("K"))
-        a.label("__diag_skip")
         # 都不满足：append d，继续
         a.mov_rr(RAX, R10); a.alu_rr("or", RAX, R11)
         a.test_rr(RAX, RAX); a.jcc("jne", "__ml_term")
@@ -901,28 +894,8 @@ class DtoaRt:
         a.alu_ri("sub", R9, 1); a.jmp("__s_emit_l")
 
         # ---- epilogue ----
-        a.label("__r_done")
-        # 【诊断】追加：NDIG(初始化后) GESAVE(mul10后) Q(试商后) I(ML) F(low) E(high)
-        self._putc_imm(35)
-        # 顺序：F(set后) E(shl后) Q(mul10后) I(试商后) NDIG(low) GESAVE(high)
-        for idx, slot_nm in enumerate(("F", "E", "Q", "I", "NDIG", "GESAVE")):
-            a.load(RAX, rbp, self.d(slot_nm))
-            a.test_rr(RAX, RAX); a.jcc("jne", "__dn%s_l" % idx)
-            self._putc_imm(48); a.jmp("__dn%s_end" % idx)
-            a.label("__dn%s_l" % idx)
-            a.xor_rr(R9, R9); a.mov_imm32(R8, 10)
-            a.label("__dn%s_dl" % idx)
-            a.xor_rr(RDX, RDX); a.udiv(R8)
-            a.alu_ri("add", RDX, 48); a.push(RDX); a.alu_ri("add", R9, 1)
-            a.test_rr(RAX, RAX); a.jcc("jne", "__dn%s_dl" % idx)
-            a.label("__dn%s_pe" % idx)
-            a.test_rr(R9, R9); a.jcc("je", "__dn%s_end" % idx)
-            a.pop(RAX); self._putc_reg(RAX)
-            a.alu_ri("sub", R9, 1); a.jmp("__dn%s_pe" % idx)
-            a.label("__dn%s_end" % idx)
-            if idx < 5:
-                self._putc_imm(44)
         a.label("__d_done")
+        a.label("__r_done")
         a.xor_rr(RAX, RAX)
         a.store_byte(RAX, RBX, 0)
         a.mov_rr(RAX, RBX)

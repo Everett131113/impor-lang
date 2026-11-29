@@ -1,0 +1,1141 @@
+// selfhost/interp/impor_interp.impor
+// —— 自举第一步：解释器核心改用 .impor 实现 ——
+//
+// 这一版把「词法切分 / 缩进语法 / 求值」全部搬进本文件，不再调用 Python 侧解析器。
+//
+// 设计取舍（先跑通再扩语义）：
+//   1) 行式缩进语法：块用缩进表达，行尾冒号可有可无（两种写法都吃）；
+//   2) AST 用 list 表示：["bin","+",a,b]；环境用 dict 链，__p 指向外层；
+//   3) return / break / continue 用全局信号 g_sig 传递，不引入异常开销；
+//   4) 全程 ASCII 标识符，保证能被 C 后端（imporc）编译，从而脱离 Python 解释器。
+//
+// 用法：python Impor.py run selfhost/interp/impor_interp.impor 目标脚本.impor
+
+var g_lines = []
+var g_li = 0
+var g_ind = 0
+var g_txt = ""
+var g_tok = []
+var g_tp = 0
+var g_sigk = 0
+var g_retv = [null]
+var g_infunc = 0
+var g_err = ""
+
+// ---------- 字符分类 ----------
+def is_digit_char(c)
+    if c == "" { return false }
+    return c >= "0" and c <= "9"
+
+def is_name_char(c)
+    if c == "" { return false }
+    if c == "_" { return true }
+    if c >= "a" and c <= "z" { return true }
+    if c >= "A" and c <= "Z" { return true }
+    if c >= "0" and c <= "9" { return true }
+    return ord(c) >= 128
+
+def is_name_start(c)
+    if c == "" { return false }
+    if c == "_" { return true }
+    if c >= "a" and c <= "z" { return true }
+    if c >= "A" and c <= "Z" { return true }
+    return ord(c) >= 128
+
+// ---------- 去注释（尊重字符串） ----------
+def clean_line(s)
+    var out = ""
+    var q = ""
+    var i = 0
+    var n = len(s)
+    while i < n
+        var c = s[i]
+        if q != ""
+            if c == "\\" and i + 1 < n
+                set out = out + c + s[i + 1]
+                set i = i + 2
+            else
+                set out = out + c
+                if c == q { set q = "" }
+                set i = i + 1
+        else
+            if c == "\"" or c == "'"
+                set q = c
+                set out = out + c
+                set i = i + 1
+            else
+                if c == "#"
+                    set i = n
+                else
+                    if c == "/" and strcut(s, i + 1, i + 2) == "/"
+                        set i = n
+                    else
+                        set out = out + c
+                        set i = i + 1
+    return out
+
+def count_indent(s)
+    var i = 0
+    var n = len(s)
+    var sp = 0
+    while i < n
+        var c = s[i]
+        if c == " "
+            set sp = sp + 1
+            set i = i + 1
+        else
+            if c == "\t"
+                set sp = sp + 4
+                set i = i + 1
+            else
+                break
+    return sp
+
+// ---------- 行进/行级状态 ----------
+def next_line()
+    var n = len(g_lines)
+    set g_txt = ""
+    while g_li < n
+        var raw = g_lines[g_li]
+        var t = clean_line(raw)
+        var ind = count_indent(t)
+        var body = trim(t)
+        set g_li = g_li + 1
+        if body != ""
+            set g_ind = ind
+            set g_txt = body
+            return true
+    set g_ind = 0
+    return false
+
+// ---------- 行内分词 ----------
+def tok_line(t)
+    var out = []
+    var i = 0
+    var n = len(t)
+    while i < n
+        var c = t[i]
+        if c == " " or c == "\t"
+            set i = i + 1
+        else
+            if is_digit_char(c)
+                var nu = ""
+                while i < n
+                    var d = t[i]
+                    if is_digit_char(d) or d == "." or d == "_"
+                        if d != "_" { set nu = nu + d }
+                        set i = i + 1
+                    else
+                        break
+                arrappend(out, ["num", nu, 0])
+            else
+                if is_name_start(c)
+                    var nm = ""
+                    while i < n
+                        if is_name_char(t[i])
+                            set nm = nm + t[i]
+                            set i = i + 1
+                        else
+                            break
+                    arrappend(out, ["name", nm, 0])
+                else
+                    if c == "\"" or c == "'"
+                        var q = c
+                        var sv = ""
+                        set i = i + 1
+                        while i < n
+                            var e = t[i]
+                            if e == "\\" and i + 1 < n
+                                set sv = sv + e + t[i + 1]
+                                set i = i + 2
+                            else
+                                if e == q
+                                    set i = i + 1
+                                    break
+                                set sv = sv + e
+                                set i = i + 1
+                        arrappend(out, ["str", sv, 0])
+                    else
+                        var two = strcut(t, i, i + 2)
+                        if two == "==" or two == "!=" or two == "<=" or two == ">=" or two == "&&" or two == "||" or two == "//" or two == "**" or two == ".."
+                            arrappend(out, ["op", two, 0])
+                            set i = i + 2
+                        else
+                            arrappend(out, ["op", c, 0])
+                            set i = i + 1
+    arrappend(out, ["eof", "", 0])
+    return out
+
+def cur()
+    return g_tok[g_tp]
+
+def cur_val()
+    return g_tok[g_tp][1]
+
+def is_op(v)
+    var t = cur()
+    if t[0] != "op" { return false }
+    return t[1] == v
+
+def skip_op(v)
+    if is_op(v)
+        set g_tp = g_tp + 1
+        return true
+    return false
+
+def expect_op(v)
+    if skip_op(v) { return true }
+    set g_err = "第" + str(g_li) + "行附近缺少 '" + v + "'"
+    return false
+
+// ---------- 表达式：优先级 climbing ----------
+def parse_expr()
+    return parse_or()
+
+def parse_or()
+    var a = parse_and()
+    while is_op("||") or is_op("or")
+        set g_tp = g_tp + 1
+        var b = parse_and()
+        set a = ["or", a, b]
+    return a
+
+def parse_and()
+    var a = parse_not()
+    while is_op("&&") or is_op("and")
+        set g_tp = g_tp + 1
+        var b = parse_not()
+        set a = ["and", a, b]
+    return a
+
+def parse_not()
+    if is_op("!") or is_op("not")
+        set g_tp = g_tp + 1
+        return ["not", parse_not()]
+    return parse_cmp()
+
+def parse_cmp()
+    var a = parse_add()
+    while is_op("==") or is_op("!=") or is_op("<") or is_op("<=") or is_op(">") or is_op(">=")
+        var o = cur_val()
+        set g_tp = g_tp + 1
+        var b = parse_add()
+        set a = ["bin", o, a, b]
+    return a
+
+def parse_add()
+    if is_op("-")
+        set g_tp = g_tp + 1
+        return ["neg", parse_add()]
+    var a = parse_mul()
+    while is_op("+") or is_op("-")
+        var o = cur_val()
+        set g_tp = g_tp + 1
+        var b = parse_mul()
+        set a = ["bin", o, a, b]
+    return a
+
+def parse_mul()
+    var a = parse_unary()
+    while is_op("*") or is_op("/") or is_op("%") or is_op("//")
+        var o = cur_val()
+        set g_tp = g_tp + 1
+        var b = parse_unary()
+        set a = ["bin", o, a, b]
+    return a
+
+def parse_unary()
+    if is_op("-")
+        set g_tp = g_tp + 1
+        return ["neg", parse_unary()]
+    if is_op("+")
+        set g_tp = g_tp + 1
+        return parse_unary()
+    return parse_postfix()
+
+def parse_postfix()
+    var a = parse_primary()
+    while true
+        if is_op("(")
+            set g_tp = g_tp + 1
+            var args = []
+            if not is_op(")")
+                while true
+                    arrappend(args, parse_expr())
+                    if skip_op(",") { continue }
+                    break
+            if not expect_op(")") { return ["num", "0"] }
+            set a = ["call", a, args]
+        else
+            if is_op("[")
+                set g_tp = g_tp + 1
+                var ix = parse_expr()
+                if not expect_op("]") { return ["num", "0"] }
+                set a = ["idx", a, ix]
+            else
+                break
+    return a
+
+def split_once(s, sep)
+    var out = []
+    var at = strfind(s, sep)
+    if at < 0
+        arrappend(out, s)
+        return out
+    arrappend(out, strcut(s, 0, at))
+    arrappend(out, strcut(s, at + len(sep), len(s)))
+    return out
+
+def to_float_lit(s)
+    var parts = split_once(s, ".")
+    var ip = int(parts[0])
+    if len(parts) < 2 { return ip + 0.0 }
+    var fp = 0
+    if len(parts[1]) > 0 { set fp = int(parts[1]) }
+    var scale = 1
+    var k = 0
+    while k < len(parts[1])
+        set scale = scale * 10
+        set k = k + 1
+    return ip + fp / (scale + 0.0)
+
+def parse_primary()
+    var t = cur()
+    if t[0] == "num"
+        set g_tp = g_tp + 1
+        if strfind(t[1], ".") >= 0
+            return ["lit", to_float_lit(t[1])]
+        return ["num", t[1]]
+    if t[0] == "str"
+        set g_tp = g_tp + 1
+        return ["str", t[1]]
+    if t[0] == "name"
+        var v = t[1]
+        set g_tp = g_tp + 1
+        if v == "true" { return ["lit", true] }
+        if v == "false" { return ["lit", false] }
+        if v == "null" or v == "nil" or v == "none" { return ["lit", null] }
+        return ["name", v]
+    if is_op("(")
+        set g_tp = g_tp + 1
+        var e = parse_expr()
+        expect_op(")")
+        return e
+    if is_op("[")
+        set g_tp = g_tp + 1
+        var items = []
+        if not is_op("]")
+            while true
+                arrappend(items, parse_expr())
+                if skip_op(",") { continue }
+                break
+        expect_op("]")
+        return ["list", items]
+    if is_op("{")
+        set g_tp = g_tp + 1
+        var pairs = []
+        if not is_op("}")
+            while true
+                var k = parse_expr()
+                expect_op(":")
+                var val = parse_expr()
+                arrappend(pairs, [k, val])
+                if skip_op(",") { continue }
+                break
+        expect_op("}")
+        return ["dict", pairs]
+    set g_err = "第" + str(g_li) + "行表达式无法解析: " + t[1]
+    return ["lit", null]
+
+// ---------- 语句 ----------
+def stmt_rest()
+    // 跳过行尾可选的冒号
+    skip_op(":")
+    return true
+
+def parse_decl(kind)
+    set g_tp = g_tp + 1
+    var name = cur_val()
+    set g_tp = g_tp + 1
+    var init = null
+    if skip_op("=")
+        set init = parse_expr()
+    stmt_rest()
+    return ["decl", kind, name, init]
+
+def parse_stmt()
+    var ind = g_ind
+    set g_tok = tok_line(g_txt)
+    set g_tp = 0
+    var t = cur()
+    var v = t[1]
+
+    if t[0] == "name" and (v == "var" or v == "set" or v == "const" or v == "let")
+        var st = parse_decl(v)
+        next_line()
+        return st
+
+    if t[0] == "name" and (v == "def" or v == "func")
+        set g_tp = g_tp + 1
+        var fname = cur_val()
+        set g_tp = g_tp + 1
+        var params = []
+        if expect_op("(")
+            if not is_op(")")
+                while true
+                    if cur()[0] == "name"
+                        arrappend(params, cur_val())
+                        set g_tp = g_tp + 1
+                    else
+                        break
+                    if skip_op(",") { continue }
+                    break
+            expect_op(")")
+        stmt_rest()
+        next_line()
+        var fbody = parse_block(ind)
+        return ["def", fname, params, fbody]
+
+    if t[0] == "name" and v == "if"
+        var branches = []
+        var elseb = null
+        while true
+            set g_tp = 1
+            var cond = parse_expr()
+            stmt_rest()
+            next_line()
+            var body = parse_block(ind)
+            arrappend(branches, [cond, body])
+            if g_txt == "" { break }
+            if g_ind != ind { break }
+            var kw = g_txt
+            set g_tok = tok_line(kw)
+            if len(g_tok) < 2 { break }
+            var k2 = g_tok[0][1]
+            if k2 == "elif" or k2 == "elseif"
+                continue
+            if k2 != "else" { break }
+            set g_tp = 1
+            stmt_rest()
+            next_line()
+            set elseb = parse_block(ind)
+            break
+        return ["if", branches, elseb]
+
+    if t[0] == "name" and v == "while"
+        set g_tp = 1
+        var wc = parse_expr()
+        stmt_rest()
+        next_line()
+        var wb = parse_block(ind)
+        return ["while", wc, wb]
+
+    if t[0] == "name" and v == "for"
+        set g_tp = 1
+        var vname = cur_val()
+        set g_tp = g_tp + 1
+        if is_op("in") { set g_tp = g_tp + 1 }
+        if cur()[0] == "name" and cur_val() == "in" { set g_tp = g_tp + 1 }
+        var iter = parse_expr()
+        stmt_rest()
+        next_line()
+        var fbody2 = parse_block(ind)
+        return ["for", vname, iter, fbody2]
+
+    if t[0] == "name" and v == "return"
+        set g_tp = 1
+        var rv = null
+        if cur()[0] != "eof"
+            set rv = parse_expr()
+        stmt_rest()
+        next_line()
+        return ["return", rv]
+
+    if t[0] == "name" and v == "break"
+        next_line()
+        return ["break"]
+
+    if t[0] == "name" and v == "continue"
+        next_line()
+        return ["continue"]
+
+    if t[0] == "name" and (v == "global" or v == "nonlocal" or v == "pass")
+        next_line()
+        return ["pass"]
+
+    // 赋值：name = expr / name[expr] = expr
+    var target = parse_expr()
+    if is_op("=") or is_op("+=") or is_op("-=")
+        var o = cur_val()
+        set g_tp = g_tp + 1
+        var rhs = parse_expr()
+        stmt_rest()
+        next_line()
+        return ["assign", target, o, rhs]
+
+    stmt_rest()
+    next_line()
+    return ["expr", target]
+
+def parse_block(pind)
+    var body = []
+    while true
+        if g_txt == "" { break }
+        if g_ind <= pind { break }
+        var st = parse_stmt()
+        if st != null
+            arrappend(body, st)
+    return body
+
+// ---------- 编码：AST → 整数操作码 + 静态槽位 ----------
+// 表达式码：1 num 2 float 3 str 4 lit 5 name 6 list 7 dict 8 bin 9 and 10 or
+//           11 not 12 neg 13 idx 14 call
+// 语句码：21 decl 22 assign 23 expr 24 if 25 while 26 for 27 def 28 return
+//         29 break 30 continue 31 pass
+// 槽位：帧栈 g_frames[g_depth][slot]；帧 0 是全局帧
+
+var g_gs = {}
+var g_gsn = 0
+var g_ls = {}
+var g_ln = 0
+var g_maxslot = 0
+var g_cells = []
+var g_w = 1
+var g_base = 0
+var g_depth = 0
+var g_lim = 1024
+
+def opid(o)
+    if o == "+" { return 1 }
+    if o == "-" { return 2 }
+    if o == "*" { return 3 }
+    if o == "/" { return 4 }
+    if o == "%" { return 5 }
+    if o == "//" { return 6 }
+    if o == "==" { return 7 }
+    if o == "!=" { return 8 }
+    if o == "<" { return 9 }
+    if o == "<=" { return 10 }
+    if o == ">" { return 11 }
+    if o == ">=" { return 12 }
+    return 0
+
+def slot_of(name)
+    if has_key(g_ls, name)
+        return [0, g_ls[name]]
+    if has_key(g_gs, name)
+        return [1, g_gs[name]]
+    var s = g_gsn
+    set g_gsn = g_gsn + 1
+    set g_gs[name] = s
+    if s + 1 > g_maxslot { set g_maxslot = s + 1 }
+    return [1, s]
+
+def decl_slot(name)
+    if g_infunc == 0
+        return slot_of(name)
+    if has_key(g_ls, name)
+        return [0, g_ls[name]]
+    var s = g_ln
+    set g_ln = g_ln + 1
+    set g_ls[name] = s
+    if s + 1 > g_maxslot { set g_maxslot = s + 1 }
+    return [0, s]
+
+def scan_decls(body)
+    var i = 0
+    while i < len(body)
+        var st = body[i]
+        if st != null
+            var t = st[0]
+            if t == "decl"
+                decl_slot(st[2])
+            if t == "for"
+                decl_slot(st[1])
+                scan_decls(st[3])
+            if t == "def"
+                decl_slot(st[1])
+            if t == "if"
+                var br = st[1]
+                var k = 0
+                while k < len(br)
+                    scan_decls(br[k][1])
+                    set k = k + 1
+                if st[2] != null { scan_decls(st[2]) }
+            if t == "while"
+                scan_decls(st[2])
+        set i = i + 1
+
+def enc_e(e)
+    if e == null { return [4, null] }
+    var t = e[0]
+    if t == "num" { return [1, e[1]] }
+    if t == "float" { return [2, e[1]] }
+    if t == "str" { return [3, e[1]] }
+    if t == "lit" { return [4, e[1]] }
+    if t == "name"
+        var sl = slot_of(e[1])
+        return [5, sl[0], sl[1], e[1]]
+    if t == "list"
+        var items = []
+        var i = 0
+        while i < len(e[1])
+            arrappend(items, enc_e(e[1][i]))
+            set i = i + 1
+        return [6, items]
+    if t == "dict"
+        var pr = []
+        var k = 0
+        while k < len(e[1])
+            arrappend(pr, [enc_e(e[1][k][0]), enc_e(e[1][k][1])])
+            set k = k + 1
+        return [7, pr]
+    if t == "bin"
+        return [8, opid(e[1]), enc_e(e[2]), enc_e(e[3])]
+    if t == "and" { return [9, enc_e(e[1]), enc_e(e[2])] }
+    if t == "or" { return [10, enc_e(e[1]), enc_e(e[2])] }
+    if t == "not" { return [11, enc_e(e[1])] }
+    if t == "neg" { return [12, enc_e(e[1])] }
+    if t == "idx" { return [13, enc_e(e[1]), enc_e(e[2])] }
+    if t == "call"
+        var ar = []
+        var j = 0
+        while j < len(e[2])
+            arrappend(ar, enc_e(e[2][j]))
+            set j = j + 1
+        return [14, enc_e(e[1]), ar]
+    return [4, null]
+
+def enc_block(body)
+    var out = []
+    var i = 0
+    while i < len(body)
+        var st = body[i]
+        if st != null
+            var q = enc_s(st)
+            if q != null { arrappend(out, q) }
+        set i = i + 1
+    return out
+
+def enc_s(st)
+    var t = st[0]
+    if t == "decl"
+        var s1 = decl_slot(st[2])
+        var iv = null
+        if st[3] != null { set iv = enc_e(st[3]) }
+        return [21, s1[0], s1[1], iv]
+    if t == "assign"
+        var oc = 0
+        if st[2] == "+=" { set oc = 1 }
+        if st[2] == "-=" { set oc = 2 }
+        var tg0 = st[1]
+        var rh0 = st[3]
+        if tg0[0] == "name" and rh0 != null
+            if rh0[0] == "bin" and rh0[2][0] == "name" and rh0[2][1] == tg0[1]
+                var oid = opid(rh0[1])
+                var ds = slot_of(tg0[1])
+                var r2 = rh0[3]
+                if r2[0] == "name"
+                    var rs = slot_of(r2[1])
+                    return [34, ds[0], ds[1], oid, rs[0], rs[1]]
+                return [33, ds[0], ds[1], oid, enc_e(r2)]
+        return [22, enc_e(st[1]), oc, enc_e(st[3])]
+    if t == "expr"
+        return [23, enc_e(st[1])]
+    if t == "if"
+        var brs = []
+        var i2 = 0
+        while i2 < len(st[1])
+            var cb = st[1][i2]
+            var saved_ls = g_ls
+            var saved_ln = g_ln
+            var eb = enc_block(cb[1])
+            set g_ls = saved_ls
+            set g_ln = saved_ln
+            arrappend(brs, [enc_e(cb[0]), eb])
+            set i2 = i2 + 1
+        var els = null
+        if st[2] != null
+            var sv1 = g_ls
+            var sv2 = g_ln
+            set els = enc_block(st[2])
+            set g_ls = sv1
+            set g_ln = sv2
+        return [24, brs, els]
+    if t == "while"
+        var sv3 = g_ls
+        var sv4 = g_ln
+        var wb = enc_block(st[2])
+        set g_ls = sv3
+        set g_ln = sv4
+        return [25, enc_e(st[1]), wb]
+    if t == "for"
+        var s2 = decl_slot(st[1])
+        var sv5 = g_ls
+        var sv6 = g_ln
+        var fb = enc_block(st[3])
+        set g_ls = sv5
+        set g_ln = sv6
+        return [26, s2[0], s2[1], enc_e(st[2]), fb]
+    if t == "def"
+        var s3 = decl_slot(st[1])
+        var saved5 = g_ls
+        var saved6 = g_ln
+        var savedIF = g_infunc
+        set g_ls = {}
+        set g_ln = 0
+        set g_infunc = 1
+        var pslots = []
+        var pn = 0
+        while pn < len(st[2])
+            var ps = decl_slot(st[2][pn])
+            arrappend(pslots, ps[1])
+            set pn = pn + 1
+        scan_decls(st[3])
+        var body2 = enc_block(st[3])
+        var ns = g_ln
+        if ns + 2 > g_maxslot { set g_maxslot = ns + 2 }
+        set g_infunc = savedIF
+        set g_ls = saved5
+        set g_ln = saved6
+        return [27, s3[0], s3[1], st[1], pslots, ns, body2]
+    if t == "return"
+        var re = null
+        if st[1] != null { set re = enc_e(st[1]) }
+        return [28, re]
+    if t == "break" { return [29] }
+    if t == "continue" { return [30] }
+    return [31]
+
+// ---------- 求值 ----------
+def truthy(v)
+    var t = type(v)
+    if t == "null" { return false }
+    if t == "bool" { return v }
+    if t == "int" or t == "float" { return v != 0 }
+    if t == "list" or t == "dict" { return len(v) > 0 }
+    return len(v) > 0
+
+def to_str(v)
+    var t = type(v)
+    if t == "null" { return "None" }
+    if t == "str" { return v }
+    if t == "bool"
+        if v { return "true" }
+        return "false"
+    return str(v)
+
+def num_of(v)
+    if type(v) == "bool"
+        if v { return 1 }
+        return 0
+    return v
+
+def eval_bin(c, a, b)
+    if c == 1
+        if type(a) == "str" or type(b) == "str"
+            return to_str(a) + to_str(b)
+        return a + b
+    if c == 2 { return a - b }
+    if c == 3 { return a * b }
+    if c == 4 { return a / b }
+    if c == 5 { return a % b }
+    if c == 6 { return div(a, b) }
+    if c == 7 { return a == b }
+    if c == 8 { return a != b }
+    if c == 9 { return a < b }
+    if c == 10 { return a <= b }
+    if c == 11 { return a > b }
+    if c == 12 { return a >= b }
+    return null
+
+def iter_of(v)
+    if type(v) == "list" { return v }
+    if type(v) == "dict"
+        var out = []
+        for kk in v
+            arrappend(out, kk)
+        return out
+    return []
+
+def split_all(s, sep)
+    var out = []
+    var rest = s
+    while true
+        var at = strfind(rest, sep)
+        if at < 0
+            arrappend(out, rest)
+            break
+        arrappend(out, strcut(rest, 0, at))
+        set rest = strcut(rest, at + len(sep), len(rest))
+    return out
+
+def make_range(n)
+    var out = arrfill(n, 0)
+    var i = 0
+    while i < n
+        set out[i] = i
+        set i = i + 1
+    return out
+
+def call_builtin(name, args)
+    var n = len(args)
+    if name == "print"
+        var s = ""
+        var i = 0
+        while i < n
+            if i > 0 { set s = s + " " }
+            set s = s + to_str(args[i])
+            set i = i + 1
+        print(s)
+        return null
+    if name == "len" { return len(args[0]) }
+    if name == "range" { return make_range(num_of(args[0])) }
+    if name == "int" { return int(args[0]) }
+    if name == "float" { return int(args[0]) + 0.0 }
+    if name == "str" { return to_str(args[0]) }
+    if name == "type" { return type(args[0]) }
+    if name == "abs" { return abs(num_of(args[0])) }
+    if name == "trim" { return trim(to_str(args[0])) }
+    if name == "ord" { return ord(to_str(args[0])) }
+    if name == "strcut" { return strcut(to_str(args[0]), num_of(args[1]), num_of(args[2])) }
+    if name == "strfind" { return strfind(to_str(args[0]), to_str(args[1])) }
+    if name == "strsplit" { return split_all(to_str(args[0]), to_str(args[1])) }
+    if name == "arrappend"
+        arrappend(args[0], args[1])
+        return null
+    if name == "arrpop" { return arrpop(args[0]) }
+    return null
+
+def call_func(f, args)
+    var d2 = g_depth + 1
+    if d2 >= g_lim
+        set g_err = "递归层数超过上限"
+        return null
+    var saveb = g_base
+    set g_depth = d2
+    var base = d2 * g_w
+    set g_base = base
+    var n = f["nslot"]
+    var i = 0
+    while i < n
+        set g_cells[base + i] = null
+        set i = i + 1
+    var ps = f["params"]
+    var na = len(args)
+    var j = 0
+    while j < len(ps)
+        var v = null
+        if j < na { set v = args[j] }
+        set g_cells[base + ps[j]] = v
+        set j = j + 1
+    var savek = g_sigk
+    set g_sigk = 0
+    set g_retv[0] = null
+    ev_block(f["body"])
+    var r = g_retv[0]
+    set g_sigk = savek
+    set g_base = saveb
+    set g_depth = d2 - 1
+    return r
+
+def ev_e(e)
+    var c = e[0]
+    if c == 5
+        if e[1] == 0 { return g_cells[g_base + e[2]] }
+        return g_cells[e[2]]
+    if c == 1 { return int(e[1]) }
+    if c == 3 { return unescape(e[1]) }
+    if c == 4 { return e[1] }
+    if c == 2 { return int(e[1]) + 0.0 }
+    if c == 8
+        var o = e[1]
+        var x = ev_e(e[2])
+        var y = ev_e(e[3])
+        if o == 1
+            if type(x) == "str" or type(y) == "str"
+                return to_str(x) + to_str(y)
+            return x + y
+        if o == 2 { return x - y }
+        if o == 3 { return x * y }
+        if o == 4 { return x / y }
+        if o == 5 { return x % y }
+        if o == 7 { return x == y }
+        if o == 8 { return x != y }
+        if o == 9 { return x < y }
+        if o == 10 { return x <= y }
+        if o == 11 { return x > y }
+        if o == 12 { return x >= y }
+        if o == 6 { return div(x, y) }
+        return null
+    if c == 14
+        var fn = e[1]
+        var ar = []
+        var i = 0
+        while i < len(e[2])
+            arrappend(ar, ev_e(e[2][i]))
+            set i = i + 1
+        if fn[0] == 5
+            if fn[3] == "arrappend" and len(e[2]) == 2
+                var a0 = e[2][0]
+                var av = ev_e(e[2][1])
+                if a0[0] == 5
+                    if a0[1] == 0
+                        var lst1 = g_cells[g_base + a0[2]]
+                        arrappend(lst1, av)
+                        set g_cells[g_base + a0[2]] = lst1
+                    else
+                        var lst2 = g_cells[a0[2]]
+                        arrappend(lst2, av)
+                        set g_cells[a0[2]] = lst2
+                return null
+            var callee = null
+            if fn[1] == 0 { set callee = g_cells[g_base + fn[2]] } else { set callee = g_cells[fn[2]] }
+            if type(callee) == "dict"
+                if json_has(callee, "__fn") { return call_func(callee, ar) }
+            return call_builtin(fn[3], ar)
+        var cand = ev_e(fn)
+        if type(cand) == "dict"
+            if json_has(cand, "__fn") { return call_func(cand, ar) }
+        return null
+    if c == 13
+        var obj = ev_e(e[1])
+        var ix = ev_e(e[2])
+        var ti = type(ix)
+        if ti == "str" { return obj[ix] }
+        if type(obj) == "str" { return strcut(obj, num_of(ix), num_of(ix) + 1) }
+        return obj[num_of(ix)]
+    if c == 6
+        var it = []
+        var k = 0
+        while k < len(e[1])
+            arrappend(it, ev_e(e[1][k]))
+            set k = k + 1
+        return it
+    if c == 9
+        var la = ev_e(e[1])
+        if not truthy(la) { return la }
+        return ev_e(e[2])
+    if c == 10
+        var ra = ev_e(e[1])
+        if truthy(ra) { return ra }
+        return ev_e(e[2])
+    if c == 11
+        if truthy(ev_e(e[1])) { return false }
+        return true
+    if c == 12
+        return - num_of(ev_e(e[1]))
+    if c == 7
+        var d = {}
+        var m = 0
+        while m < len(e[1])
+            set d[to_str(ev_e(e[1][m][0]))] = ev_e(e[1][m][1])
+            set m = m + 1
+        return d
+    return null
+
+def ev_block(body)
+    var i = 0
+    var n = len(body)
+    while i < n
+        ev_s(body[i])
+        if g_sigk != 0
+            return false
+        set i = i + 1
+    return true
+
+def ev_s(st)
+    var c = st[0]
+    if c == 34
+        var da = 0
+        if st[1] == 0 { set da = g_base }
+        var sa = 0
+        if st[4] == 0 { set sa = g_base }
+        var nv2 = eval_bin(st[3], g_cells[da + st[2]], g_cells[sa + st[5]])
+        set g_cells[da + st[2]] = nv2
+        return true
+    if c == 33
+        var da2 = 0
+        if st[1] == 0 { set da2 = g_base }
+        var nv3 = eval_bin(st[3], g_cells[da2 + st[2]], ev_e(st[4]))
+        set g_cells[da2 + st[2]] = nv3
+        return true
+    if c == 22
+        var val = null
+        if st[2] == 0
+            set val = ev_e(st[3])
+        else
+            var cur = ev_e(st[1])
+            if st[2] == 1 { set val = eval_bin(1, cur, ev_e(st[3])) } else { set val = eval_bin(2, cur, ev_e(st[3])) }
+        var tg = st[1]
+        if tg[0] == 5
+            if tg[1] == 0
+                set g_cells[g_base + tg[2]] = val
+            else
+                set g_cells[tg[2]] = val
+            return true
+        if tg[0] == 13
+            var ob = ev_e(tg[1])
+            set ob[ev_e(tg[2])] = val
+        return true
+    if c == 21
+        var v2 = null
+        if st[3] != null { set v2 = ev_e(st[3]) }
+        if st[1] == 0
+            set g_cells[g_base + st[2]] = v2
+        else
+            set g_cells[st[2]] = v2
+        return true
+    if c == 23
+        ev_e(st[1])
+        return true
+    if c == 25
+        var wbd = st[2]
+        var wbn = len(wbd)
+        var wbi = 0
+        while truthy(ev_e(st[1]))
+            set wbi = 0
+            while wbi < wbn
+                ev_s(wbd[wbi])
+                if g_sigk != 0 { break }
+                set wbi = wbi + 1
+            if g_sigk != 0
+                if g_sigk == 2
+                    set g_sigk = 0
+                    break
+                if g_sigk == 3
+                    set g_sigk = 0
+                else
+                    return true
+        return true
+    if c == 26
+        var src = iter_of(ev_e(st[3]))
+        var basef = 0
+        if st[1] == 0 { set basef = g_base }
+        var idx = 0
+        var nn = len(src)
+        var bd = st[4]
+        var bn = len(bd)
+        var bi = 0
+        while idx < nn
+            set g_cells[basef + st[2]] = src[idx]
+            set bi = 0
+            while bi < bn
+                ev_s(bd[bi])
+                if g_sigk != 0 { break }
+                set bi = bi + 1
+            if g_sigk != 0
+                if g_sigk == 2
+                    set g_sigk = 0
+                    break
+                if g_sigk == 3
+                    set g_sigk = 0
+                else
+                    return true
+            set idx = idx + 1
+        return true
+    if c == 24
+        var brs = st[1]
+        var i3 = 0
+        while i3 < len(brs)
+            if truthy(ev_e(brs[i3][0]))
+                ev_block(brs[i3][1])
+                return true
+            set i3 = i3 + 1
+        if st[2] != null { ev_block(st[2]) }
+        return true
+    if c == 27
+        var fnv = {"__fn": 1, "name": st[3], "params": st[4], "nslot": st[5], "body": st[6]}
+        if st[1] == 0
+            set g_cells[g_base + st[2]] = fnv
+        else
+            set g_cells[st[2]] = fnv
+        return true
+    if c == 28
+        var rv = null
+        if st[1] != null { set rv = ev_e(st[1]) }
+        set g_retv[0] = rv
+        set g_sigk = 1
+        return true
+    if c == 29
+        set g_sigk = 2
+        return true
+    if c == 30
+        set g_sigk = 3
+        return true
+    return true
+
+def esc_char(e)
+    if e == "n" { return "\n" }
+    if e == "t" { return "\t" }
+    if e == "r" { return "\r" }
+    if e == "\\" { return "\\" }
+    if e == "\"" { return "\"" }
+    if e == "'" { return "'" }
+    return e
+
+def unescape(s)
+    if strfind(s, "\\") < 0 { return s }
+    var out = ""
+    var i = 0
+    var n = len(s)
+    while i < n
+        var c = s[i]
+        if c == "\\" and i + 1 < n
+            set out = out + esc_char(s[i + 1])
+            set i = i + 2
+        else
+            set out = out + c
+            set i = i + 1
+    return out
+
+def json_has(d, k)
+    if type(d) != "dict" { return false }
+    return has_key(d, k)
+
+def has_key(d, k)
+    for kk in d
+        if kk == k { return true }
+    return false
+
+// ---------- 入口 ----------
+def run_text(src)
+    set g_lines = strlines(src)
+    set g_li = 0
+    set g_sigk = 0
+    set g_err = ""
+    next_line()
+    var body = parse_block(-1)
+    if g_err != ""
+        print("解析错误: " + g_err)
+        return 1
+    set g_infunc = 1
+    scan_decls(body)
+    set g_infunc = 1
+    var code = enc_block(body)
+    set g_w = g_maxslot + 2
+    set g_cells = arrfill(g_w * (g_lim + 1), null)
+    set g_depth = 0
+    set g_base = 0
+    set g_sigk = 0
+    ev_block(code)
+    if g_err != ""
+        print("运行错误: " + g_err)
+        return 1
+    return 0
+
+def main()
+    var av = args()
+    if len(av) < 1
+        print("用法: impor_interp.impor 目标脚本.impor")
+        return 1
+    var target = av[0]
+    var src = fileread(target)
+    return run_text(src)
+
+main()
+
+
+
+
+

@@ -1,0 +1,4 @@
+import m_pkg.m_pkg
+
+print(m_pkg.m_pkg.NAME)
+print(m_pkg.m_pkg.twice(4))

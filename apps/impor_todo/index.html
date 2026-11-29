@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Impor 待办</title>
+<style>
+  body { margin: 0; background: #0f1420; color: #e8eefc; font-family: "Segoe UI", sans-serif; padding: 28px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: #93a3c0; font-size: 12px; margin-bottom: 18px; }
+  .card { background: #151d2e; border: 1px solid #24324a; border-radius: 12px; padding: 16px; max-width: 680px; }
+  .row { display: flex; align-items: center; gap: 10px; margin: 8px 0; }
+  input { flex: 1; background: #0f172a; border: 1px solid #2f405c; border-radius: 8px; padding: 9px 12px; color: #e8eefc; font-size: 13px; }
+  button { background: #2563eb; color: #fff; border: 0; border-radius: 8px; padding: 9px 16px; font-size: 13px; cursor: pointer; }
+  #status { margin: 10px 0; font-size: 13px; color: #86efac; }
+  ul { margin: 6px 0 0; padding: 0; list-style: none; }
+  li.item { display: flex; align-items: center; gap: 10px; background: #1b2537; border: 1px solid #24324a; border-radius: 8px; padding: 8px 12px; margin: 6px 0; font-size: 13px; }
+  li.item .t { flex: 1; color: #cbd5e1; }
+  li.item .del { background: #7f1d1d; padding: 5px 10px; font-size: 12px; }
+  #log { margin-top: 14px; font-family: Consolas, monospace; font-size: 12px; color: #94a3b8; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+  <h1 id="title">Impor 驱动的待办列表</h1>
+  <div class="sub">表单提交 + 列表多条渲染 + 局部刷新；数据与校验都在 Impor 侧，页面只是视图</div>
+  <div class="card">
+    <div class="row">
+      <input id="task-input" type="text" placeholder="写一条待办，再点“添加”">
+      <button id="add-btn">添加</button>
+    </div>
+    <div id="status">还没有事项</div>
+    <ul id="task-list"></ul>
+    <div id="log">[页面] 等待 Impor 第一条指令…</div>
+  </div>
+<script>
+  // 删除用事件委托：点到 .del 就把下标回传给 Impor（视图只负责报事件，不碰数据）
+  document.addEventListener('click', function (e) {
+    var b = e.target.closest('.del');
+    if (b) {
+      var i = b.getAttribute('data-i');
+      try { window.chrome.webview.postMessage(JSON.stringify({ k: 'ev', sel: '.del', ev: 'del', v: i })); } catch (err) {}
+    }
+  });
+</script>
+</body>
+</html>

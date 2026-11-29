@@ -1,0 +1,42 @@
+# S 档演示：natvie 后端（AOT）直接调用 Win32 API
+#
+# 编译（不需要 gcc / MSVC，也不需要 .dll，产物是单文件 exe）：
+#   python Impor.py native build examples/native_ffi_win32/native_win32_demo.impor -o native_win32_demo.exe
+# 运行：
+#   .\native_win32_demo.exe
+#
+# 说明：native 后端只支持「库名 / 函数名 / 返回类型 / 参数类型表」在编译期确定的
+# ffi_call；参数值可以是变量。函数名以 A 结尾时自动改调 W 版，字符串参数在运行时
+# 转成 UTF-16，所以中文不会乱码。
+
+print("=== Impor native64 · Win32 原生调用演示 ===")
+print("")
+
+# ---- 1) 无参数、返回 64 位计数：GetTickCount64 ----
+var t0 = ffi_call("C:/Windows/System32/kernel32.dll", "GetTickCount64",[], "int",[])
+print("开机以来的毫秒数：", t0)
+
+# ---- 2) 返回值 / void 返回：Beep、Sleep ----
+var ok = ffi_call("C:/Windows/System32/kernel32.dll", "Beep",[880, 200], "bool",["int", "int"])
+print("Beep 是否成功：", ok)
+ffi_call("C:/Windows/System32/kernel32.dll", "Sleep",[350], "void",["int"])
+var t1 = ffi_call("C:/Windows/System32/kernel32.dll", "GetTickCount64",[], "int",[])
+print("Sleep(350) 实测耗时：", t1 - t0, "毫秒")
+
+# ---- 3) 宽字符自动转换：lstrlenA 实际调的是 lstrlenW ----
+var n = ffi_call("C:/Windows/System32/kernel32.dll", "lstrlenA",["中文测试"], "int",["str"])
+print("lstrlenA(中文测试) =", n, "（A 版已自动换成 W 版，4 个汉字 = 4 个 UTF-16 字符）")
+
+# ---- 4) 指针往返 + 6 个参数：VirtualAlloc 申请内存，MultiByteToWideChar 转码 ----
+var mem = ffi_call("C:/Windows/System32/kernel32.dll", "VirtualAlloc",[0, 128, 4096, 4], "int",["int", "int", "int", "int"])
+print("VirtualAlloc 返回的地址：", mem)
+var wlen = ffi_call("C:/Windows/System32/kernel32.dll", "MultiByteToWideChar",[65001, 0, "Impor 原生调用",-1, mem, 32], "int",["int", "int", "str", "int", "int", "int"])
+print("转成 UTF-16 后的字符数（含结尾 0）：", wlen)
+ffi_call("C:/Windows/System32/kernel32.dll", "VirtualFree",[mem, 0, 32768], "bool",["int", "int", "int"])
+
+# ---- 5) 自己弹一个中文消息框：user32.dll，点“确定”继续 ----
+var btn = ffi_call("C:/Windows/System32/user32.dll", "MessageBoxA",[0, "这条中文提示是 Impor 自己生成的机器码直接调用 user32.dll 弹出来的。", "Impor · 原生调用", 0], "int",["int", "str", "str", "int"])
+print("消息框返回的按钮编号：", btn, "（确定 = 1）")
+
+print("")
+print("=== 全部调用完成 ===")

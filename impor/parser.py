@@ -1200,9 +1200,18 @@ class Parser:
 
         if t.type == TOK_KEY and t.value == "use":
             # v2.12 use 模块：把模块全部导出符号注入当前作用域（便捷星导入）
+            # Igame 补丁：同时允许 use(模块名) 的括号写法
             ln, cl = t.line, t.col
             self.consume()
+            _paren = False
+            if self._is_op("("):
+                self.consume()
+                _paren = True
+                self._skip_fill()
             mod = self._parse_dotted_name()
+            if _paren:
+                self._skip_fill()
+                self.expect(TOK_OP, ")")
             self._opt_colon()
             return FromImportNode(mod, 0, [], True, ln, cl)
 

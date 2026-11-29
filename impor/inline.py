@@ -94,10 +94,32 @@ def _children(node):
                     yield key, i, item
 
 
+def _descendants(node):
+    """遍历所有子 AST，包含“容器里再套一层容器”的情况（DictLit 的 kv 是
+    [(k, v), ...] 元组列表）。5.14.0：原来只认直接是 AST 的元素，导致
+    `return {"k": a}` 里的 a 不被统计，内联时实参映射为空，编 C 时报
+    “未定义变量：a”。"""
+    for _k, _i, ch in _children(node):
+        yield ch
+        for sub in _descendants(ch):
+            yield sub
+    for key, val in vars(node).items():
+        if key in ("lineno", "col"):
+            continue
+        if isinstance(val, (list, tuple)):
+            for item in val:
+                if isinstance(item, (list, tuple)):
+                    for sub in item:
+                        if isinstance(sub, A.AST):
+                            yield sub
+                            for deep in _descendants(sub):
+                                yield deep
+
+
 def _count_nodes(node) -> int:
     n = 1
-    for _k, _i, ch in _children(node):
-        n += _count_nodes(ch)
+    for ch in _descendants(node):
+        n += 1
     return n
 
 
@@ -106,8 +128,9 @@ def _collect_names(node):
     names = []
     if isinstance(node, A.Var):
         names.append(node.name)
-    for _k, _i, ch in _children(node):
-        names.extend(_collect_names(ch))
+    for ch in _descendants(node):
+        if isinstance(ch, A.Var):
+            names.append(ch.name)
     return names
 
 
@@ -134,6 +157,18 @@ def _subst(node, mapping):
     """把 Var(p) 替换成 mapping[p] 的副本。原地改容器，返回（可能新的）节点。"""
     if isinstance(node, A.Var) and node.name in mapping:
         return copy.deepcopy(mapping[node.name])
+    # 5.14.0 修：DictLit 的 kv 是 [(k, v), ...] 元组列表，_children 只看 list/tuple
+    # 里直接是 AST 的元素，所以字典字面量里的实参替换被漏掉，内联后表现为
+    # "未定义变量：参数名"（return {"k": a} 这类函数一内联就编不过）。
+    kv = getattr(node, "kv", None)
+    if isinstance(kv, list):
+        new_kv = []
+        for item in kv:
+            if isinstance(item, (tuple, list)) and len(item) == 2:
+                new_kv.append((_subst(item[0], mapping), _subst(item[1], mapping)))
+            else:
+                new_kv.append(item)
+        node.kv = new_kv
     for key, idx, ch in list(_children(node)):
         new = _subst(ch, mapping)
         if new is not ch:

@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8">
+  <title>Impor-httpd 静态文件</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <h1>静态文件由 std/httpd.impor 的 mount 提供</h1>
+  <p>这个文件不在 Impor 源码里拼出来，是从磁盘读出来再按扩展名给 Content-Type 的。</p>
+  <ul>
+    <li>路径穿越（<code>/static/../server.impor</code>）会被挡成 403</li>
+    <li>Content-Length 按 UTF-8 字节算，不是按字符算</li>
+  </ul>
+</body>
+</html>

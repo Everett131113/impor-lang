@@ -1,0 +1,77 @@
+// tests/probes/bytes_selftest.impor — std/bytes 自测（纯 Impor）
+// 跑：python Impor.py run tests/probes/bytes_selftest.impor
+// 期望末尾：通过 N / N  且 失败 0
+
+import std.bytes as by
+
+var pass = 0
+var fail = 0
+
+def ok(name, cond, got) {
+    if cond {
+        print("[PASS] " + name)
+        set pass = pass + 1
+    } else {
+        print("[FAIL] " + name + "  实得=" + to_str(got))
+        set fail = fail + 1
+    }
+}
+
+def ok_eq(name, got, want) {
+    ok(name, got == want, to_str(got))
+}
+
+// ---- 1. UTF-8 编码：已知向量 ----
+ok_eq("中文 UTF-8 hex", by.to_hex(by.from_text("中")), "e4b8ad")
+ok_eq("你好 UTF-8 hex", by.to_hex(by.from_text("你好")), "e4bda0e5a5bd")
+ok_eq("ABC ASCII hex", by.to_hex(by.from_text("ABC")), "414243")
+ok_eq("Emoji 😀 UTF-8 hex", by.to_hex(by.from_text("😀")), "f09f9880")
+
+// ---- 2. UTF-8 解码：往返 ----
+ok_eq("往返 中文ABC", by.to_text(by.from_text("中文ABC")), "中文ABC")
+ok_eq("往返 混合", by.to_text(by.from_text("a中b文c😀")), "a中b文c😀")
+
+// ---- 3. 字节计数（不是字符数）----
+ok("中文 3 字节", by.len_of(by.from_text("中")) == 3, by.len_of(by.from_text("中")))
+ok("你好 6 字节", by.len_of(by.from_text("你好")) == 6, by.len_of(by.from_text("你好")))
+
+// ---- 4. base64：RFC 4648 标准向量 ----
+ok_eq("b64 Man", by.to_base64(by.from_text("Man")), "TWFu")
+ok_eq("b64 Ma", by.to_base64(by.from_text("Ma")), "TWE=")
+ok_eq("b64 M", by.to_base64(by.from_text("M")), "TQ==")
+ok_eq("b64 空", by.to_base64(by.from_text("")), "")
+ok_eq("b64 你好", by.to_base64(by.from_text("你好")), "5L2g5aW9")
+
+// ---- 5. base64 解码往返 ----
+ok_eq("b64 解码 Man", by.to_text(by.from_base64("TWFu")), "Man")
+ok_eq("b64 解码 你好", by.to_text(by.from_base64("5L2g5aW9")), "你好")
+ok_eq("b64 往返 混合", by.to_text(by.from_base64(by.to_base64(by.from_text("混合 mixed 123")),)), "混合 mixed 123")
+
+// ---- 6. hex 往返与合法性 ----
+ok_eq("hex 往返", by.to_hex(by.from_hex("00ff10")), "00ff10")
+ok_eq("hex 非法返回空", by.from_hex("zz"), "")
+
+// ---- 7. 字节级操作 ----
+var bs = by.from_ints([65, 66, 67, 0, 68])
+ok("from_ints 长度", by.len_of(bs) == 5, by.len_of(bs))
+ok("get 第 4 个是 0", by.get(bs, 3) == 0, by.get(bs, 3))
+ok("get 越界 -1", by.get(bs, 9) ==- 1, by.get(bs, 9))
+ok("has_nul 检出", by.has_nul(bs), by.has_nul(bs))
+ok("is_text_safe 因 NUL 为假", by.is_text_safe(bs) == false, by.is_text_safe(bs))
+ok("is_text_safe 中文为真", by.is_text_safe(by.from_text("中文")), by.is_text_safe(by.from_text("中文")))
+ok_eq("slice 1..3", by.to_hex(by.slice(bs, 1, 3)), "4243")
+ok_eq("反转", by.to_hex(by.reverse(by.from_hex("0102")),), "0201")
+ok_eq("concat", by.to_hex(by.concat(by.from_hex("01"), by.from_hex("0203")),), "010203")
+
+// ---- 8. data URI（小图标内联进 HTML 的唯一稳路）----
+var png1 = by.from_hex("89504e47")
+ok_eq("data_uri 前缀", strcut(by.data_uri("image/png", png1), 0, 22), "data:image/png;base64,")
+
+// ---- 9. 非法 UTF-8 容错 ----
+ok_eq("截断序列替换 U+FFFD", by.to_text(by.from_hex("e4")), chr(65533))
+
+print("")
+print("通过 " + to_str(pass) + " / " + to_str(pass + fail) + "  失败 " + to_str(fail))
+if fail > 0 {
+    exit(1)
+}

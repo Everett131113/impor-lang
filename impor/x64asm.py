@@ -148,6 +148,13 @@ class Asm:
         self.buf.append(0x01 + digit * 8)
         self._mem_modrm(src, base, disp)
 
+    def store_imm32(self, base, disp, value):
+        """mov dword [base+disp], imm32（C7 /0，32 位写入）。"""
+        self._emit_rex(False, 0, 0, base)
+        self.buf.append(0xC7)
+        self._mem_modrm(0, base, disp)
+        self.buf += _i32(value).to_bytes(4, "little")
+
     # ---------- 立即数 ----------
     def mov_imm64(self, dst, value):
         """mov r64, imm64（10 字节，用于无法塞进 imm32 的值）。"""
@@ -187,7 +194,7 @@ class Asm:
 
     def imul_rr(self, dst, src):
         """imul dst, src（两操作数，64 位有符号）。"""
-        self._emit_rex(True, src, 0, dst)
+        self._emit_rex(True, dst, 0, src)
         self.buf.append(0x0F)
         self.buf.append(0xAF)
         self.buf.append(self._modrm_rr(dst, src))
@@ -269,6 +276,65 @@ class Asm:
         self.buf.append(0x88)
         self._mem_modrm(src, base, disp)
 
+    def load_word16(self, dst, base, disp):
+        """movzx r64, word [base+disp]：加载 UTF-16 码元并零扩展。"""
+        self._emit_rex(True, dst, 0, base)
+        self.buf.append(0x0F)
+        self.buf.append(0xB7)
+        self._mem_modrm(dst, base, disp)
+
+    def store_word16(self, src, base, disp):
+        """mov word [base+disp], r16：把低 16 位存入内存。"""
+        # legacy 前缀 66 必须在 REX 之前，否则 CPU 忽略 REX 导致 R11/R12 等被误读
+        self.buf.append(0x66)
+        self._emit_rex(False, src, 0, base)
+        self.buf.append(0x89)
+        self._mem_modrm(src, base, disp)
+
+    # ---------- [base + index*scale + disp] 索引寻址（SIB） ----------
+    _SCALE_BITS = {1: 0, 2: 1, 4: 2, 8: 3}
+
+    def _sib_modrm(self, reg, base, index, scale, disp):
+        b = base & 7
+        if disp == 0 and b != 5:
+            mod = 0
+        elif _is_int(disp, 8):
+            mod = 1
+        else:
+            mod = 2
+        self.buf.append((mod << 6) | ((reg & 7) << 3) | 4)   # r/m=4 -> SIB
+        self.buf.append((self._SCALE_BITS[scale] << 6)
+                        | ((index & 7) << 3) | b)
+        if mod == 1:
+            self.buf.append(_i8(disp))
+        elif mod == 2:
+            self.buf += _i32(disp).to_bytes(4, "little")
+
+    def load_idx(self, dst, base, index, scale, disp=0):
+        """mov dst, [base+index*scale+disp]（64 位）。"""
+        self._emit_rex(True, dst, index, base)
+        self.buf.append(0x8B)
+        self._sib_modrm(dst, base, index, scale, disp)
+
+    def store_idx(self, src, base, index, scale, disp=0):
+        """mov [base+index*scale+disp], src（64 位）。"""
+        self._emit_rex(True, src, index, base)
+        self.buf.append(0x89)
+        self._sib_modrm(src, base, index, scale, disp)
+
+    def load_byte_idx(self, dst, base, index, scale, disp=0):
+        """movzx dst, byte [base+index*scale+disp]。"""
+        self._emit_rex(True, dst, index, base)
+        self.buf.append(0x0F)
+        self.buf.append(0xB6)
+        self._sib_modrm(dst, base, index, scale, disp)
+
+    def store_byte_idx(self, src, base, index, scale, disp=0):
+        """mov byte [base+index*scale+disp], src（8 位）。"""
+        self._emit_rex(False, src, index, base)
+        self.buf.append(0x88)
+        self._sib_modrm(src, base, index, scale, disp)
+
     def lea_mem(self, dst, base, disp):
         """lea dst, [base+disp]：计算内存地址。"""
         self._emit_rex(True, dst, 0, base)
@@ -315,6 +381,10 @@ class Asm:
 
     def ret(self):
         self.buf.append(0xC3)
+
+    def syscall(self):
+        """syscall：Linux 用户态系统调用入口（0F 05），返回值在 RAX。"""
+        self.buf += b"\x0f\x05"
 
     def call_rip(self, target):
         """call [rip+disp32]：间接调用 IAT 项，符号在链接时由 pe64 解析。"""
@@ -435,8 +505,8 @@ class Asm:
         self._sse_rr(0x66, 0x6E, xmm, gpr, w=True)
 
     def movq_rr_xmm(self, gpr, xmm):
-        # movq r64, xmm：66 REX.W 0F 7E /r
-        self._sse_rr(0x66, 0x7E, gpr, xmm, w=True)
+        # movq r64, xmm：66 REX.W 0F 7E /r（reg=xmm 源，r/m=gpr 目标）
+        self._sse_rr(0x66, 0x7E, xmm, gpr, w=True)
 
     # ---------- 回填 ----------
     def extern_fixups(self):

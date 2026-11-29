@@ -1,0 +1,105 @@
+    def redraw_lineno(self):
+        c = self.lineno
+        t = self.text
+        try:
+            top = int(t.index("@0,0").split(".")[0])
+            bottom = int(t.index("@0,%d" % max(t.winfo_height(), 10)).split(".")[0])
+            total = int(t.index("end-1c").split(".")[0])
+        except Exception:
+            return
+        bottom = min(bottom + 1, total)
+        cw = max(c.winfo_width(), 92 if getattr(self.app, "inlay_hints", True) else 62)
+        ch = max(c.winfo_height(), 10)
+        try:
+            cur = int(t.index("insert").split(".")[0])
+        except Exception:
+            cur = -1
+        info0 = t.dlineinfo(f"{top}.0")
+        y0 = info0[1] if info0 else -1
+        # 可视区一次取回：旧实现每行一次 text.get，一屏 30 行就是 30 趟 Tcl 往返
+        try:
+            rows = t.get(f"{top}.0", f"{bottom}.end").split("\n")
+        except Exception:
+            rows = []
+        want_hint = bool(getattr(self.app, "inlay_hints", True)) and not getattr(self, "_large_file", False)
+        hints = []
+        if want_hint:
+            for ln in range(top, bottom + 1):
+                k = ln - top
+                hints.append(self._inlay_type(ln, rows[k] if k < len(rows) else ""))
+        else:
+            hints = [""] * (bottom - top + 1)
+        diag = {}
+        for m in getattr(self, "_problem_marks", []) or []:
+            try:
+                diag[m[0]] = "err" if (len(m) < 3 or m[2] == "error") else "warn"
+            except Exception:
+                pass
+        cov = getattr(self.app, "_last_coverage", None)
+        cov_exec = getattr(self.app, "_coverage_exec", set())
+        cov_offset = int(getattr(self.app, "_coverage_offset", 0) or 0)
+        cov_target = getattr(self.app, "_coverage_target", None)
+        cov_ok = bool(cov and cov_target and self.path and
+                      os.path.abspath(cov_target) == os.path.abspath(self.path))
+        # 内容不变就不重建 Canvas：整屏 delete+create 一屏 40 个图元约 4ms
+        sig = (top, bottom, cur, total, y0, cw, ch, cov_ok, cov_offset,
+               tuple(hints), tuple(sorted(diag.items())),
+               tuple(sorted(self.breakpoints)), tuple(sorted(self._folded)),
+               tuple(sorted(getattr(self, "test_fails", ()) or ())),
+               self._exec_line,
+               id(cov) if cov_ok else 0)
+        if sig == getattr(self, "_lineno_sig", None):
+            return
+        self._lineno_sig = sig
+
+        c.delete("all")
+        c.create_line(cw - 1, 0, cw - 1, ch, fill=THEME["border_soft"])
+        mono = self.app.mono
+        fsize = self.app.font_size
+        for ln in range(max(1, top), bottom + 1):
+            info = t.dlineinfo(f"{ln}.0")
+            if not info:
+                continue
+            y, hh = info[1], info[3]
+            if ln == self._exec_line:
+                c.create_text(21, y + hh / 2, text="▶", anchor="w", fill=THEME["green"],
+                              font=(mono, fsize - 2, "bold"))
+            if ln in self.breakpoints:
+                cond = ln in getattr(self, "bp_conditions", {})
+                c.create_oval(7, y + hh / 2 - 4, 15, y + hh / 2 + 4,
+                              fill=THEME["red"], outline=THEME["yellow"] if cond else "",
+                              width=1 if cond else 0)
+            if ln in getattr(self, "test_fails", ()):
+                c.create_text(6, y + hh / 2, text="✖", anchor="w", fill=THEME["red"],
+                              font=(mono, max(7, fsize - 2), "bold"))
+            if ln in self._fold_ranges:
+                c.create_text(25, y + hh / 2,
+                              text="▾" if ln in self._folded else "▸",
+                              anchor="w", fill=THEME["accent"],
+                              font=(mono, fsize - 2, "bold"))
+            if ln == cur:
+                c.create_rectangle(0, y, cw - 1, y + hh, fill=THEME["hover_soft"], width=0)
+                c.create_rectangle(0, y, 2, y + hh, fill=THEME["curline_mark"], width=0)
+            # 3.2.3 覆盖率行号栏：绿=命中，红=可执行但未命中
+            if cov_ok and (ln - cov_offset) in cov_exec:
+                hit = (cov or {}).get(ln - cov_offset, 0)
+                c.create_rectangle(3, y + 1, 5, y + max(2, hh - 1),
+                                   fill=THEME["green"] if hit else THEME["red"], width=0)
+            # 3.2.3 诊断标记：错误红色下划线，警告黄色下划线
+            if ln in diag:
+                c.create_rectangle(6, y + max(1, hh - 2), cw - 14, y + max(1, hh - 1),
+                                   fill=THEME["red"] if diag[ln] == "err" else THEME["yellow"], width=0)
+            if want_hint:
+                hint = hints[ln - top] if ln - top < len(hints) else ""
+                if hint:
+                    c.create_text(cw - 38, y + hh // 2, text=hint, anchor="e",
+                                  fill=THEME["doc"],
+                                  font=(mono, max(7, fsize - 3)))
+            if ln == cur:
+                c.create_text(cw - 12, y + hh // 2, text=str(ln), anchor="e",
+                              fill=THEME["accent"],
+                              font=(mono, fsize - 1, "bold"))
+            else:
+                c.create_text(cw - 12, y + hh // 2, text=str(ln), anchor="e",
+                              fill=THEME["muted_dim"],
+                              font=(mono, fsize - 1))

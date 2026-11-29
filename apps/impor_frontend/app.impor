@@ -1,0 +1,191 @@
+// apps/impor_frontend/app.impor — 前端批次 GUI 演示：持久化 + 批量表单 + 虚拟列表
+//
+// 跑法（仓库根）：python Impor.py run apps/impor_frontend/app.impor
+//
+// 演示三件事：
+//   1. 状态持久化：增删/翻页写 localStorage（br.save），启动时 br.load 恢复条目与页码
+//   2. 批量表单：br.values 一次读回 #inp-title 与 #inp-note
+//   3. 虚拟列表：200 条只渲染当前窗口（std.vlist），上一页/下一页翻窗
+// 纯逻辑（切片/分页/回环）由 selftest.impor 无头验收；本文件是真宿主演示。
+
+import std.browser as br
+import std.ui as ui
+import std.vlist as vl
+import std.json as json
+
+var ROOT = "C:\\Users\\41482\\Desktop\\总Impor文件\\ImporWorkAI\\Impor 5.2.0"
+var HOST = ROOT + "\\bindings\\webview2\\impor_webview_host.exe"
+var HDIR = ROOT + "\\bindings\\webview2"
+var PIPE = "impor_frontend"
+var SHOT = "C:\\TempShots\\impor_frontend.png"
+var KEY = "impor_front_state"
+var PAGE_SIZE = 5
+
+var C =-1
+var ITEMS = []
+var PAGE = 0
+var PASS = 0
+var FAIL = 0
+
+def ok(name, cond, info) {
+    if cond {
+        set PASS = PASS + 1
+        print("[PASS] " + name + "  " + to_str(info))
+    } else {
+        set FAIL = FAIL + 1
+        print("[FAIL] " + name + "  " + to_str(info))
+    }
+    return 0
+}
+
+def start_host() {
+    var par = "--html ..\\..\\apps\\impor_frontend\\index.html --title Impor-Frontend --w 900 --h 640 --pipe " + PIPE + " --shot " + SHOT + " --shot-delay 10000"
+    var rc = ffi_call("C:/Windows/System32/shell32.dll", "ShellExecuteW",[0, "open", HOST, par, HDIR, 1], "int",["int", "str", "str", "str", "str", "int"])
+    print("宿主启动 rc=" + to_str(rc) + "（> 32 表示成功）")
+    return rc
+}
+
+def persist() {
+    br.save(C, KEY, { "items": ITEMS, "page": PAGE })
+    return 0
+}
+
+def render() {
+    var start = vl.page_offset(PAGE, PAGE_SIZE)
+    var slice = vl.window(ITEMS, start, PAGE_SIZE)
+    var h = ""
+    var i = 0
+    while i < len(slice) {
+        var gi = start + i
+        h += "<li class='item'><span class='idx'>#" + to_str(gi) + "</span><span class='t'>" + to_str(slice[i]) + "</span></li>"
+        set i = i + 1
+    }
+    ui.html(C, "#rows", h)
+    var pages = vl.page_count(len(ITEMS), PAGE_SIZE)
+    ui.text(C, "#status", "第 " + to_str(PAGE + 1) + "/" + to_str(pages) + " 页，共 " + to_str(len(ITEMS)) + " 条")
+    return 0
+}
+
+def on_add(e) {
+    var vals = br.values(C,["#inp-title", "#inp-note"], 1000)
+    var title = trim(to_str(json.get(vals, "#inp-title", "")))
+    var note = trim(to_str(json.get(vals, "#inp-note", "")))
+    if len(title) == 0 {
+        ui.text(C, "#status", "标题不能为空，已拦住")
+        return 0
+    }
+    var row = title
+    if len(note) > 0 {
+        set row = title + " — " + note
+    }
+    arrappend(ITEMS, row)
+    set PAGE = vl.clamp_page(PAGE, len(ITEMS), PAGE_SIZE)
+    ui.value(C, "#inp-title", "")
+    ui.value(C, "#inp-note", "")
+    persist()
+    render()
+    ui.append_text(C, "#log", "\n[Impor] 新增一条：" + row)
+    return 0
+}
+
+def on_prev(e) {
+    set PAGE = vl.clamp_page(PAGE - 1, len(ITEMS), PAGE_SIZE)
+    persist()
+    render()
+    return 0
+}
+
+def on_next(e) {
+    set PAGE = vl.clamp_page(PAGE + 1, len(ITEMS), PAGE_SIZE)
+    persist()
+    render()
+    return 0
+}
+
+def drain(routes, rounds) {
+    var j = 0
+    while j < rounds {
+        var d = br.dispatch(C, routes, 600)
+        if d == nil {
+            set j = rounds
+        }
+        set j = j + 1
+    }
+    return 0
+}
+
+def main() {
+    print("=== Impor 前端批次：持久化 / 批量表单 / 虚拟列表 ===")
+    start_host()
+    var tries = 0
+    while tries < 12 {
+        set C = br.connect(PIPE, 2000)
+        if br.valid(C) {
+            set tries = 12
+        } else {
+            print("等宿主管道… 第 " + to_str(tries + 1) + " 次")
+        }
+        set tries = tries + 1
+    }
+    if !br.valid(C) {
+        print("连不上宿主管道")
+        exit(2)
+    }
+    print("管道已连接 = " + to_str(C))
+    sleep(0.6)
+
+    // 1. 启动状态恢复：localStorage 里有就还原，没有就种 200 条演示数据
+    var saved = br.load(C, KEY, 1000)
+    if saved != nil {
+        var arr = json.get(saved, "items", nil)
+        if arr != nil {
+            set ITEMS = arr
+        }
+        set PAGE = vl.clamp_page(int(json.get(saved, "page", 0)), len(ITEMS), PAGE_SIZE)
+        ui.append_text(C, "#log", "\n[Impor] 从 localStorage 恢复 " + to_str(len(ITEMS)) + " 条")
+    } else {
+        var i = 0
+        while i < 200 {
+            arrappend(ITEMS, "示例条目 " + to_str(i + 1))
+            set i = i + 1
+        }
+        ui.append_text(C, "#log", "\n[Impor] 无存档，种入 200 条演示数据")
+    }
+    render()
+
+    var routes = { "#add-btn": on_add, "#prev": on_prev, "#next": on_next }
+    br.on(C, "#add-btn", "click")
+    br.on(C, "#prev", "click")
+    br.on(C, "#next", "click")
+
+    // 首屏只渲染当前窗口 5 条
+    var n0 = br.count(C, "li.item", 1000)
+    ok("虚拟列表首屏 5 行", n0 == PAGE_SIZE, "DOM 条目=" + to_str(n0))
+
+    // 批量表单：两个输入框一次读回，添加一条
+    ui.value(C, "#inp-title", "复盘前端批次")
+    ui.value(C, "#inp-note", "持久化 + 虚拟列表")
+    br.click(C, "#add-btn")
+    drain(routes, 8)
+    var n1 = br.count(C, "li.item", 1000)
+    var total = len(ITEMS)
+    ok("批量读表单并入库", n1 == PAGE_SIZE and total == 201, "条目=" + to_str(total) + "，本屏=" + to_str(n1))
+
+    // 翻到下一页，窗口切片跟随
+    br.click(C, "#next")
+    drain(routes, 8)
+    var n2 = br.count(C, "li.item", 1000)
+    ok("翻页后仍只渲染窗口", n2 == PAGE_SIZE, "本屏=" + to_str(n2))
+
+    ui.append_text(C, "#log", "\n[Impor] 核对完成：PASS " + to_str(PASS) + " / FAIL " + to_str(FAIL))
+    print("")
+    print("== 结果：PASS " + to_str(PASS) + " / FAIL " + to_str(FAIL) + " ==")
+    print("截图：" + SHOT + "（宿主 10 秒后自己截）")
+    sleep(11.0)
+    br.close(C)
+    if FAIL > 0 {
+        exit(1)
+    }
+}
+
+main()

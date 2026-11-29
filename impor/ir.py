@@ -54,7 +54,7 @@ import json
 #   CALLMETHOD  dst, 对象, 方法名, 参数...
 #   SUPERCALL   dst, 起始类名, 方法名, self, 参数...
 
-IR_VERSION = "5.6.0"
+IR_VERSION = "5.14.0"
 
 
 class _IRThrow(Exception):
@@ -118,12 +118,15 @@ class Lit:
 class Instr:
     """一条三地址码指令。args 里的元素只允许是 str（名字/标签）或 Lit（字面量）。"""
 
-    __slots__ = ("op", "args", "lineno")
+    __slots__ = ("op", "args", "lineno", "synthetic")
 
-    def __init__(self, op, args=(), lineno=0):
+    def __init__(self, op, args=(), lineno=0, synthetic=False):
         self.op = op
         self.args = tuple(args)
         self.lineno = int(lineno or 0)
+        # 5.10.0：lower 合成的不可达兜底指令（如函数末尾 RETURN None）标记，
+        # 供类型推断跳过，避免 SSA 重排后位置漂移导致 str+none 误并为 unknown。
+        self.synthetic = bool(synthetic)
 
     def __repr__(self):
         return "Instr(%s, %r)" % (self.op, self.args)
@@ -687,6 +690,11 @@ class Evaluator:
             if callable(f):
                 return f(*args)
             raise IRError("实例 %s 没有方法 %s" % (obj.cls.name, name), code="IR3014")
+        # 原生 dict 没有 Impor 的 has/contains（语义同 key in dict），在此补齐
+        if isinstance(obj, dict) and name in ("has", "contains"):
+            if len(args) != 1:
+                raise IRError("dict.has 需要 1 个参数", code="IR3014")
+            return args[0] in obj
         meth = getattr(obj, name, None)
         if callable(meth):
             return meth(*args)

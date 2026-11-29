@@ -1,0 +1,93 @@
+# apps/impor_httpd/server.impor — 用 Impor 写的 HTTP 服务（v5.10.0）
+#
+# 运行：
+#   python Impor.py run apps/impor_httpd/server.impor 8080
+# 然后浏览器打开 http://127.0.0.1:8080/
+#
+# 这个例子刻意把「路由参数、query、form、JSON、静态文件、错误处理」都摆出来，
+# 每一条都能被 verify.impor 自动验回来。
+
+import std.httpd as web
+import std.json as json
+
+var START = clock()
+
+def index(req) {
+    return web.html(200, "<!doctype html><html lang=\"zh\"><meta charset=\"utf-8\">"
+        + "<title>Impor-httpd</title>"
+        + "<h1>你好，这是 Impor 写的 HTTP 服务</h1>"
+        + "<p>协议解析、路由、keep-alive 全部在 .impor 里；C 只负责 listen/accept/recv/send。</p>"
+        + "<ul><li><a href=\"/hello\">/hello</a></li>"
+        + "<li><a href=\"/json?name=中文\">/json?name=中文</a></li>"
+        + "<li><a href=\"/users/42\">/users/42</a></li>"
+        + "<li><a href=\"/static/index.html\">/static/index.html</a></li></ul>")
+}
+
+def hello(req) {
+    return web.text(200, "你好，Impor！")
+}
+
+def api_json(req) {
+    var name = json.get(req["query"], "name", "世界")
+    return web.json_resp(200, { "message": "你好，" + to_str(name), "query": req["query"] })
+}
+
+def user(req) {
+    return web.json_resp(200, { "id": req["params"]["id"], "from": "路径参数 :id" })
+}
+
+def echo(req) {
+    return web.json_resp(200, {
+        "method": req["method"],
+        "path": req["path"],
+        "body": req["body"],
+        "bytes": len(req["body"]),
+        "peer": req["peer"]
+    })
+}
+
+def form(req) {
+    return web.json_resp(200, { "form": req["form"] })
+}
+
+def health(req) {
+    return web.json_resp(200, {
+        "ok": true,
+        "version": web.VERSION,
+        "served": web.served(),
+        "uptime_s": round(clock() - START),
+        "connections": 0
+    })
+}
+
+def boom(req) {
+    # 故意制造异常：应该被 _dispatch 兜成 500，而不是把工作线程带走
+    var x = 1
+    return x / 0
+}
+
+def move(req) {
+    return web.redirect(302, "/hello")
+}
+
+var r = web.router()
+web.route(r, "GET", "/", index)
+web.route(r, "GET", "/hello", hello)
+web.route(r, "GET", "/json", api_json)
+web.route(r, "GET", "/users/:id", user)
+web.route(r, "POST", "/echo", echo)
+web.route(r, "POST", "/form", form)
+web.route(r, "GET", "/health", health)
+web.route(r, "GET", "/boom", boom)
+web.route(r, "GET", "/move", move)
+web.mount(r, "/static/", "apps/impor_httpd/public")
+
+var port = 8080
+var av = args()
+if len(av) > 0 {
+    set port = int(av[0])
+}
+
+web.set_verbose(true)
+print("起始时间 " + to_str(now()))
+web.serve("127.0.0.1", port, 4, r)

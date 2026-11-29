@@ -144,8 +144,9 @@ class TestRejections(unittest.TestCase):
         with self.assertRaises(UnsupportedNode) as ctx:
             run_ir(src, "box.impor")
         err = ctx.exception
-        self.assertIn("ClassDef", str(err))
-        self.assertEqual(err.lineno, 2)
+        # 类本身支持；被拒的是类体里的普通赋值（非 set self.x），位置落在第 3 行
+        self.assertIn("Assign", str(err))
+        self.assertEqual(err.lineno, 3)
         self.assertEqual(err.filename, "box.impor")
 
     def test_nested_def_rejected(self):
@@ -180,17 +181,23 @@ class TestCLI(unittest.TestCase):
             text = fh.read()
         self.assertIn("func __main__", text)
         self.assertIn("== IR 统计 ==", r.stdout)
-        code_out = [ln for ln in r.stdout.splitlines() if ln and not ln.startswith("IR 已写入")]
-        code_out = [ln for ln in code_out if not ln.startswith("函数 ")
-                    and not ln.startswith("== IR")]
+        # 统计信息集中在末尾的 "== IR 统计 ==" 之后，在此截断；并排除写入提示
+        code_out = []
+        for ln in r.stdout.splitlines():
+            if ln.strip().startswith("== IR 统计 =="):
+                break
+            if ln.strip() and not ln.strip().startswith("IR 已写入"):
+                code_out.append(ln)
         with open(src_path, encoding="utf-8") as fh:
             expected = run_interp(fh.read(), os.path.basename(src_path))
         self.assertEqual(expected, code_out)
 
     def test_cli_rejects_unsupported_with_exit_code(self):
-        src_path = os.path.join(EXAMPLES, "demo_23_stack.impor")
-        if not os.path.isfile(src_path):
-            self.skipTest("缺少 demo_23_stack.impor")
+        # 用一个真正不支持的语法（lambda 闭包）验证拒绝路径，而非已支持的类示例
+        tmp = tempfile.mkdtemp()
+        src_path = os.path.join(tmp, "unsupported.impor")
+        with open(src_path, "w", encoding="utf-8") as fh:
+            fh.write("var f = lambda x: x + 1\nprint(f(2))\n")
         r = self._run_cli(["ir", src_path])
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         self.assertIn("IR 暂不支持", r.stderr)

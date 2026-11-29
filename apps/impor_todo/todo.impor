@@ -1,0 +1,177 @@
+// apps/impor_todo/todo.impor — 真实页面：表单提交 + 列表多条渲染 + 局部刷新（纯 .impor，v5.14.0）
+//
+// 跑法：
+//   python Impor.py run apps/impor_todo/todo.impor
+//
+// 验证的不是卡片演示，而是一个页面应用该有的三件事：
+//   1. 表单：读回输入框的值，Impor 侧做非空校验，空值被拦住、列表不变
+//   2. 列表：模型在 Impor 侧，增/删后只重渲染 #task-list 与 #status 两块（局部刷新，不整页重载）
+//   3. 读回核对：从 DOM 数条目、读最后一条文本，和 Impor 模型逐项比对
+// 页面内只有一段事件委托的胶水 JS，状态、数据、校验全在 .impor。
+
+import std.browser as br
+import std.ui as ui
+import std.json as json
+
+var ROOT = "C:\\Users\\41482\\Desktop\\总Impor文件\\ImporWorkAI\\Impor 5.2.0"
+var HOST = ROOT + "\\bindings\\webview2\\impor_webview_host.exe"
+var HDIR = ROOT + "\\bindings\\webview2"
+var PIPE = "impor_todo"
+var SHOT = "C:\\TempShots\\impor_todo.png"
+
+var C =-1
+var ITEMS = []
+var PASS = 0
+var FAIL = 0
+var REJECTED = 0
+
+def ok(name, cond, info) {
+    if cond {
+        set PASS = PASS + 1
+        print("[PASS] " + name + "  " + to_str(info))
+    } else {
+        set FAIL = FAIL + 1
+        print("[FAIL] " + name + "  " + to_str(info))
+    }
+    return 0
+}
+
+def start_host() {
+    var par = "--html ..\\..\\apps\\impor_todo\\index.html --title Impor-Todo --w 900 --h 620 --pipe " + PIPE + " --shot " + SHOT + " --shot-delay 10000"
+    var rc = ffi_call("C:/Windows/System32/shell32.dll", "ShellExecuteW",[0, "open", HOST, par, HDIR, 1], "int",["int", "str", "str", "str", "str", "int"])
+    print("宿主启动 rc=" + to_str(rc) + "（> 32 表示成功）")
+    return rc
+}
+
+// 局部刷新：只重绘列表块与状态行，不碰页面其它部分
+def render() {
+    var h = ""
+    var i = 0
+    while i < len(ITEMS) {
+        var li = "<li class='item'><span class='t'>" + to_str(ITEMS[i]) + "</span><button class='del' data-i='" + to_str(i) + "'>删除</button></li>"
+        set h = h + li
+        set i = i + 1
+    }
+    ui.html(C, "#task-list", h)
+    if len(ITEMS) == 0 {
+        ui.text(C, "#status", "还没有事项")
+    } else {
+        ui.text(C, "#status", "共 " + to_str(len(ITEMS)) + " 条（只局部刷新 #task-list 与 #status）")
+    }
+    return 0
+}
+
+def on_add(e) {
+    var v = trim(br.read_value(C, "#task-input", 1000))
+    if len(v) == 0 {
+        set REJECTED = REJECTED + 1
+        ui.text(C, "#status", "内容不能为空，已拦住（列表不变）")
+        ui.append_text(C, "#log", "\n[Impor] 空提交被校验拦下，条目数不变")
+        return 0
+    }
+    arrappend(ITEMS, v)
+    ui.value(C, "#task-input", "")
+    render()
+    ui.append_text(C, "#log", "\n[Impor] 新增一条：" + v)
+    return 0
+}
+
+def on_del(e) {
+    var idx = int(to_str(json.get(e, "v", "0")))
+    var kept = []
+    var k = 0
+    while k < len(ITEMS) {
+        if k != idx {
+            arrappend(kept, ITEMS[k])
+        }
+        set k = k + 1
+    }
+    set ITEMS = kept
+    render()
+    ui.append_text(C, "#log", "\n[Impor] 删除第 " + to_str(idx) + " 条，剩余 " + to_str(len(ITEMS)) + " 条")
+    return 0
+}
+
+def drain(routes, rounds) {
+    var j = 0
+    while j < rounds {
+        var d = br.dispatch(C, routes, 600)
+        if d == nil {
+            set j = rounds
+        }
+        set j = j + 1
+    }
+    return 0
+}
+
+def main() {
+    print("=== Impor 真实页面：表单 + 列表 + 局部刷新 ===")
+    start_host()
+    var tries = 0
+    while tries < 12 {
+        set C = br.connect(PIPE, 2000)
+        if br.valid(C) {
+            set tries = 12
+        } else {
+            print("等宿主管道… 第 " + to_str(tries + 1) + " 次")
+        }
+        set tries = tries + 1
+    }
+    if !br.valid(C) {
+        print("连不上宿主管道")
+        exit(2)
+    }
+    print("管道已连接 = " + to_str(C))
+    sleep(0.6)
+
+    // 初始模型两条，先局部渲染一次
+    arrappend(ITEMS, "交作业")
+    arrappend(ITEMS, "复盘代码")
+    render()
+
+    var routes = { "#add-btn": on_add, ".del": on_del }
+    br.on(C, "#add-btn", "click")
+
+    // 1. 表单正常提交：输入 → 点添加 → 事件回传 → Impor 入模 → 局部刷新
+    var n0 = br.count(C, "li.item", 1000)
+    ok("初始列表 2 条", n0 == 2, "DOM 条目=" + to_str(n0))
+    ui.value(C, "#task-input", "去图书馆还书")
+    br.click(C, "#add-btn")
+    drain(routes, 8)
+    var n1 = br.count(C, "li.item", 1000)
+    var last = trim(br.read_text(C, "#task-list li.item:last-child .t", 1000))
+    ok("提交后列表 3 条", n1 == 3, "DOM 条目=" + to_str(n1))
+    ok("最后一条与模型一致", last == "去图书馆还书", "读回=" + last)
+
+    // 2. 校验：空白输入被拦下，条目数不变
+    ui.value(C, "#task-input", "   ")
+    br.click(C, "#add-btn")
+    drain(routes, 8)
+    var n2 = br.count(C, "li.item", 1000)
+    ok("空提交被拦住", n2 == 3 and REJECTED == 1, "DOM 条目=" + to_str(n2) + "，拦截=" + to_str(REJECTED))
+
+    // 3. 删除第二条：事件委托回传下标 → Impor 出模 → 局部刷新
+    br.click(C, ".del[data-i='1']")
+    drain(routes, 8)
+    var n3 = br.count(C, "li.item", 1000)
+    ok("删除后剩 2 条", n3 == 2, "DOM 条目=" + to_str(n3))
+    var left = []
+    var q = 0
+    while q < len(ITEMS) {
+        arrappend(left, to_str(ITEMS[q]))
+        set q = q + 1
+    }
+    ok("模型与 DOM 同步", strjoin(left, "|") == "交作业|去图书馆还书", strjoin(left, "|"))
+
+    ui.append_text(C, "#log", "\n[Impor] 核对完成：PASS " + to_str(PASS) + " / FAIL " + to_str(FAIL))
+    print("")
+    print("== 结果：PASS " + to_str(PASS) + " / FAIL " + to_str(FAIL) + " ==")
+    print("截图：" + SHOT + "（宿主 10 秒后自己截）")
+    sleep(11.0)
+    br.close(C)
+    if FAIL > 0 {
+        exit(1)
+    }
+}
+
+main()

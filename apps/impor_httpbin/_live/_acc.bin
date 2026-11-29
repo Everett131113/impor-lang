@@ -1,0 +1,13 @@
+HTTP/1.1 200 OK
+Server: Impor-httpdbin/5.14.0
+Content-Type: application/json; charset=utf-8
+Content-Length: 62
+Connection: keep-alive
+Access-Control-Allow-Origin: *
+Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS
+Access-Control-Allow-Headers: Content-Type, Authorization
+Access-Control-Max-Age: 600
+Vary: Origin
+X-Request-No: 3
+
+{"ok":true,"size":16,"path":"apps/impor_httpbin/_live/u1.bin"}

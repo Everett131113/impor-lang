@@ -1,0 +1,1827 @@
+legacy_3614: 3 条旧语法用例已分类跳过（--all 可跑全量）
+....................ss....F.FF..........................[Impor 调试器] C:\Users\41482\AppData\Local\Temp\tmp0n19wji1\dbg.impor  （输入 help 查看命令）
+
+[暂停] 第 2 行
+     2 | var total = 0
+断点已设在第 5 行
+
+[暂停] 第 5 行
+     5 |     return s
+s = 30
+调用栈（自顶向下）:
+ -> add（第5行）
+    <main>（第2行）
+[已退出调试]
+.[Impor 调试器] C:\Users\41482\AppData\Local\Temp\tmpxyr82ty9\err.impor  （输入 help 查看命令）
+
+[暂停] 第 2 行
+     2 | def a()
+impor: 运行错误: 第3行 列11: ZeroDivisionError: division by zero [E1001]  · C:\Users\41482\AppData\Local\Temp\tmpxyr82ty9\err.impor
+  2 │ def a()
+  3 │     var z = 1 / 0
+    │           ^^^^^^^
+  4 │ a()
+  为什么： 除数是 0，数学上没有定义，运行无法继续。
+  修复： 在除法前判断除数（if b != 0 { ... }），或先检查数据来源是否可能为 0。
+  文档： docs/errors.md#E1001
+调用栈（自顶向下）:
+  a（第4行）
+.................................................................................................................................................................................................F.............................................................................................................F.....已创建: t_script.impor（模板: script）
+已创建: t_lib.impor（模板: lib）
+已创建: t_game.impor（模板: game）
+impor: 未知模板 nope（可选: script|lib|game|pkg）
+......impor: 未找到测试文件（目录 C:\Users\41482\AppData\Local\Temp\tmpdr7b88eu 下无含 test 的 .impor 文件；可运行 impor test examples/ 或指定测试文件）
+.ok
+✓ 通过 C:\Users\41482\AppData\Local\Temp\tmpkd2mgxai\test_ok.impor（1 断言，0.00s）
+
+测试结果: 1 通过 / 0 失败（共 1 个文件，1 条断言，耗时 0.00s）
+impor: 测试失败: 第1行 列1: AssertionError: 断言失败 [E1007]  · C:\Users\41482\AppData\Local\Temp\tmpkd2mgxai\test_bad.impor
+  1 │ assert 1 == 2
+    │ ^^^^^^^^
+  为什么： assert 后面的条件求值为 false，说明代码假设不成立。
+  修复： 检查断言的前置条件，必要时在断言前打印相关变量，确认哪一步和预期不一致。
+  文档： docs/errors.md#E1007
+ok
+✓ 通过 C:\Users\41482\AppData\Local\Temp\tmpkd2mgxai\test_ok.impor（1 断言，0.00s）
+
+测试结果: 1 通过 / 1 失败（共 2 个文件，2 条断言，耗时 0.01s）
+.................................................................................................................impor: 未知示例 no_such_demo（impor demo 查看列表）
+.......构建成功：C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\impor_t36_xvpb0k_z\game.exe
+  大小：257.0 KB（263168 字节）
+  耗时：4.53s（转译 0.07s / gcc.exe -O3 4.28s）
+  编译器：gcc.exe -O3（gcc.exe）
+  后端：完整 Val 值模型（整数 int64 语义，溢出报 E1012）
+  优化：-O3 + -flto
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+..构建成功：C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\impor_t36_5_6b0t6r\game.exe
+  大小：248.0 KB（253952 字节）
+  耗时：4.01s（转译 0.13s / gcc.exe -O3 3.64s）
+  编译器：gcc.exe -O3（gcc.exe）
+  后端：完整 Val 值模型（整数 int64 语义，溢出报 E1012）
+  优化：-O3 + -flto
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+.构建成功：C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\impor_t36__xeg0x_z\game.exe
+  大小：126.5 KB（129536 字节）
+  耗时：1.80s（转译 0.14s / gcc.exe -O3 1.46s）
+  编译器：gcc.exe -O3（gcc.exe）
+  后端：数值快路径（64 位整数，溢出报 E1012 并中止）
+  优化：-O3 + -flto
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+....构建成功：C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\impor_t36_b34opps2\game.exe
+  大小：307.5 KB（314880 字节）
+  耗时：9.02s（转译 0.21s / gcc.exe -O3 8.59s）
+  编译器：gcc.exe -O3（gcc.exe）
+  后端：完整 Val 值模型（整数 int64 语义，溢出报 E1012）
+  优化：-O3 + -flto
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+E.构建成功：C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\impor_t36_e9tswdp1\game.exe
+  大小：126.5 KB（129536 字节）
+  耗时：1.83s（转译 0.11s / gcc.exe -O3 1.49s）
+  编译器：gcc.exe -O3（gcc.exe）
+  后端：数值快路径（64 位整数，溢出报 E1012 并中止）
+  优化：-O3 + -flto
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+E..........F........构建成功：C:\Users\41482\AppData\Local\Temp\impor_t37_yeyyxz58.exe
+  大小：126.5 KB（129536 字节）
+  耗时：1.78s（转译 0.07s / gcc.exe -O3 1.47s）
+  编译器：gcc.exe -O3（gcc.exe）
+  后端：数值快路径（64 位整数，溢出报 E1012 并中止）
+  优化：-O3 + -flto
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+E..构建成功：C:\Users\41482\AppData\Local\Temp\impor_t37_a58oe3wf.exe
+  大小：249.5 KB（255488 字节）
+  耗时：4.18s（转译 0.13s / gcc.exe -O3 3.82s）
+  编译器：gcc.exe -O3（gcc.exe）
+  后端：完整 Val 值模型（整数 int64 语义，溢出报 E1012）
+  内联：1 处单表达式小函数已在调用点展开（报错位置仍指向调用点）
+  优化：-O3 + -flto
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+...构建成功：C:\Users\41482\AppData\Local\Temp\impor_t37_hgvc2cuk.exe
+  大小：245.5 KB（251392 字节）
+  耗时：4.00s（转译 0.12s / gcc.exe -O3 3.61s）
+  编译器：gcc.exe -O3（gcc.exe）
+  后端：完整 Val 值模型（整数 int64 语义，溢出报 E1012）
+  优化：-O3 + -flto
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+..s...........F...................................s..........sss.ss.............EEEEEFFss.....EEEEE.....F..F.EEE........构建成功：C:\Users\41482\AppData\Local\Temp\impor_v39_2cvo95x3.impor.exe
+  大小：250.5 KB（256512 字节）
+  耗时：3.62s（转译 0.11s / gcc.exe -O3 3.34s）
+  编译器：gcc.exe -O3（gcc.exe）
+  后端：完整 Val 值模型（整数 int64 语义，溢出报 E1012）
+  内联：1 处单表达式小函数已在调用点展开（报错位置仍指向调用点）
+  优化：-O3 + -flto
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+.构建成功：C:\Users\41482\AppData\Local\Temp\impor_v39_dpj3oumf.impor.exe
+  大小：256.0 KB（262144 字节）
+  耗时：4.56s（转译 0.12s / gcc.exe -O3 4.25s）
+  编译器：gcc.exe -O3（gcc.exe）
+  后端：完整 Val 值模型（整数 int64 语义，溢出报 E1012）
+  优化：-O3 + -flto
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+.EE....构建成功：C:\Users\41482\AppData\Local\Temp\impor_v39_0ld1dlk4.impor.exe
+  大小：256.0 KB（262144 字节）
+  耗时：4.75s（转译 0.13s / gcc.exe -O3 4.44s）
+  编译器：gcc.exe -O3（gcc.exe）
+  后端：完整 Val 值模型（整数 int64 语义，溢出报 E1012）
+  优化：-O3 + -flto
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+EF.......F构建成功：C:\Users\41482\AppData\Local\Temp\impor_v40_uc3ur50u.impor.exe
+  大小：249.5 KB（255488 字节）
+  耗时：3.70s（转译 0.06s / gcc.exe -O3 3.40s）
+  编译器：gcc.exe -O3（gcc.exe）
+  后端：完整 Val 值模型（整数 int64 语义，溢出报 E1012）
+  优化：-O3 + -flto
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+....s..........impor pkg: 已升级 upgprobe → 2.0.0
+.impor pkg: 已升级 upgprobe → 2.0.0
+impor pkg: 已刷新 vendor 副本 C:\Users\41482\AppData\Local\Temp\upg_vrc3qmg2\proj\lib\upgprobe
+........F............F.F.......构建成功：C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\impor_v41for_mp4bhmmf\case.exe
+  大小：127.0 KB（130048 字节）
+  耗时：1.57s（转译 0.10s / gcc.exe -O3 1.26s）
+  编译器：gcc.exe -O3（gcc.exe）
+  后端：数值快路径（64 位整数，溢出报 E1012 并中止）
+  优化：-O3 + -flto
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+.构建成功：C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\impor_v41for_15dyiji9\case.exe
+  大小：127.0 KB（130048 字节）
+  耗时：2.25s（转译 0.09s / gcc.exe -O3 1.95s）
+  编译器：gcc.exe -O3（gcc.exe）
+  后端：数值快路径（64 位整数，溢出报 E1012 并中止）
+  优化：-O3 + -flto
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+..构建成功：C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\impor_v41for_iednjtn6\case.exe
+  大小：127.0 KB（130048 字节）
+  耗时：2.02s（转译 0.15s / gcc.exe -O3 1.63s）
+  编译器：gcc.exe -O3（gcc.exe）
+  后端：数值快路径（64 位整数，溢出报 E1012 并中止）
+  优化：-O3 + -flto
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+..构建成功：C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\impor_v41for_0el5wn_k\case.exe
+  大小：127.0 KB（130048 字节）
+  耗时：2.04s（转译 0.12s / gcc.exe -O3 1.71s）
+  编译器：gcc.exe -O3（gcc.exe）
+  后端：数值快路径（64 位整数，溢出报 E1012 并中止）
+  优化：-O3 + -flto
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+......F构建成功：C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\impor_v41nc_foruvgp4\case.exe
+  大小：248.5 KB（254464 字节）
+  耗时：4.04s（转译 0.20s / gcc.exe -O3 3.63s）
+  编译器：gcc.exe -O3（gcc.exe）
+  后端：完整 Val 值模型（整数 int64 语义，溢出报 E1012）
+  优化：-O3 + -flto
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+.E..已编译: C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\impor_v41nl_xfq_2emz\case.py
+.sssss..s.s.sssss...sssss....F.F构建成功：C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\impor_v42cc_v7iqptq_\case.exe
+  大小：248.5 KB（254464 字节）
+  耗时：4.01s（转译 0.12s / gcc.exe -O3 3.63s）
+  编译器：gcc.exe -O3（gcc.exe）
+  后端：完整 Val 值模型（整数 int64 语义，溢出报 E1012）
+  优化：-O3 + -flto
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+.E.已编译: C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\impor_v42cp_iul0vzfm\case.py
+......构建成功：C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\impor_v42conc_c_q85kkxqa\case.exe
+  大小：263.5 KB（269824 字节）
+  耗时：5.40s（转译 0.12s / gcc.exe -O3 5.08s）
+  编译器：gcc.exe -O3（gcc.exe）
+  后端：完整 Val 值模型（整数 int64 语义，溢出报 E1012）
+  优化：-O3 + -flto
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+..已编译: C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\impor_v42conc_mzffspkq\case.py
+..F..F构建成功：C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\impor_v42c_y9mj7hjg\case.exe
+  大小：265.0 KB（271360 字节）
+  耗时：6.46s（转译 0.11s / gcc.exe -O3 6.11s）
+  编译器：gcc.exe -O3（gcc.exe）
+  后端：完整 Val 值模型（整数 int64 语义，溢出报 E1012）
+  优化：-O3 + -flto
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+.E.已编译: C:\Users\41482\AppData\Local\Temp\impor_v42p_5d05g0ei.impor.py
+..已编译: C:\Users\41482\AppData\Local\Temp\impor_v42p_rgu6dz36.impor.py
+..✓ 通过 C:\Users\41482\AppData\Local\Temp\impor_v42t_6ik50gle\iso_test.impor（1 断言，0.00s）
+
+测试结果: 1 通过 / 0 失败（共 1 个文件，1 条断言，耗时 0.01s）
+..构建成功：C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\impor_v42_lnip0pe9\case.exe
+  大小：41.0 KB（41984 字节）
+  耗时：0.31s（转译 0.00s / 内置 tcc 0.11s）
+  后端：数值快路径（64 位整数，溢出报 E1012 并中止）
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+...构建成功：C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\impor_v42_b_uvq3kr\case.exe
+  大小：227.5 KB（232960 字节）
+  耗时：1.75s（转译 0.06s / gcc.exe -O3 1.47s）
+  编译器：gcc.exe -O3（gcc.exe）
+  后端：数值快路径（64 位整数，溢出报 E1012 并中止）
+  优化：-O3 + -flto
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+E..构建成功：C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\impor_v42_zxz516d1\case.exe
+  大小：127.0 KB（130048 字节）
+  耗时：1.97s（转译 0.12s / gcc.exe -O3 1.62s）
+  编译器：gcc.exe -O3（gcc.exe）
+  后端：数值快路径（64 位整数，溢出报 E1012 并中止）
+  优化：-O3 + -flto
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+.构建成功：C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\impor_v42_yjejs85a\case.exe
+  大小：126.5 KB（129536 字节）
+  耗时：1.94s（转译 0.14s / gcc.exe -O3 1.55s）
+  编译器：gcc.exe -O3（gcc.exe）
+  后端：数值快路径（64 位整数，溢出报 E1012 并中止）
+  优化：-O3 + -flto
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+E构建成功：C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\impor_v42_6vdnztzo\case.exe
+  大小：126.5 KB（129536 字节）
+  耗时：1.83s（转译 0.11s / gcc.exe -O3 1.48s）
+  编译器：gcc.exe -O3（gcc.exe）
+  后端：数值快路径（64 位整数，溢出报 E1012 并中止）
+  优化：-O3 + -flto
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+.构建成功：C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\impor_v42_k7px0455\case.exe
+  大小：127.0 KB（130048 字节）
+  耗时：2.24s（转译 0.21s / gcc.exe -O3 1.78s）
+  编译器：gcc.exe -O3（gcc.exe）
+  后端：数值快路径（64 位整数，溢出报 E1012 并中止）
+  优化：-O3 + -flto
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+.构建成功：C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\impor_v42_x3p595us\case.exe
+  大小：126.5 KB（129536 字节）
+  耗时：1.94s（转译 0.13s / gcc.exe -O3 1.57s）
+  编译器：gcc.exe -O3（gcc.exe）
+  后端：数值快路径（64 位整数，溢出报 E1012 并中止）
+  优化：-O3 + -flto
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+.构建成功：C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\impor_v42_9o1m1klc\case.exe
+  大小：127.0 KB（130048 字节）
+  耗时：2.55s（转译 0.15s / gcc.exe -O3 2.17s）
+  编译器：gcc.exe -O3（gcc.exe）
+  后端：数值快路径（64 位整数，溢出报 E1012 并中止）
+  优化：-O3 + -flto
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+.构建成功：C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\impor_v42genc_i8_e2z8h\case.exe
+  大小：250.0 KB（256000 字节）
+  耗时：5.10s（转译 0.15s / gcc.exe -O3 4.70s）
+  编译器：gcc.exe -O3（gcc.exe）
+  后端：完整 Val 值模型（整数 int64 语义，溢出报 E1012）
+  单态化：2 个原生实例（标注/泛型函数整段 long long / double，不经 Val 分派）
+  优化：-O3 + -flto
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+..已编译: C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\impor_v42gen_jtreg5st\case.py
+.........F......................s...s.构建成功：C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\impor_v431_err_ryksupcf\case.exe
+  大小：252.5 KB（258560 字节）
+  耗时：4.50s（转译 0.13s / gcc.exe -O3 4.08s）
+  编译器：gcc.exe -O3（gcc.exe）
+  后端：完整 Val 值模型（整数 int64 语义，溢出报 E1012）
+  优化：-O3 + -flto
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+.impor: build（C 后端，语法子集）不支持：未定义变量：cap（第 14 行第 8 列）。
+  解释器是唯一语义定义：先用 impor run C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\impor_v431_c_y901f_5g\case.impor 验证逻辑；C 后端只支持可静态翻译的子集，不支持即编译期拒绝。
+F.已编译: C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\impor_v431_py_9lhfxh5y\case.py
+.impor: build（C 后端，语法子集）不支持：未定义变量：cap（第 14 行第 8 列）。
+  解释器是唯一语义定义：先用 impor run C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\impor_v431_tcc_3q_22j06\case.impor 验证逻辑；C 后端只支持可静态翻译的子集，不支持即编译期拒绝。
+F.已编译: C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\impor_v431_py_rbbsww6x\case.py
+......impor: build（C 后端，语法子集）不支持：未定义变量：cap（第 14 行第 8 列）。
+  解释器是唯一语义定义：先用 impor run C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\impor_v43chan_c_fvptdelx\case.impor 验证逻辑；C 后端只支持可静态翻译的子集，不支持即编译期拒绝。
+F.已编译: C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\impor_v43chan_py_q0kscsnd\case.py
+.impor: build（C 后端，语法子集）不支持：未定义变量：cap（第 14 行第 8 列）。
+  解释器是唯一语义定义：先用 impor run C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\impor_v43chan_tcc_3e63hg79\case.impor 验证逻辑；C 后端只支持可静态翻译的子集，不支持即编译期拒绝。
+F....EF...F.........................sssEEs..EFimpor: 内部错误: OSError: [Errno 9] Bad file descriptor（设 IMPOR_DEBUG=1 可查看完整调试栈）
+impor: 内部错误现场已写入 C:\Users\41482\.impor\crash.log
+F.impor: 内部错误: OSError: [Errno 9] Bad file descriptor（设 IMPOR_DEBUG=1 可查看完整调试栈）
+impor: 内部错误现场已写入 C:\Users\41482\.impor\crash.log
+Fimpor: 内部错误: OSError: [Errno 9] Bad file descriptor（设 IMPOR_DEBUG=1 可查看完整调试栈）
+impor: 内部错误现场已写入 C:\Users\41482\.impor\crash.log
+Fimpor: 内部错误: OSError: [Errno 9] Bad file descriptor（设 IMPOR_DEBUG=1 可查看完整调试栈）
+impor: 内部错误现场已写入 C:\Users\41482\.impor\crash.log
+FEs.E..E.................s........FF............................E.....  ✗ mylib: 未安装（缓存缺少 C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\impor_v51_tj1_8jdv\cache\mylib）
+impor.lock 校验失败：1 处不一致
+impor pkg: [Errno 9] Bad file descriptor
+F..................................EEEEEEE..............
+======================================================================
+ERROR: test_build_smoke (test_v36.TestGame2048Smoke.test_build_smoke)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v36.py", line 192, in test_build_smoke
+    rc, exe, rout = build_exe(open(self.GAME, encoding="utf-8").read())
+                    ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v36.py", line 55, in build_exe
+    raise last
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v36.py", line 49, in build_exe
+    raise FileNotFoundError(exe)
+FileNotFoundError: C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\impor_t36_b34opps2\game.exe
+
+======================================================================
+ERROR: test_c_backend (test_v36.TestNumericUnderscore.test_c_backend)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v36.py", line 173, in test_c_backend
+    rc, exe, rout = build_exe('print(1_000_000 + 5)\n')
+                    ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v36.py", line 55, in build_exe
+    raise last
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v36.py", line 49, in build_exe
+    raise FileNotFoundError(exe)
+FileNotFoundError: C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\impor_t36_e9tswdp1\game.exe
+
+======================================================================
+ERROR: test_brace_c_backend (test_v37.TestBraceBlocks.test_brace_c_backend)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v37.py", line 77, in test_brace_c_backend
+    rc, exe, rout = build_exe(
+                    ~~~~~~~~~^
+        'if 1 > 0 { print("c-brace") }\n'
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    ...<3 lines>...
+        '}\n'
+        ^^^^^
+    )
+    ^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v37.py", line 40, in build_exe
+    r = subprocess.run([exe], capture_output=True, text=True, timeout=60)
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\run_tests.py", line 30, in _run_with_retry
+    return _ORIG_RUN(*args, **kwargs)
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 555, in run
+    with Popen(*popenargs, **kwargs) as process:
+         ~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1040, in __init__
+    self._execute_child(args, executable, preexec_fn, close_fds,
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                        pass_fds, cwd, env,
+                        ^^^^^^^^^^^^^^^^^^^
+    ...<5 lines>...
+                        gid, gids, uid, umask,
+                        ^^^^^^^^^^^^^^^^^^^^^^
+                        start_new_session, process_group)
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1555, in _execute_child
+    hp, ht, pid, tid = _winapi.CreateProcess(executable, args,
+                       ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+                             # no special security
+                             ^^^^^^^^^^^^^^^^^^^^^
+    ...<4 lines>...
+                             cwd,
+                             ^^^^
+                             startupinfo)
+                             ^^^^^^^^^^^^
+FileNotFoundError: [WinError 2] 系统找不到指定的文件。
+
+======================================================================
+ERROR: test_class_field_defaults_and_methods (test_v38.TestImporcClass.test_class_field_defaults_and_methods)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v38.py", line 127, in test_class_field_defaults_and_methods
+    rc, out = run_imporc("run", fpath, exe)
+              ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v38.py", line 35, in run_imporc
+    r = subprocess.run([IMPORC], capture_output=True, text=True, cwd=ROOT, timeout=120)
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\run_tests.py", line 30, in _run_with_retry
+    return _ORIG_RUN(*args, **kwargs)
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 555, in run
+    with Popen(*popenargs, **kwargs) as process:
+         ~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1040, in __init__
+    self._execute_child(args, executable, preexec_fn, close_fds,
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                        pass_fds, cwd, env,
+                        ^^^^^^^^^^^^^^^^^^^
+    ...<5 lines>...
+                        gid, gids, uid, umask,
+                        ^^^^^^^^^^^^^^^^^^^^^^
+                        start_new_session, process_group)
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1555, in _execute_child
+    hp, ht, pid, tid = _winapi.CreateProcess(executable, args,
+                       ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+                             # no special security
+                             ^^^^^^^^^^^^^^^^^^^^^
+    ...<4 lines>...
+                             cwd,
+                             ^^^^
+                             startupinfo)
+                             ^^^^^^^^^^^^
+FileNotFoundError: [WinError 2] 系统找不到指定的文件。
+
+======================================================================
+ERROR: test_inherit_super_attr (test_v38.TestImporcClass.test_inherit_super_attr)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v38.py", line 95, in test_inherit_super_attr
+    rc, out = run_imporc("run", fpath, exe)
+              ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v38.py", line 35, in run_imporc
+    r = subprocess.run([IMPORC], capture_output=True, text=True, cwd=ROOT, timeout=120)
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\run_tests.py", line 30, in _run_with_retry
+    return _ORIG_RUN(*args, **kwargs)
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 555, in run
+    with Popen(*popenargs, **kwargs) as process:
+         ~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1040, in __init__
+    self._execute_child(args, executable, preexec_fn, close_fds,
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                        pass_fds, cwd, env,
+                        ^^^^^^^^^^^^^^^^^^^
+    ...<5 lines>...
+                        gid, gids, uid, umask,
+                        ^^^^^^^^^^^^^^^^^^^^^^
+                        start_new_session, process_group)
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1555, in _execute_child
+    hp, ht, pid, tid = _winapi.CreateProcess(executable, args,
+                       ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+                             # no special security
+                             ^^^^^^^^^^^^^^^^^^^^^
+    ...<4 lines>...
+                             cwd,
+                             ^^^^
+                             startupinfo)
+                             ^^^^^^^^^^^^
+FileNotFoundError: [WinError 2] 系统找不到指定的文件。
+
+======================================================================
+ERROR: test_oop_example_build_independent_exe (test_v38.TestImporcClass.test_oop_example_build_independent_exe)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v38.py", line 58, in test_oop_example_build_independent_exe
+    rc, out = run_imporc("build", "examples/oop.impor", exe)
+              ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v38.py", line 35, in run_imporc
+    r = subprocess.run([IMPORC], capture_output=True, text=True, cwd=ROOT, timeout=120)
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\run_tests.py", line 30, in _run_with_retry
+    return _ORIG_RUN(*args, **kwargs)
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 555, in run
+    with Popen(*popenargs, **kwargs) as process:
+         ~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1040, in __init__
+    self._execute_child(args, executable, preexec_fn, close_fds,
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                        pass_fds, cwd, env,
+                        ^^^^^^^^^^^^^^^^^^^
+    ...<5 lines>...
+                        gid, gids, uid, umask,
+                        ^^^^^^^^^^^^^^^^^^^^^^
+                        start_new_session, process_group)
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1555, in _execute_child
+    hp, ht, pid, tid = _winapi.CreateProcess(executable, args,
+                       ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+                             # no special security
+                             ^^^^^^^^^^^^^^^^^^^^^
+    ...<4 lines>...
+                             cwd,
+                             ^^^^
+                             startupinfo)
+                             ^^^^^^^^^^^^
+FileNotFoundError: [WinError 2] 系统找不到指定的文件。
+
+======================================================================
+ERROR: test_oop_example_run (test_v38.TestImporcClass.test_oop_example_run)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v38.py", line 47, in test_oop_example_run
+    rc, out = run_imporc("run", "examples/oop.impor")
+              ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v38.py", line 35, in run_imporc
+    r = subprocess.run([IMPORC], capture_output=True, text=True, cwd=ROOT, timeout=120)
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\run_tests.py", line 30, in _run_with_retry
+    return _ORIG_RUN(*args, **kwargs)
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 555, in run
+    with Popen(*popenargs, **kwargs) as process:
+         ~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1040, in __init__
+    self._execute_child(args, executable, preexec_fn, close_fds,
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                        pass_fds, cwd, env,
+                        ^^^^^^^^^^^^^^^^^^^
+    ...<5 lines>...
+                        gid, gids, uid, umask,
+                        ^^^^^^^^^^^^^^^^^^^^^^
+                        start_new_session, process_group)
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1555, in _execute_child
+    hp, ht, pid, tid = _winapi.CreateProcess(executable, args,
+                       ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+                             # no special security
+                             ^^^^^^^^^^^^^^^^^^^^^
+    ...<4 lines>...
+                             cwd,
+                             ^^^^
+                             startupinfo)
+                             ^^^^^^^^^^^^
+FileNotFoundError: [WinError 2] 系统找不到指定的文件。
+
+======================================================================
+ERROR: test_version_mode (test_v38.TestImporcClass.test_version_mode)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v38.py", line 139, in test_version_mode
+    rc, out = run_imporc("version", "")
+              ~~~~~~~~~~^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v38.py", line 35, in run_imporc
+    r = subprocess.run([IMPORC], capture_output=True, text=True, cwd=ROOT, timeout=120)
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\run_tests.py", line 30, in _run_with_retry
+    return _ORIG_RUN(*args, **kwargs)
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 555, in run
+    with Popen(*popenargs, **kwargs) as process:
+         ~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1040, in __init__
+    self._execute_child(args, executable, preexec_fn, close_fds,
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                        pass_fds, cwd, env,
+                        ^^^^^^^^^^^^^^^^^^^
+    ...<5 lines>...
+                        gid, gids, uid, umask,
+                        ^^^^^^^^^^^^^^^^^^^^^^
+                        start_new_session, process_group)
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1555, in _execute_child
+    hp, ht, pid, tid = _winapi.CreateProcess(executable, args,
+                       ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+                             # no special security
+                             ^^^^^^^^^^^^^^^^^^^^^
+    ...<4 lines>...
+                             cwd,
+                             ^^^^
+                             startupinfo)
+                             ^^^^^^^^^^^^
+FileNotFoundError: [WinError 2] 系统找不到指定的文件。
+
+======================================================================
+ERROR: test_help (test_v381.TestImporcCli.test_help)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v381.py", line 106, in test_help
+    proc = self._imporc("--help")
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v381.py", line 97, in _imporc
+    return _run([IMPORC] + list(args), self.tmp, timeout=90)
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v381.py", line 22, in _run
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
+           ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                          timeout=timeout, env=env)
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\run_tests.py", line 30, in _run_with_retry
+    return _ORIG_RUN(*args, **kwargs)
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 555, in run
+    with Popen(*popenargs, **kwargs) as process:
+         ~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1040, in __init__
+    self._execute_child(args, executable, preexec_fn, close_fds,
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                        pass_fds, cwd, env,
+                        ^^^^^^^^^^^^^^^^^^^
+    ...<5 lines>...
+                        gid, gids, uid, umask,
+                        ^^^^^^^^^^^^^^^^^^^^^^
+                        start_new_session, process_group)
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1555, in _execute_child
+    hp, ht, pid, tid = _winapi.CreateProcess(executable, args,
+                       ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+                             # no special security
+                             ^^^^^^^^^^^^^^^^^^^^^
+    ...<4 lines>...
+                             cwd,
+                             ^^^^
+                             startupinfo)
+                             ^^^^^^^^^^^^
+FileNotFoundError: [WinError 2] 系统找不到指定的文件。
+
+======================================================================
+ERROR: test_missing_output_value_returns_2 (test_v381.TestImporcCli.test_missing_output_value_returns_2)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v381.py", line 121, in test_missing_output_value_returns_2
+    proc = self._imporc("hi.impor", "-o")
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v381.py", line 97, in _imporc
+    return _run([IMPORC] + list(args), self.tmp, timeout=90)
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v381.py", line 22, in _run
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
+           ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                          timeout=timeout, env=env)
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\run_tests.py", line 30, in _run_with_retry
+    return _ORIG_RUN(*args, **kwargs)
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 555, in run
+    with Popen(*popenargs, **kwargs) as process:
+         ~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1040, in __init__
+    self._execute_child(args, executable, preexec_fn, close_fds,
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                        pass_fds, cwd, env,
+                        ^^^^^^^^^^^^^^^^^^^
+    ...<5 lines>...
+                        gid, gids, uid, umask,
+                        ^^^^^^^^^^^^^^^^^^^^^^
+                        start_new_session, process_group)
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1555, in _execute_child
+    hp, ht, pid, tid = _winapi.CreateProcess(executable, args,
+                       ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+                             # no special security
+                             ^^^^^^^^^^^^^^^^^^^^^
+    ...<4 lines>...
+                             cwd,
+                             ^^^^
+                             startupinfo)
+                             ^^^^^^^^^^^^
+FileNotFoundError: [WinError 2] 系统找不到指定的文件。
+
+======================================================================
+ERROR: test_output_flag_is_honored_from_other_directory (test_v381.TestImporcCli.test_output_flag_is_honored_from_other_directory)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v381.py", line 112, in test_output_flag_is_honored_from_other_directory
+    proc = self._imporc("hi.impor", "-o", "custom.exe")
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v381.py", line 97, in _imporc
+    return _run([IMPORC] + list(args), self.tmp, timeout=90)
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v381.py", line 22, in _run
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
+           ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                          timeout=timeout, env=env)
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\run_tests.py", line 30, in _run_with_retry
+    return _ORIG_RUN(*args, **kwargs)
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 555, in run
+    with Popen(*popenargs, **kwargs) as process:
+         ~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1040, in __init__
+    self._execute_child(args, executable, preexec_fn, close_fds,
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                        pass_fds, cwd, env,
+                        ^^^^^^^^^^^^^^^^^^^
+    ...<5 lines>...
+                        gid, gids, uid, umask,
+                        ^^^^^^^^^^^^^^^^^^^^^^
+                        start_new_session, process_group)
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1555, in _execute_child
+    hp, ht, pid, tid = _winapi.CreateProcess(executable, args,
+                       ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+                             # no special security
+                             ^^^^^^^^^^^^^^^^^^^^^
+    ...<4 lines>...
+                             cwd,
+                             ^^^^
+                             startupinfo)
+                             ^^^^^^^^^^^^
+FileNotFoundError: [WinError 2] 系统找不到指定的文件。
+
+======================================================================
+ERROR: test_unknown_argument_returns_2 (test_v381.TestImporcCli.test_unknown_argument_returns_2)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v381.py", line 126, in test_unknown_argument_returns_2
+    proc = self._imporc("hi.impor", "--bogus")
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v381.py", line 97, in _imporc
+    return _run([IMPORC] + list(args), self.tmp, timeout=90)
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v381.py", line 22, in _run
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
+           ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                          timeout=timeout, env=env)
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\run_tests.py", line 30, in _run_with_retry
+    return _ORIG_RUN(*args, **kwargs)
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 555, in run
+    with Popen(*popenargs, **kwargs) as process:
+         ~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1040, in __init__
+    self._execute_child(args, executable, preexec_fn, close_fds,
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                        pass_fds, cwd, env,
+                        ^^^^^^^^^^^^^^^^^^^
+    ...<5 lines>...
+                        gid, gids, uid, umask,
+                        ^^^^^^^^^^^^^^^^^^^^^^
+                        start_new_session, process_group)
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1555, in _execute_child
+    hp, ht, pid, tid = _winapi.CreateProcess(executable, args,
+                       ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+                             # no special security
+                             ^^^^^^^^^^^^^^^^^^^^^
+    ...<4 lines>...
+                             cwd,
+                             ^^^^
+                             startupinfo)
+                             ^^^^^^^^^^^^
+FileNotFoundError: [WinError 2] 系统找不到指定的文件。
+
+======================================================================
+ERROR: test_version (test_v381.TestImporcCli.test_version)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v381.py", line 100, in test_version
+    proc = self._imporc("version")
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v381.py", line 97, in _imporc
+    return _run([IMPORC] + list(args), self.tmp, timeout=90)
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v381.py", line 22, in _run
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
+           ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                          timeout=timeout, env=env)
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\run_tests.py", line 30, in _run_with_retry
+    return _ORIG_RUN(*args, **kwargs)
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 555, in run
+    with Popen(*popenargs, **kwargs) as process:
+         ~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1040, in __init__
+    self._execute_child(args, executable, preexec_fn, close_fds,
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                        pass_fds, cwd, env,
+                        ^^^^^^^^^^^^^^^^^^^
+    ...<5 lines>...
+                        gid, gids, uid, umask,
+                        ^^^^^^^^^^^^^^^^^^^^^^
+                        start_new_session, process_group)
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1555, in _execute_child
+    hp, ht, pid, tid = _winapi.CreateProcess(executable, args,
+                       ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+                             # no special security
+                             ^^^^^^^^^^^^^^^^^^^^^
+    ...<4 lines>...
+                             cwd,
+                             ^^^^
+                             startupinfo)
+                             ^^^^^^^^^^^^
+FileNotFoundError: [WinError 2] 系统找不到指定的文件。
+
+======================================================================
+ERROR: test_single_line_brace_block_builds (test_v383.TestImporcGate.test_single_line_brace_block_builds)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v383.py", line 125, in test_single_line_brace_block_builds
+    proc, out = self._build("brace", "def one() { return 1 }\nprint(one())\n")
+                ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v383.py", line 112, in _build
+    proc = _run([IMPORC, "build", src, "-o", out], self.tmp, timeout=60)
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v383.py", line 48, in _run
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
+           ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                          timeout=timeout)
+                          ^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\run_tests.py", line 30, in _run_with_retry
+    return _ORIG_RUN(*args, **kwargs)
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 555, in run
+    with Popen(*popenargs, **kwargs) as process:
+         ~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1040, in __init__
+    self._execute_child(args, executable, preexec_fn, close_fds,
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                        pass_fds, cwd, env,
+                        ^^^^^^^^^^^^^^^^^^^
+    ...<5 lines>...
+                        gid, gids, uid, umask,
+                        ^^^^^^^^^^^^^^^^^^^^^^
+                        start_new_session, process_group)
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1555, in _execute_child
+    hp, ht, pid, tid = _winapi.CreateProcess(executable, args,
+                       ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+                             # no special security
+                             ^^^^^^^^^^^^^^^^^^^^^
+    ...<4 lines>...
+                             cwd,
+                             ^^^^
+                             startupinfo)
+                             ^^^^^^^^^^^^
+FileNotFoundError: [WinError 2] 系统找不到指定的文件。
+
+======================================================================
+ERROR: test_syntax_error_exits_nonzero_without_output (test_v383.TestImporcGate.test_syntax_error_exits_nonzero_without_output)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v383.py", line 133, in test_syntax_error_exits_nonzero_without_output
+    proc, out = self._build("bad", "var x =\n")
+                ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v383.py", line 112, in _build
+    proc = _run([IMPORC, "build", src, "-o", out], self.tmp, timeout=60)
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v383.py", line 48, in _run
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
+           ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                          timeout=timeout)
+                          ^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\run_tests.py", line 30, in _run_with_retry
+    return _ORIG_RUN(*args, **kwargs)
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 555, in run
+    with Popen(*popenargs, **kwargs) as process:
+         ~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1040, in __init__
+    self._execute_child(args, executable, preexec_fn, close_fds,
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                        pass_fds, cwd, env,
+                        ^^^^^^^^^^^^^^^^^^^
+    ...<5 lines>...
+                        gid, gids, uid, umask,
+                        ^^^^^^^^^^^^^^^^^^^^^^
+                        start_new_session, process_group)
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1555, in _execute_child
+    hp, ht, pid, tid = _winapi.CreateProcess(executable, args,
+                       ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+                             # no special security
+                             ^^^^^^^^^^^^^^^^^^^^^
+    ...<4 lines>...
+                             cwd,
+                             ^^^^
+                             startupinfo)
+                             ^^^^^^^^^^^^
+FileNotFoundError: [WinError 2] 系统找不到指定的文件。
+
+======================================================================
+ERROR: test_utf8_bom_source_builds (test_v383.TestImporcGate.test_utf8_bom_source_builds)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v383.py", line 117, in test_utf8_bom_source_builds
+    proc, out = self._build("bom", data, encoding=None)
+                ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v383.py", line 112, in _build
+    proc = _run([IMPORC, "build", src, "-o", out], self.tmp, timeout=60)
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v383.py", line 48, in _run
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
+           ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                          timeout=timeout)
+                          ^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\run_tests.py", line 30, in _run_with_retry
+    return _ORIG_RUN(*args, **kwargs)
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 555, in run
+    with Popen(*popenargs, **kwargs) as process:
+         ~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1040, in __init__
+    self._execute_child(args, executable, preexec_fn, close_fds,
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                        pass_fds, cwd, env,
+                        ^^^^^^^^^^^^^^^^^^^
+    ...<5 lines>...
+                        gid, gids, uid, umask,
+                        ^^^^^^^^^^^^^^^^^^^^^^
+                        start_new_session, process_group)
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1555, in _execute_child
+    hp, ht, pid, tid = _winapi.CreateProcess(executable, args,
+                       ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+                             # no special security
+                             ^^^^^^^^^^^^^^^^^^^^^
+    ...<4 lines>...
+                             cwd,
+                             ^^^^
+                             startupinfo)
+                             ^^^^^^^^^^^^
+FileNotFoundError: [WinError 2] 系统找不到指定的文件。
+
+======================================================================
+ERROR: test_class (test_v39.TestImporcV31.test_class)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v39.py", line 180, in test_class
+    self.assertEqual(self._build_run(OOP_SRC, "oop"), "旺财 发出声音\n旺财 汪汪叫！")
+                     ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v39.py", line 163, in _build_run
+    rc, out = run_imporc("build", sp, exe)
+              ~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v39.py", line 62, in run_imporc
+    r = subprocess.run([IMPORC], capture_output=True, text=True, cwd=ROOT, timeout=120)
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\run_tests.py", line 30, in _run_with_retry
+    return _ORIG_RUN(*args, **kwargs)
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 555, in run
+    with Popen(*popenargs, **kwargs) as process:
+         ~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1040, in __init__
+    self._execute_child(args, executable, preexec_fn, close_fds,
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                        pass_fds, cwd, env,
+                        ^^^^^^^^^^^^^^^^^^^
+    ...<5 lines>...
+                        gid, gids, uid, umask,
+                        ^^^^^^^^^^^^^^^^^^^^^^
+                        start_new_session, process_group)
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1555, in _execute_child
+    hp, ht, pid, tid = _winapi.CreateProcess(executable, args,
+                       ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+                             # no special security
+                             ^^^^^^^^^^^^^^^^^^^^^
+    ...<4 lines>...
+                             cwd,
+                             ^^^^
+                             startupinfo)
+                             ^^^^^^^^^^^^
+FileNotFoundError: [WinError 2] 系统找不到指定的文件。
+
+======================================================================
+ERROR: test_flow (test_v39.TestImporcV31.test_flow)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v39.py", line 177, in test_flow
+    self.assertEqual(self._build_run(FLOW_SRC, "flow"), "five\nboom\nr\nr\n1\n2")
+                     ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v39.py", line 163, in _build_run
+    rc, out = run_imporc("build", sp, exe)
+              ~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v39.py", line 62, in run_imporc
+    r = subprocess.run([IMPORC], capture_output=True, text=True, cwd=ROOT, timeout=120)
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\run_tests.py", line 30, in _run_with_retry
+    return _ORIG_RUN(*args, **kwargs)
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 555, in run
+    with Popen(*popenargs, **kwargs) as process:
+         ~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1040, in __init__
+    self._execute_child(args, executable, preexec_fn, close_fds,
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                        pass_fds, cwd, env,
+                        ^^^^^^^^^^^^^^^^^^^
+    ...<5 lines>...
+                        gid, gids, uid, umask,
+                        ^^^^^^^^^^^^^^^^^^^^^^
+                        start_new_session, process_group)
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1555, in _execute_child
+    hp, ht, pid, tid = _winapi.CreateProcess(executable, args,
+                       ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+                             # no special security
+                             ^^^^^^^^^^^^^^^^^^^^^
+    ...<4 lines>...
+                             cwd,
+                             ^^^^
+                             startupinfo)
+                             ^^^^^^^^^^^^
+FileNotFoundError: [WinError 2] 系统找不到指定的文件。
+
+======================================================================
+ERROR: test_oop_three_backends (test_v39.TestThreeBackendConsistency.test_oop_three_backends)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v39.py", line 197, in test_oop_three_backends
+    self.assertEqual(run_imporc("build", sp, exe)[0], 0)
+                     ~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v39.py", line 62, in run_imporc
+    r = subprocess.run([IMPORC], capture_output=True, text=True, cwd=ROOT, timeout=120)
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\run_tests.py", line 30, in _run_with_retry
+    return _ORIG_RUN(*args, **kwargs)
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 555, in run
+    with Popen(*popenargs, **kwargs) as process:
+         ~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1040, in __init__
+    self._execute_child(args, executable, preexec_fn, close_fds,
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                        pass_fds, cwd, env,
+                        ^^^^^^^^^^^^^^^^^^^
+    ...<5 lines>...
+                        gid, gids, uid, umask,
+                        ^^^^^^^^^^^^^^^^^^^^^^
+                        start_new_session, process_group)
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1555, in _execute_child
+    hp, ht, pid, tid = _winapi.CreateProcess(executable, args,
+                       ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+                             # no special security
+                             ^^^^^^^^^^^^^^^^^^^^^
+    ...<4 lines>...
+                             cwd,
+                             ^^^^
+                             startupinfo)
+                             ^^^^^^^^^^^^
+FileNotFoundError: [WinError 2] 系统找不到指定的文件。
+
+======================================================================
+ERROR: test_imporc_backend (test_v41_nonlocal.TestNonlocalOptionalSet.test_imporc_backend)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v41_nonlocal.py", line 134, in test_imporc_backend
+    rc, out = run_imporc(SRC)
+              ~~~~~~~~~~^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v41_nonlocal.py", line 98, in run_imporc
+    r = subprocess.run([IMPORC], capture_output=True, text=True, cwd=ROOT, timeout=300)
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\run_tests.py", line 30, in _run_with_retry
+    return _ORIG_RUN(*args, **kwargs)
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 555, in run
+    with Popen(*popenargs, **kwargs) as process:
+         ~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1040, in __init__
+    self._execute_child(args, executable, preexec_fn, close_fds,
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                        pass_fds, cwd, env,
+                        ^^^^^^^^^^^^^^^^^^^
+    ...<5 lines>...
+                        gid, gids, uid, umask,
+                        ^^^^^^^^^^^^^^^^^^^^^^
+                        start_new_session, process_group)
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1555, in _execute_child
+    hp, ht, pid, tid = _winapi.CreateProcess(executable, args,
+                       ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+                             # no special security
+                             ^^^^^^^^^^^^^^^^^^^^^
+    ...<4 lines>...
+                             cwd,
+                             ^^^^
+                             startupinfo)
+                             ^^^^^^^^^^^^
+FileNotFoundError: [WinError 2] 系统找不到指定的文件。
+
+======================================================================
+ERROR: test_imporc_backend (test_v42_closure.TestClosureCrossBackend.test_imporc_backend)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v42_closure.py", line 125, in test_imporc_backend
+    rc, out = run_imporc(CLOSURE_SRC)
+              ~~~~~~~~~~^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v42_closure.py", line 93, in run_imporc
+    r = subprocess.run([IMPORC], capture_output=True, text=True, cwd=ROOT,
+                       timeout=300)
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\run_tests.py", line 30, in _run_with_retry
+    return _ORIG_RUN(*args, **kwargs)
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 555, in run
+    with Popen(*popenargs, **kwargs) as process:
+         ~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1040, in __init__
+    self._execute_child(args, executable, preexec_fn, close_fds,
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                        pass_fds, cwd, env,
+                        ^^^^^^^^^^^^^^^^^^^
+    ...<5 lines>...
+                        gid, gids, uid, umask,
+                        ^^^^^^^^^^^^^^^^^^^^^^
+                        start_new_session, process_group)
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1555, in _execute_child
+    hp, ht, pid, tid = _winapi.CreateProcess(executable, args,
+                       ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+                             # no special security
+                             ^^^^^^^^^^^^^^^^^^^^^
+    ...<4 lines>...
+                             cwd,
+                             ^^^^
+                             startupinfo)
+                             ^^^^^^^^^^^^
+FileNotFoundError: [WinError 2] 系统找不到指定的文件。
+
+======================================================================
+ERROR: test_imporc_backend (test_v42_dict.TestDictSliceCrossBackend.test_imporc_backend)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v42_dict.py", line 137, in test_imporc_backend
+    rc, out = run_imporc(DICT_SLICE_SRC)
+              ~~~~~~~~~~^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v42_dict.py", line 101, in run_imporc
+    r = subprocess.run([IMPORC], capture_output=True, text=True, cwd=ROOT,
+                       timeout=120)
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\run_tests.py", line 30, in _run_with_retry
+    return _ORIG_RUN(*args, **kwargs)
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 555, in run
+    with Popen(*popenargs, **kwargs) as process:
+         ~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1040, in __init__
+    self._execute_child(args, executable, preexec_fn, close_fds,
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                        pass_fds, cwd, env,
+                        ^^^^^^^^^^^^^^^^^^^
+    ...<5 lines>...
+                        gid, gids, uid, umask,
+                        ^^^^^^^^^^^^^^^^^^^^^^
+                        start_new_session, process_group)
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1555, in _execute_child
+    hp, ht, pid, tid = _winapi.CreateProcess(executable, args,
+                       ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+                             # no special security
+                             ^^^^^^^^^^^^^^^^^^^^^
+    ...<4 lines>...
+                             cwd,
+                             ^^^^
+                             startupinfo)
+                             ^^^^^^^^^^^^
+FileNotFoundError: [WinError 2] 系统找不到指定的文件。
+
+======================================================================
+ERROR: test_float_repr_matches_python (test_v42_fast_path.TestPrintAndFloat.test_float_repr_matches_python)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v42_fast_path.py", line 139, in test_float_repr_matches_python
+    rc, out = _run_c(FLOAT_SRC)
+              ~~~~~~^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v42_fast_path.py", line 46, in _run_c
+    r = subprocess.run([exe], capture_output=True, text=True, timeout=60, encoding="utf-8")
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\run_tests.py", line 30, in _run_with_retry
+    return _ORIG_RUN(*args, **kwargs)
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 555, in run
+    with Popen(*popenargs, **kwargs) as process:
+         ~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1040, in __init__
+    self._execute_child(args, executable, preexec_fn, close_fds,
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                        pass_fds, cwd, env,
+                        ^^^^^^^^^^^^^^^^^^^
+    ...<5 lines>...
+                        gid, gids, uid, umask,
+                        ^^^^^^^^^^^^^^^^^^^^^^
+                        start_new_session, process_group)
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1555, in _execute_child
+    hp, ht, pid, tid = _winapi.CreateProcess(executable, args,
+                       ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+                             # no special security
+                             ^^^^^^^^^^^^^^^^^^^^^
+    ...<4 lines>...
+                             cwd,
+                             ^^^^
+                             startupinfo)
+                             ^^^^^^^^^^^^
+FileNotFoundError: [WinError 2] 系统找不到指定的文件。
+
+======================================================================
+ERROR: test_empty_range_keeps_variable (test_v42_fast_path.TestRangeForms.test_empty_range_keeps_variable)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v42_fast_path.py", line 111, in test_empty_range_keeps_variable
+    rc, out = _run_c(RANGE_EMPTY_SRC)
+              ~~~~~~^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v42_fast_path.py", line 46, in _run_c
+    r = subprocess.run([exe], capture_output=True, text=True, timeout=60, encoding="utf-8")
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\run_tests.py", line 30, in _run_with_retry
+    return _ORIG_RUN(*args, **kwargs)
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 555, in run
+    with Popen(*popenargs, **kwargs) as process:
+         ~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1040, in __init__
+    self._execute_child(args, executable, preexec_fn, close_fds,
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                        pass_fds, cwd, env,
+                        ^^^^^^^^^^^^^^^^^^^
+    ...<5 lines>...
+                        gid, gids, uid, umask,
+                        ^^^^^^^^^^^^^^^^^^^^^^
+                        start_new_session, process_group)
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1555, in _execute_child
+    hp, ht, pid, tid = _winapi.CreateProcess(executable, args,
+                       ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+                             # no special security
+                             ^^^^^^^^^^^^^^^^^^^^^
+    ...<4 lines>...
+                             cwd,
+                             ^^^^
+                             startupinfo)
+                             ^^^^^^^^^^^^
+FileNotFoundError: [WinError 2] 系统找不到指定的文件。
+
+======================================================================
+ERROR: test_build_reports_and_runs (test_v43_unify.TestBuildAndError.test_build_reports_and_runs)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v43_unify.py", line 60, in test_build_reports_and_runs
+    r = subprocess.run([exe], cwd=ROOT, capture_output=True, text=True,
+                       encoding="utf-8", timeout=30)
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\run_tests.py", line 30, in _run_with_retry
+    return _ORIG_RUN(*args, **kwargs)
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 555, in run
+    with Popen(*popenargs, **kwargs) as process:
+         ~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1040, in __init__
+    self._execute_child(args, executable, preexec_fn, close_fds,
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                        pass_fds, cwd, env,
+                        ^^^^^^^^^^^^^^^^^^^
+    ...<5 lines>...
+                        gid, gids, uid, umask,
+                        ^^^^^^^^^^^^^^^^^^^^^^
+                        start_new_session, process_group)
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1555, in _execute_child
+    hp, ht, pid, tid = _winapi.CreateProcess(executable, args,
+                       ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+                             # no special security
+                             ^^^^^^^^^^^^^^^^^^^^^
+    ...<4 lines>...
+                             cwd,
+                             ^^^^
+                             startupinfo)
+                             ^^^^^^^^^^^^
+FileNotFoundError: [WinError 2] 系统找不到指定的文件。
+
+======================================================================
+ERROR: test_two_constructor_args (test_v46.TestClassMultiArgCBackend.test_two_constructor_args)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v46.py", line 162, in test_two_constructor_args
+    rc, out = run_ctrans(CLASS2_SRC)
+              ~~~~~~~~~~^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v46.py", line 58, in run_ctrans
+    rc = cli.cmd_build([sp, "-o", exe])
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\impor\cli.py", line 1604, in cmd_build
+    print("构建成功：%s" % out_abs)
+    ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+OSError: [Errno 9] Bad file descriptor
+
+======================================================================
+ERROR: test_same_output (test_v46.TestStructCBackend.test_same_output)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v46.py", line 136, in test_same_output
+    rc, out = run_ctrans(STRUCT_SRC)
+              ~~~~~~~~~~^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v46.py", line 58, in run_ctrans
+    rc = cli.cmd_build([sp, "-o", exe])
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\impor\cli.py", line 1604, in cmd_build
+    print("构建成功：%s" % out_abs)
+    ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+OSError: [Errno 9] Bad file descriptor
+
+======================================================================
+ERROR: test_same_output (test_v46.TestStructPythonTranspile.test_same_output)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v46.py", line 129, in test_same_output
+    rc, out = run_pytrans(STRUCT_SRC)
+              ~~~~~~~~~~~^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v46.py", line 78, in run_pytrans
+    rc = cli.cmd_compile([sp, "-o", py])
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\impor\cli.py", line 1918, in cmd_compile
+    print(f"已编译: {out}")
+    ~~~~~^^^^^^^^^^^^^^^^^^
+OSError: [Errno 9] Bad file descriptor
+
+======================================================================
+ERROR: test_same_output (test_v49.TestEnumCBackend.test_same_output)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v49.py", line 178, in test_same_output
+    rc, out = run_ctrans(ENUM_SRC)
+              ~~~~~~~~~~^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v49.py", line 63, in run_ctrans
+    rc = cli.cmd_build([sp, "-o", exe])
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\impor\cli.py", line 1604, in cmd_build
+    print("构建成功：%s" % out_abs)
+    ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+OSError: [Errno 9] Bad file descriptor
+
+======================================================================
+ERROR: test_python_transpile (test_v49.TestEnumInSwitch.test_python_transpile)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v49.py", line 171, in test_python_transpile
+    rc, out = run_pytrans(SWITCH_SRC)
+              ~~~~~~~~~~~^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v49.py", line 79, in run_pytrans
+    rc = cli.cmd_compile([sp, "-o", py])
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\impor\cli.py", line 1918, in cmd_compile
+    print(f"已编译: {out}")
+    ~~~~~^^^^^^^^^^^^^^^^^^
+OSError: [Errno 9] Bad file descriptor
+
+======================================================================
+ERROR: test_same_output (test_v49.TestEnumPythonTranspile.test_same_output)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v49.py", line 147, in test_same_output
+    rc, out = run_pytrans(ENUM_SRC)
+              ~~~~~~~~~~~^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v49.py", line 79, in run_pytrans
+    rc = cli.cmd_compile([sp, "-o", py])
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\impor\cli.py", line 1918, in cmd_compile
+    print(f"已编译: {out}")
+    ~~~~~^^^^^^^^^^^^^^^^^^
+OSError: [Errno 9] Bad file descriptor
+
+======================================================================
+ERROR: test_lint_fix (test_v50.TestLintV39.test_lint_fix)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v50.py", line 120, in test_lint_fix
+    rc = cmd_lint([p, "--fix"])
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\impor\cli.py", line 2926, in cmd_lint
+    print(f"{fname}: 已自动修复 {count} 处")
+    ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+OSError: [Errno 9] Bad file descriptor
+
+======================================================================
+ERROR: test_c_import_class_display_name (test_v53.V53LanguageCore.test_c_import_class_display_name)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v53.py", line 146, in test_c_import_class_display_name
+    rc, out = run_c(src, {"pt.impor": 'class P {\n    var x = 1\n}\nexport P\n'})
+              ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v53.py", line 52, in run_c
+    rc = cli.cmd_build([sp, "-o", exe])
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\impor\cli.py", line 1604, in cmd_build
+    print("构建成功：%s" % out_abs)
+    ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+OSError: [Errno 9] Bad file descriptor
+
+======================================================================
+ERROR: test_c_import_module_and_from (test_v53.V53LanguageCore.test_c_import_module_and_from)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v53.py", line 130, in test_c_import_module_and_from
+    rc, out = run_c(MAIN_SRC, {"m.impor": MOD_SRC})
+              ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v53.py", line 52, in run_c
+    rc = cli.cmd_build([sp, "-o", exe])
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\impor\cli.py", line 1604, in cmd_build
+    print("构建成功：%s" % out_abs)
+    ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+OSError: [Errno 9] Bad file descriptor
+
+======================================================================
+ERROR: test_c_import_prunes_unreferenced_broken_code (test_v53.V53LanguageCore.test_c_import_prunes_unreferenced_broken_code)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v53.py", line 136, in test_c_import_prunes_unreferenced_broken_code
+    rc, out = run_c(MAIN_SRC, {"m.impor": MOD_SRC})
+              ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v53.py", line 52, in run_c
+    rc = cli.cmd_build([sp, "-o", exe])
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\impor\cli.py", line 1604, in cmd_build
+    print("构建成功：%s" % out_abs)
+    ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+OSError: [Errno 9] Bad file descriptor
+
+======================================================================
+ERROR: test_c_import_std_name_collision (test_v53.V53LanguageCore.test_c_import_std_name_collision)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v53.py", line 157, in test_c_import_std_name_collision
+    rc, out = run_c(src)
+              ~~~~~^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v53.py", line 52, in run_c
+    rc = cli.cmd_build([sp, "-o", exe])
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\impor\cli.py", line 1604, in cmd_build
+    print("构建成功：%s" % out_abs)
+    ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+OSError: [Errno 9] Bad file descriptor
+
+======================================================================
+ERROR: test_flatten_std_collections (test_v53.V53LanguageCore.test_flatten_std_collections)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v53.py", line 166, in test_flatten_std_collections
+    rc, out = run_c(src)
+              ~~~~~^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v53.py", line 52, in run_c
+    rc = cli.cmd_build([sp, "-o", exe])
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\impor\cli.py", line 1604, in cmd_build
+    print("构建成功：%s" % out_abs)
+    ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+OSError: [Errno 9] Bad file descriptor
+
+======================================================================
+ERROR: test_imporc_nested_switch (test_v53.V53LanguageCore.test_imporc_nested_switch)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v53.py", line 190, in test_imporc_nested_switch
+    rc, out = run_imporc(src)
+              ~~~~~~~~~~^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v53.py", line 72, in run_imporc
+    r = subprocess.run([IMPORC], capture_output=True, text=True, cwd=ROOT,
+                       timeout=120)
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\run_tests.py", line 30, in _run_with_retry
+    return _ORIG_RUN(*args, **kwargs)
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 555, in run
+    with Popen(*popenargs, **kwargs) as process:
+         ~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1040, in __init__
+    self._execute_child(args, executable, preexec_fn, close_fds,
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                        pass_fds, cwd, env,
+                        ^^^^^^^^^^^^^^^^^^^
+    ...<5 lines>...
+                        gid, gids, uid, umask,
+                        ^^^^^^^^^^^^^^^^^^^^^^
+                        start_new_session, process_group)
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\AppData\Local\Doubao\User Data\sandbox_runtime\bases\fa694f517e5995233c80a9a8db5212c2\python\Lib\subprocess.py", line 1555, in _execute_child
+    hp, ht, pid, tid = _winapi.CreateProcess(executable, args,
+                       ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+                             # no special security
+                             ^^^^^^^^^^^^^^^^^^^^^
+    ...<4 lines>...
+                             cwd,
+                             ^^^^
+                             startupinfo)
+                             ^^^^^^^^^^^^
+FileNotFoundError: [WinError 2] 系统找不到指定的文件。
+
+======================================================================
+ERROR: test_type_of_c_backend (test_v53.V53LanguageCore.test_type_of_c_backend)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v53.py", line 125, in test_type_of_c_backend
+    rc, out = run_c(src)
+              ~~~~~^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v53.py", line 52, in run_c
+    rc = cli.cmd_build([sp, "-o", exe])
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\impor\cli.py", line 1604, in cmd_build
+    print("构建成功：%s" % out_abs)
+    ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+OSError: [Errno 9] Bad file descriptor
+
+======================================================================
+FAIL: test_recover_after_hard_kill (test_editor_headless.TestCrashDrill.test_recover_after_hard_kill)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_editor_headless.py", line 152, in test_recover_after_hard_kill
+    self.assertTrue(armed, "崩溃演练未进入 ARMED")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: False is not true : 崩溃演练未进入 ARMED
+
+======================================================================
+FAIL: test_smoke_all_steps (test_editor_headless.TestEditorSmoke.test_smoke_all_steps)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_editor_headless.py", line 125, in test_smoke_all_steps
+    self.assertEqual(r.returncode, 0, r.stdout)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 1 != 0 : 错误：无法创建窗口（Can't find a usable init.tcl in the following directories: 
+    {C:/Users/41482/AppData/Local/Doubao/User Data/sandbox_runtime/bases/fa694f517e5995233c80a9a8db5212c2/python/lib/tcl8.6} {C:/Users/41482/AppData/Local/Doubao/User Data/sandbox_runtime/bases/fa694f517e5995233c80a9a8db5212c2/lib/tcl8.6} {C:/Users/41482/AppData/Local/Doubao/User Data/sandbox_runtime/bases/lib/tcl8.6} {C:/Users/41482/AppData/Local/Doubao/User Data/sandbox_runtime/bases/fa694f517e5995233c80a9a8db5212c2/library} {C:/Users/41482/AppData/Local/Doubao/User Data/sandbox_runtime/bases/library} {C:/Users/41482/AppData/Local/Doubao/User Data/sandbox_runtime/bases/tcl8.6.15/library} {C:/Users/41482/AppData/Local/Doubao/User Data/sandbox_runtime/tcl8.6.15/library}
+
+
+
+This probably means that Tcl wasn't installed properly.
+）。请安装 tkinter：conda install tk
+
+
+======================================================================
+FAIL: test_tree_dies (test_editor_headless.TestKillTree.test_tree_dies)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_editor_headless.py", line 94, in test_tree_dies
+    self.assertTrue(self._alive(proc.pid))
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: False is not true
+
+======================================================================
+FAIL: test_launcher_whitelist_matches_cli (test_launcher.TestLauncher.test_launcher_whitelist_matches_cli)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_launcher.py", line 59, in test_launcher_whitelist_matches_cli
+    self.assertEqual(
+    ~~~~~~~~~~~~~~~~^
+        SUPPORTED_COMMANDS,
+        ^^^^^^^^^^^^^^^^^^^
+    ...<6 lines>...
+        }),
+        ^^^
+    )
+    ^
+AssertionError: Items in the first set but not the second:
+'check-int'
+'vm'
+'native'
+'ir'
+'check-types'
+'opt'
+'wasm'
+
+======================================================================
+FAIL: test_help_subcommand (test_v25.TestCliHelp.test_help_subcommand)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v25.py", line 111, in test_help_subcommand
+    self.assertIn("impor run FILE", buf.getvalue())
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'impor run FILE' not found in 'impor run [--native] [--cc gcc|tcc] [-O0..-O3] FILE [参数...]\n  运行 Impor 脚本（FILE 省略为 repl）。\n  --native：能静态编译的脚本先编译成原生产物再执行（产物按源码指纹缓存），\n            子集外脚本自动回落解释器；语义、输出、错误信息与解释器一致。\nimpor: 未知子命令: no-such-cmd\n'
+
+======================================================================
+FAIL: test_interpreter_literal_and_interpolated_braces (test_v3616.TestTkFontBraces.test_interpreter_literal_and_interpolated_braces)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v3616.py", line 83, in test_interpreter_literal_and_interpolated_braces
+    self.assertEqual(r.stdout.strip().splitlines(), EXPECTED)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: Lists differ: ['{Segoe UI} 9', '\\{Segoe UI\\} 9', '你好 Segoe UI'] != ['{Segoe UI} 9', '{Segoe UI} 9', '你好 Segoe UI']
+
+First differing element 1:
+'\\{Segoe UI\\} 9'
+'{Segoe UI} 9'
+
+- ['{Segoe UI} 9', '\\{Segoe UI\\} 9', '你好 Segoe UI']
+?                   --         --
+
++ ['{Segoe UI} 9', '{Segoe UI} 9', '你好 Segoe UI']
+
+======================================================================
+FAIL: test_fast_rejects_float (test_v373.TestFastNative.test_fast_rejects_float)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v373.py", line 68, in test_fast_rejects_float
+    self.assertEqual(b.returncode, 3, b.stderr + b.stdout)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 0 != 3 : 构建成功：C:\Users\41482\AppData\Local\Temp\tmpnfn5e8q7\x.exe
+  大小：227.0 KB（232448 字节）
+  耗时：2.20s（转译 0.11s / gcc.exe -O3 1.85s）
+  编译器：gcc.exe -O3（gcc.exe）
+  后端：数值快路径（64 位整数，溢出报 E1012 并中止）
+  优化：-O3 + -flto
+  模块：0 个
+  运行：不依赖 Python，可直接分发 exe。
+
+
+======================================================================
+FAIL: test_seed_and_compiler_present (test_v38.TestImporcSelfHost.test_seed_and_compiler_present)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v38.py", line 150, in test_seed_and_compiler_present
+    self.assertTrue(os.path.isfile(IMPORC))
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: False is not true
+
+======================================================================
+FAIL: test_selfhost_closure (test_v38.TestImporcSelfHost.test_selfhost_closure)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v38.py", line 157, in test_selfhost_closure
+    self.assertEqual(r.returncode, 0, (r.stdout or "")[-500:])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 1 != 0 : ✗ 找不到 64 位 gcc：自举链无法绕过 32 位 2GB 地址空间（可用 IMPOR_GCC 指定）
+
+
+======================================================================
+FAIL: test_c_demo_links_and_calls_dll (test_v382.TestCAbi.test_c_demo_links_and_calls_dll)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v382.py", line 78, in test_c_demo_links_and_calls_dll
+    self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 3221225595 != 0 : 
+
+======================================================================
+FAIL: test_c_demo_frees_strings_and_roundtrips_handle (test_v383.TestCAbiV2.test_c_demo_frees_strings_and_roundtrips_handle)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v383.py", line 90, in test_c_demo_frees_strings_and_roundtrips_handle
+    self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 3221225595 != 0 : 
+
+======================================================================
+FAIL: test_build_lib_prints_width (test_v39x_ffi.TestFfiCBackend.test_build_lib_prints_width)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v39x_ffi.py", line 154, in test_build_lib_prints_width
+    self.assertIn("产物位宽：32 位(i386)", p.stdout)
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: '产物位宽：32 位(i386)' not found in '构建成功：C:\\Users\\41482\\AppData\\Local\\Temp\\impor_v39_ffi_x4ficx2x\\lib.dll\n  大小：123.6 KB（126599 字节）\n  耗时：1.09s（转译 0.10s / gcc.exe -O3 0.98s）\n  编译器：gcc.exe -O3（gcc.exe）\n  模式：C ABI 共享库（DLL）\n  产物位宽：64 位（gcc.exe）\n  头文件：C:\\Users\\41482\\AppData\\Local\\Temp\\impor_v39_ffi_x4ficx2x\\lib.h\n  导出：impor_add\n  说明：字符串返回值由 DLL 分配，调用方必须用 impor_free_str() 释放。\n  模块：0 个\n  运行：不依赖 Python，可直接分发 dll。\n'
+
+======================================================================
+FAIL: test_width_mismatch_is_explicit (test_v39x_ffi.TestFfiCBackend.test_width_mismatch_is_explicit)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v39x_ffi.py", line 124, in test_width_mismatch_is_explicit
+    self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 0 == 0 : 5
+
+
+======================================================================
+FAIL: test_selftest_all_pass (test_v40_stability.TestEnvAndIsolation.test_selftest_all_pass)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v40_stability.py", line 178, in test_selftest_all_pass
+    self.assertEqual(r["passed"], r["total"], [c for c in r["cases"] if not c["ok"]])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 7 != 8 : [{'name': 'no_false_positive', 'title': '大整数不该被误判', 'expect': 'E1000', 'ok': False, 'rc': 1, 'kind': 'script-error', 'elapsed': 0.191, 'reason': '退出码 1', 'stderr_tail': ['  文档： docs/errors.md#E1012', '调用栈（自顶向下）:', ' -> <main>（第0行）']}]
+
+======================================================================
+FAIL: test_mem_explains_containers (test_v41.TestMemoryReport.test_mem_explains_containers)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v41.py", line 118, in test_mem_explains_containers
+    self.assertIn("引用计数", out)
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+AssertionError: '引用计数' not found in 'C 运行时内存: 分配 1 次 / 累计 88 字节 / 峰值 88 字节 / 托管数组 1 个 / 驻留常量 0 条\nC 运行时内存: 分配 1 次 / 累计 88 字节 / 峰值 88 字节 / 托管数组 1 个 / 驻留常量 0 条\n自动内存回收：C 后端由运行时托管（数组登记，退出统一释放；常量驻留），无需手动回收\n'
+
+======================================================================
+FAIL: test_too_deep_gives_diagnostic (test_v41.TestRecursionDepth.test_too_deep_gives_diagnostic)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v41.py", line 111, in test_too_deep_gives_diagnostic
+    self.assertIn("递归过深", out + err)
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: '递归过深' not found in ''
+
+======================================================================
+FAIL: test_concurrent_refresh_does_not_queue (test_v41_editor_freeze.TestRefreshSingleFlight.test_concurrent_refresh_does_not_queue)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v41_editor_freeze.py", line 56, in test_concurrent_refresh_does_not_queue
+    self.assertLess(elapsed, 0.8, "并发 refresh 仍在排队：%.2fs" % elapsed)
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 1.2624592781066895 not less than 0.8 : 并发 refresh 仍在排队：1.26s
+
+======================================================================
+FAIL: test_const_without_initializer (test_v42.TestTypeAnnotations.test_const_without_initializer)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v42.py", line 114, in test_const_without_initializer
+    ok_run(self, 'const P: int\nprint(type(P))\n', ["NoneType"])
+    ~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v42.py", line 48, in ok_run
+    testcase.assertIn(e, out)
+    ~~~~~~~~~~~~~~~~~^^^^^^^^
+AssertionError: 'NoneType' not found in 'null\n'
+
+======================================================================
+FAIL: test_var_without_initializer (test_v42.TestTypeAnnotations.test_var_without_initializer)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v42.py", line 111, in test_var_without_initializer
+    out = ok_run(self, 'var q\nprint(type(q))\n', ["NoneType"])
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v42.py", line 48, in ok_run
+    testcase.assertIn(e, out)
+    ~~~~~~~~~~~~~~~~~^^^^^^^^
+AssertionError: 'NoneType' not found in 'null\n'
+
+======================================================================
+FAIL: test_c_backend_code_and_stack (test_v42_diag.TestDiagnosticConsistency.test_c_backend_code_and_stack)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v42_diag.py", line 97, in test_c_backend_code_and_stack
+    self.assertIn("ZeroDivisionError: division by zero [E1001]", last.stdout)
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'ZeroDivisionError: division by zero [E1001]' not found in ''
+
+======================================================================
+FAIL: test_table (test_v42_diag.TestErrorCodes.test_table)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v42_diag.py", line 31, in test_table
+    self.assertEqual(len(codes), len(set(codes)), "错误码不能重复")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 22 != 21 : 错误码不能重复
+
+======================================================================
+FAIL: test_imporc_module_value (test_v42_module.TestModuleValue.test_imporc_module_value)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v42_module.py", line 110, in test_imporc_module_value
+    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 9009 != 0 : 'impor\imporc.exe' is not recognized as an internal or external command,
+operable program or batch file.
+
+
+======================================================================
+FAIL: test_c_backend (test_v431_sync.TestV431FourBackends.test_c_backend)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v431_sync.py", line 133, in test_c_backend
+    self.assertEqual(rc, 0, out)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^
+AssertionError: 3 != 0 : 
+
+======================================================================
+FAIL: test_tcc_32bit (test_v431_sync.TestV431FourBackends.test_tcc_32bit)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v431_sync.py", line 138, in test_tcc_32bit
+    self.assertEqual(rc, 0, out)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^
+AssertionError: 3 != 0 : 
+
+======================================================================
+FAIL: test_c_backend (test_v43_channel.TestChannelPoolFourBackends.test_c_backend)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v43_channel.py", line 140, in test_c_backend
+    self.assertEqual(rc, 0, out)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^
+AssertionError: 3 != 0 : 
+
+======================================================================
+FAIL: test_tcc_32bit (test_v43_channel.TestChannelPoolFourBackends.test_tcc_32bit)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v43_channel.py", line 145, in test_tcc_32bit
+    self.assertEqual(rc, 0, out)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^
+AssertionError: 3 != 0 : 
+
+======================================================================
+FAIL: test_c_error_has_code_snippet_why (test_v43_unify.TestBuildAndError.test_c_error_has_code_snippet_why)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v43_unify.py", line 75, in test_c_error_has_code_snippet_why
+    self.assertIn(part, text)
+    ~~~~~~~~~~~~~^^^^^^^^^^^^
+AssertionError: 'return 10 / x' not found in '运行错误: 第3行: ZeroDivisionError: division by zero [E1001]\n  3 │ print(f(0))\n    │ ^\n  为什么： 除数是 0，数学上没有定义，运行无法继续。\n  修复： 在除法前判断除数（if b != 0 { ... }），或先检查数据来源是否可能为 0。\n  文档： docs/errors.md#E1001\n调用栈（自顶向下）:\n  <main>\n'
+
+======================================================================
+FAIL: test_from_package_nested (test_v43_unify.TestImporcImports.test_from_package_nested)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v43_unify.py", line 102, in test_from_package_nested
+    self.assertEqual(r.returncode, 0, text)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 9009 != 0 : 'impor\imporc.exe' is not recognized as an internal or external command,
+operable program or batch file.
+
+
+======================================================================
+FAIL: test_apply_icon_replaces_on_copy (test_v47.TestExeIcon.test_apply_icon_replaces_on_copy)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v47.py", line 57, in test_apply_icon_replaces_on_copy
+    self.assertTrue(os.path.isfile(src))
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+AssertionError: False is not true
+
+======================================================================
+FAIL: test_build_embeds_icon (test_v47.TestExeIcon.test_build_embeds_icon)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v47.py", line 47, in test_build_embeds_icon
+    self.assertEqual(rc, 0)
+    ~~~~~~~~~~~~~~~~^^^^^^^
+AssertionError: 1 != 0
+
+======================================================================
+FAIL: test_input_prompt_and_number (test_v48.TestCBackendInput.test_input_prompt_and_number)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v48.py", line 48, in test_input_prompt_and_number
+    r = self._build_run('print(to_num(inputstr("数字：")) + 1)', "41\n")
+        ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v48.py", line 24, in _build_run
+    self.assertEqual(main(["build", src, "-o", exe]), 0)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 1 != 0
+
+======================================================================
+FAIL: test_inputstr_prompt (test_v48.TestCBackendInput.test_inputstr_prompt)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v48.py", line 38, in test_inputstr_prompt
+    r = self._build_run('print(inputstr("请输入："))', "abc\n")
+        ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v48.py", line 24, in _build_run
+    self.assertEqual(main(["build", src, "-o", exe]), 0)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 1 != 0
+
+======================================================================
+FAIL: test_inputstr_without_args (test_v48.TestCBackendInput.test_inputstr_without_args)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v48.py", line 43, in test_inputstr_without_args
+    r = self._build_run("print(inputstr())", "hello\n")
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v48.py", line 24, in _build_run
+    self.assertEqual(main(["build", src, "-o", exe]), 0)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 1 != 0
+
+======================================================================
+FAIL: test_alias_is_rejected (test_v4_alias_removed.TestAliasRemoved.test_alias_is_rejected) (label='&&')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v4_alias_removed.py", line 44, in test_alias_is_rejected
+    with self.assertRaises(ImporSyntaxError) as raised:
+         ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+AssertionError: ImporSyntaxError not raised
+
+======================================================================
+FAIL: test_alias_is_rejected (test_v4_alias_removed.TestAliasRemoved.test_alias_is_rejected) (label='||')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v4_alias_removed.py", line 44, in test_alias_is_rejected
+    with self.assertRaises(ImporSyntaxError) as raised:
+         ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+AssertionError: ImporSyntaxError not raised
+
+======================================================================
+FAIL: test_cli_frozen_and_check (test_v51.TestLockFrozen.test_cli_frozen_and_check)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\tests\test_v51.py", line 114, in test_cli_frozen_and_check
+    self.assertEqual(pkgmgr.main_pkg(["install", "--frozen"]), 0)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 1 != 0
+
+----------------------------------------------------------------------
+Ran 1029 tests in 1068.300s
+
+FAILED (failures=36, errors=39, skipped=37)

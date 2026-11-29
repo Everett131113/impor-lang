@@ -1,0 +1,153 @@
+// apps/impor_wasm_dom/emit.impor — 用 .impor 自己生成 .wasm（含 import 节），v5.12.0
+//
+// 为什么要自己手写字节：
+//   原来的 `impor wasm` 只生成导出、没有 import 节，所以 WASM 出不去也进不来（没法碰 DOM）。
+//   这里按 WASM 二进制格式直接拼：type / import(env.dom_text) / func / memory / export / code / data，
+//   拼好的一串 0..255 整数交给 std.mem.save_ints 落盘 —— 全程没有一个 .py/.c/.js 源文件参与。
+
+import std.bytes as by
+import std.mem as mem
+
+var OUT_DIR = "apps\\impor_wasm_dom\\"
+
+// ---------- 小工具 ----------
+def uleb(v) {
+    var out = []
+    var x = int(v)
+    if x == 0 {
+        return[0]
+    }
+    while x > 0 {
+        var b = x % 128
+        set x = int(x / 128)
+        if x > 0 {
+            set b = b + 128
+        }
+        set out = out + [b]
+    }
+    return out
+}
+
+def cat(a, b) {
+    var out = a
+    var i = 0
+    while i < len(b) {
+        set out = out + [b[i]]
+        set i = i + 1
+    }
+    return out
+}
+
+def ascii_bytes(s) {
+    return by.to_ints(by.utf8_encode(s))
+}
+
+def sec(sid, body) {
+    return cat([sid], cat(uleb(len(body)), body))
+}
+
+// ---------- 1. 拼 .wasm ----------
+var text = "这一行是 WASM 模块通过 import 写进 DOM 的"
+var tb = by.utf8_encode(text)
+var ti = by.to_ints(tb)
+print("待写进内存的文本：" + str(len(ti)) + " 字节")
+
+// type 节：两个签名 —— (i32,i32)->() 给 import 用，(i32)?? 这里用 ()->i32 给 run 用
+var t0 = [96, 2, 127, 127, 0]
+var t1 = [96, 0, 1, 127]
+var types = sec(1, cat([2], cat(t0, t1)))
+
+// import 节：env.dom_text（kind 0 = func，type 0）；名字长度必须等于真实字节数，一律 len() 算
+var n_env = ascii_bytes("env")
+var n_dom = ascii_bytes("dom_text")
+var imp_body = [1]
+set imp_body = cat(imp_body, uleb(len(n_env)))
+set imp_body = cat(imp_body, n_env)
+set imp_body = cat(imp_body, uleb(len(n_dom)))
+set imp_body = cat(imp_body, n_dom)
+set imp_body = cat(imp_body,[0, 0])
+var imports = sec(2, imp_body)
+
+// function 节：本地第 0 个函数 → type 1
+var funcs = sec(3,[1, 1])
+
+// memory 节：1 页（64KB），WASM 里字符串就放在这块内存的开头
+var mems = sec(5,[1, 0, 1])
+
+// export 节：导出 memory 与 run
+var n_mem = ascii_bytes("memory")
+var n_run = ascii_bytes("run")
+var ex_body = [2]
+set ex_body = cat(ex_body, uleb(len(n_mem)))
+set ex_body = cat(ex_body, n_mem)
+set ex_body = cat(ex_body,[2, 0])
+set ex_body = cat(ex_body, uleb(len(n_run)))
+set ex_body = cat(ex_body, n_run)
+set ex_body = cat(ex_body,[0, 1])
+var exports = sec(7, ex_body)
+
+// function 节：本地第 0 个函数 → type 1
+var funcs = sec(3,[1, 1])
+
+// memory 节：1 页（64KB），WASM 里字符串就放在这块内存的开头
+var mems = sec(5,[1, 0, 1])
+
+// code 节：run() { dom_text(0, len); return 1 }
+var instrs = [0, 65, 0, 65, len(ti), 16, 0, 65, 1, 11]
+var codes = sec(10, cat([1], cat(uleb(len(instrs)), instrs)))
+
+// data 节：把文本写进内存偏移 0（active，mem 0）
+var data = sec(11, cat([1], cat([0, 65, 0, 11], cat(uleb(len(ti)), ti))))
+
+var mod = [0, 97, 115, 109, 1, 0, 0, 0]
+set mod = cat(mod, types)
+set mod = cat(mod, imports)
+set mod = cat(mod, funcs)
+set mod = cat(mod, mems)
+set mod = cat(mod, exports)
+set mod = cat(mod, codes)
+set mod = cat(mod, data)
+
+var wasm_path = OUT_DIR + "dom.wasm"
+var wrote = mem.save_ints(wasm_path, mod)
+print(".wasm 写入 " + str(wrote) + " 字节（模块共 " + str(len(mod)) + " 字节，文本 " + str(len(ti)) + " 字节）")
+print("base64 预览 " + by.head_hex(tb, 8))
+
+// ---------- 2. 生成 JS 胶水（WASM 想碰 DOM，必须由宿主 JS 当桥） ----------
+var b64 = by.to_base64(by.from_ints(mod))
+var glue = "// glue.js — 由 apps/impor_wasm_dom/emit.impor 生成，别手改\n"
+set glue = glue + "// WASM 不认识 DOM，所以 env.dom_text 由浏览器这边的 JS 实现\n"
+set glue = glue + "const B64 = '" + b64 + "';\n"
+set glue = glue + "let inst = null;\n"
+set glue = glue + "const wasmBytes = Uint8Array.from(atob(B64), (c) => c.charCodeAt(0));\n"
+set glue = glue + "const env = { dom_text: (ptr, len) => {\n"
+set glue = glue + "  const mem = new Uint8Array(inst.exports.memory.buffer, ptr, len);\n"
+set glue = glue + "  document.getElementById('out').textContent = new TextDecoder().decode(mem);\n"
+set glue = glue + "} };\n"
+set glue = glue + "const mod = new WebAssembly.Module(wasmBytes);\n"
+set glue = glue + "inst = new WebAssembly.Instance(mod, { env: env });\n"
+set glue = glue + "const rc = inst.exports.run();\n"
+set glue = glue + "document.getElementById('st').textContent =\n"
+set glue = glue + "  'run() 返回 ' + rc + '，WASM 内存第 0 字节 = 0x' +\n"
+set glue = glue + "  (new Uint8Array(inst.exports.memory.buffer)[0] | 0).toString(16) +\n"
+set glue = glue + "  '（就是那行字的第一个字母）';\n"
+filewrite(OUT_DIR + "glue.js", glue)
+
+// ---------- 3. 页面 ----------
+var html = "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'><title>Impor WASM</title><style>\n"
+set html = html + "body{margin:0;height:100vh;background:#0f1420;color:#e8eefc;font-family:'Segoe UI',sans-serif;display:flex;align-items:center;justify-content:center}\n"
+set html = html + ".card{width:720px;background:#182035;border:1px solid #2a3a54;border-radius:14px;padding:28px 32px}\n"
+set html = html + "h1{font-size:22px;margin:0 0 8px} p.sub{color:#93a3c0;font-size:13px;margin:0 0 20px}\n"
+set html = html + "#out{font-size:20px;font-weight:600;color:#7dd3fc;border-left:3px solid #38bdf8;padding:10px 0 10px 14px;margin:18px 0;background:#101828}\n"
+set html = html + "#st{font-size:12px;color:#86efac;font-family:Consolas,monospace}\n"
+set html = html + ".badge{display:inline-block;font-size:11px;color:#c4b5fd;border:1px solid #7c3aed;border-radius:99px;padding:2px 10px;margin-bottom:14px}\n"
+set html = html + "</style></head><body><div class='card'>\n"
+set html = html + "<div class='badge'>WebAssembly · 纯 .impor 生成</div>\n"
+set html = html + "<h1>WASM 导出 + DOM 绑定</h1>\n"
+set html = html + "<p class='sub'>dom.wasm 由 emit.impor 亲手拼字节生成；它只有一条 import：env.dom_text。这行字下面就是被它改写的 DOM。</p>\n"
+set html = html + "<div id='out'>（等 WASM 调用 dom_text…）</div>\n"
+set html = html + "<div id='st'>加载中…</div>\n"
+set html = html + "</div><script>\n" + glue + "</script></body></html>\n"
+filewrite(OUT_DIR + "index.html", html)
+
+print("done: " + wasm_path + " / glue.js / index.html（base64 长度 " + str(len(b64)) + "）")

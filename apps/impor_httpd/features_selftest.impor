@@ -1,0 +1,323 @@
+// apps/impor_httpd/features_selftest.impor — 后端新能力端到端验收
+// 跑法（仓库根）：python Impor.py run apps/impor_httpd/features_selftest.impor
+
+import std.netbin as nb
+import std.mem as mem
+import std.process as proc
+
+var PORT = 18124
+var DUMP = "C:\\TempShots\\_feat_st.bin"
+var SRV_LOG = "C:\\TempShots\\_feat_srv.log"
+var SESS = "C:\\TempShots\\_feat_sessions.json"
+var BUF = mem.alloc(65536)
+var SCR = mem.alloc(65536)
+
+var PASS = 0
+var FAIL = 0
+
+def ok(name, cond, info) {
+    if cond {
+        set PASS = PASS + 1
+        print("[PASS] " + name + "  " + to_str(info))
+    } else {
+        set FAIL = FAIL + 1
+        print("[FAIL] " + name + "  " + to_str(info))
+    }
+}
+
+def _splitlines(s) {
+    var out = []
+    var start = 0
+    var i = 0
+    while i < len(s) {
+        if strcut(s, i, i + 1) == "\n" {
+            arrappend(out, strcut(s, start, i))
+            set start = i + 1
+        }
+        set i = i + 1
+    }
+    arrappend(out, strcut(s, start, len(s)))
+    return out
+}
+
+def send(sock, method, path, ctype, body, extra) {
+    var n = nb.u8len(body)
+    var head = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+    if len(ctype) > 0 {
+        set head = head + "Content-Type: " + ctype + "\r\n"
+    }
+    if len(extra) > 0 {
+        set head = head + extra + "\r\n"
+    }
+    if n > 0 {
+        set head = head + "Content-Length: " + to_str(n) + "\r\n"
+    }
+    set head = head + "\r\n"
+    var sent = nb.send_text_fast(sock, head + body)
+    return sent > 0
+}
+
+def read_resp(sock, head_only) {
+    var acc = 0
+    var tries = 0
+    while tries < 400 {
+        var n = nb.recv_some(sock, SCR, 65535)
+        if n <= 0 {
+            set tries = tries + 1
+            nb.sleep_ms(2)
+        } else {
+            set tries = 0
+            mem.move(BUF + acc, SCR, n)
+            set acc = acc + n
+            mem.save_buf(DUMP, BUF, acc)
+            var s = ""
+            try {
+                set s = fileread(DUMP)
+            } catch e {
+                return ""
+            }
+            set s = strreplace(s, "\r\n", "\n")
+            var at = strfind(s, "\n\n")
+            if at >= 0 {
+                if head_only {
+                    return s
+                }
+                var clen =-1
+                var lines = _splitlines(strcut(s, 0, at))
+                var i = 0
+                while i < len(lines) {
+                    var line = lower(lines[i])
+                    if strstart(line, "content-length:") {
+                        set clen = int(trim(strcut(line, 15, len(line))))
+                    }
+                    set i = i + 1
+                }
+                if clen < 0 or nb.u8len(s) >= at + 2 + clen {
+                    return s
+                }
+            }
+        }
+    }
+    return ""
+}
+
+def status_of(resp) {
+    var sp = strfind(resp, " ")
+    if sp < 0 {
+        return 0
+    }
+    var rest = strcut(resp, sp + 1, len(resp))
+    var sp2 = strfind(rest, " ")
+    if sp2 < 0 {
+        return 0
+    }
+    return int(strcut(rest, 0, sp2))
+}
+
+def header_val(resp, name) {
+    var lines = _splitlines(resp)
+    var i = 0
+    while i < len(lines) {
+        var line = lower(lines[i])
+        if strstart(line, lower(name) + ":") {
+            return trim(strcut(lines[i], len(name) + 1, len(lines[i])))
+        }
+        set i = i + 1
+    }
+    return ""
+}
+
+def body_of(resp) {
+    var at = strfind(resp, "\n\n")
+    if at < 0 {
+        return ""
+    }
+    return strcut(resp, at + 2, len(resp))
+}
+
+def sid_from_cookie(set_cookie) {
+    var eq = strfind(set_cookie, "=")
+    if eq < 0 {
+        return ""
+    }
+    var rest = strcut(set_cookie, eq + 1, len(set_cookie))
+    var semi = strfind(rest, ";")
+    if semi < 0 {
+        return trim(rest)
+    }
+    return trim(strcut(rest, 0, semi))
+}
+
+def _hex(n) {
+    var d = "0123456789abcdef"
+    if n == 0 {
+        return "0"
+    }
+    var o = ""
+    var v = n
+    while v > 0 {
+        o = strcut(d, v % 16, v % 16 + 1) + o
+        set v = floor(v / 16)
+    }
+    return o
+}
+
+def send_chunked(sock, path, pieces) {
+    var head = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+    head += "Transfer-Encoding: chunked\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n"
+    var frames = ""
+    for p in pieces {
+        frames += _hex(nb.u8len(p)) + "\r\n" + p + "\r\n"
+    }
+    set frames = frames + "0\r\n\r\n"
+    return nb.send_text_fast(sock, head + frames) > 0
+}
+
+def main() {
+    nb.startup()
+
+    var child = proc.spawn("python Impor.py run apps/impor_httpd/features.impor " + to_str(PORT) + " > " + SRV_LOG + " 2>&1")
+    ok("拉起特性服务", child > 0, "child=" + to_str(child))
+
+    var ready = 0
+    var tries = 0
+    while tries < 200 {
+        var sk = nb.connect(PORT)
+        if sk > 0 {
+            send(sk, "GET", "/mw", "", "", "")
+            var rr = read_resp(sk, true)
+            if status_of(rr) == 200 {
+                set ready = sk
+                break
+            }
+            nb.close_sock(sk)
+        }
+        nb.sleep_ms(100)
+        set tries = tries + 1
+    }
+    ok("服务在 20s 内起来", ready > 0, "tries=" + to_str(tries))
+    if ready > 0 {
+        nb.close_sock(ready)
+    }
+
+    // ① 中间件：响应头 X-Mw，且处理器读到中间件写入的 req 标记
+    var s1 = nb.connect(PORT)
+    send(s1, "GET", "/mw", "", "", "")
+    var r1 = read_resp(s1, false)
+    var j1 = json_decode(body_of(r1))
+    ok("中间件链放行并调到处理器", status_of(r1) == 200 and to_str(j1["mw"]) == "seen", to_str(j1))
+    ok("中间件补的响应头在", header_val(r1, "X-Mw") == "on", header_val(r1, "X-Mw"))
+    nb.close_sock(s1)
+
+    // ② 登录：发 Set-Cookie，取出 sid
+    var s2 = nb.connect(PORT)
+    send(s2, "POST", "/login", "application/json", "{}", "")
+    var r2 = read_resp(s2, false)
+    var cookie = header_val(r2, "Set-Cookie")
+    var sid = sid_from_cookie(cookie)
+    ok("登录返回 Set-Cookie", status_of(r2) == 200 and len(sid) > 0, cookie)
+    nb.close_sock(s2)
+
+    // ③ 带 Cookie 回访：服务端会话能读回 user=alice
+    var s3 = nb.connect(PORT)
+    send(s3, "GET", "/whoami", "", "", "Cookie: IMPOR_SID=" + sid)
+    var r3 = read_resp(s3, false)
+    var j3 = json_decode(body_of(r3))
+    ok("内存会话跨请求保留", status_of(r3) == 200 and to_str(j3["user"]) == "alice", to_str(j3))
+    nb.close_sock(s3)
+
+    // ③b 会话已落盘：会话文件里能读到 user=alice
+    var sess_body = ""
+    try {
+        set sess_body = fileread(SESS)
+    } catch e {
+        set sess_body = ""
+    }
+    ok("会话条目写入磁盘文件", len(sess_body) > 0 and strfind(sess_body, "alice") >= 0, strcut(sess_body, 0, 60))
+
+    // ④ 表单批量取值
+    var s4 = nb.connect(PORT)
+    send(s4, "POST", "/profile", "application/x-www-form-urlencoded", "name=王五&age=20", "")
+    var r4 = read_resp(s4, false)
+    var j4 = json_decode(body_of(r4))
+    ok("values 批量读 form", status_of(r4) == 200 and to_str(j4["name"]) == "王五" and to_str(j4["age"]) == "20", to_str(j4))
+    nb.close_sock(s4)
+
+    // ⑤ chunked 响应：Transfer-Encoding: chunked，无 Content-Length，帧内主体在
+    var s5 = nb.connect(PORT)
+    send(s5, "GET", "/chunked", "", "", "")
+    var r5 = read_resp(s5, true)
+    ok("chunked 带 Transfer-Encoding", status_of(r5) == 200 and strfind(lower(r5), "transfer-encoding: chunked") >= 0, header_val(r5, "Transfer-Encoding"))
+    ok("chunked 不写 Content-Length", len(header_val(r5, "Content-Length")) == 0, header_val(r5, "Content-Length"))
+    var rest = ""
+    var n5 = nb.recv_some(s5, SCR, 65535)
+    if n5 > 0 {
+        mem.save_buf(DUMP, SCR, n5)
+        try {
+            set rest = fileread(DUMP)
+        } catch e {
+            set rest = ""
+        }
+    }
+    set rest = strreplace(rest, "\r\n", "\n")
+    ok("chunked 帧内主体正确", strfind(rest, "chunk-body-中文") >= 0, strcut(rest, 0, 40))
+    nb.close_sock(s5)
+
+    // ⑥ 未登录访问受保护路由 → 401
+    var s6 = nb.connect(PORT)
+    send(s6, "GET", "/secret", "", "", "")
+    var r6 = read_resp(s6, false)
+    ok("未登录 401", status_of(r6) == 401, status_of(r6))
+    nb.close_sock(s6)
+
+    // ⑦ 带登录会话访问 → 200 且带回 user
+    var s7 = nb.connect(PORT)
+    send(s7, "GET", "/secret", "", "", "Cookie: IMPOR_SID=" + sid)
+    var r7 = read_resp(s7, false)
+    var j7 = json_decode(body_of(r7))
+    ok("登录后放行受保护路由", status_of(r7) == 200 and to_str(j7["user"]) == "alice", to_str(j7))
+    nb.close_sock(s7)
+
+    // ⑧ chunked 请求体：两个分块被服务端重组回完整中文串
+    var s8 = nb.connect(PORT)
+    send_chunked(s8, "/echo-chunked",["chunk-", "body-中文"])
+    var r8 = read_resp(s8, false)
+    var j8 = json_decode(body_of(r8))
+    ok("chunked 请求体重组", status_of(r8) == 200 and to_str(j8["body"]) == "chunk-body-中文", to_str(j8))
+    nb.close_sock(s8)
+
+    // ⑨ 薄表存储：插入 → 列表可见 → 标记完成
+    var s9 = nb.connect(PORT)
+    send(s9, "POST", "/notes", "application/x-www-form-urlencoded", "title=自测条目", "")
+    var r9 = read_resp(s9, false)
+    var j9 = json_decode(body_of(r9))
+    var note_id = to_str(j9["id"])
+    ok("表插入返回 id", status_of(r9) == 200 and len(note_id) > 0, note_id)
+
+    var s9b = nb.connect(PORT)
+    send(s9b, "GET", "/notes", "", "", "")
+    var r9b = read_resp(s9b, false)
+    ok("表列表含新条目", status_of(r9b) == 200 and strfind(body_of(r9b), "自测条目") >= 0, strcut(body_of(r9b), 0, 60))
+    nb.close_sock(s9b)
+
+    var s9c = nb.connect(PORT)
+    send(s9c, "POST", "/notes/" + note_id + "/done", "", "", "")
+    var r9c = read_resp(s9c, false)
+    var j9c = json_decode(body_of(r9c))
+    ok("表更新标记完成", status_of(r9c) == 200 and strfind(body_of(r9c), "\"done\":true") >= 0, to_str(j9c))
+    nb.close_sock(s9c)
+    nb.close_sock(s9)
+
+    if child > 0 {
+        proc.kill(child)
+    }
+    nb.cleanup()
+
+    print("")
+    print("通过 " + to_str(PASS) + " / " + to_str(PASS + FAIL))
+    if FAIL > 0 {
+        exit(1)
+    }
+}
+
+main()

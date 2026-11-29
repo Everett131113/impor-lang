@@ -1,0 +1,99 @@
+// bindings/ipc/selftest.impor — 命名管道客户端 + 服务端回环自测（纯 .impor）
+//
+// 同进程内开一对管道：serve 建服务端实例，open 当客户端连上来，accept 握手，
+// 然后互发：单行回显、UTF-8 中文、一次回三行的批量队列、close 标记与重复 close。
+//
+// 跑法（仓库根目录）：
+//   python Impor.py run bindings/ipc/selftest.impor
+
+import std.ipc as ipc
+
+var BUS = "impor_ipc_selftest"
+
+var PASS = 0
+var FAIL = 0
+
+def ok(name, cond, info) {
+    if cond {
+        set PASS = PASS + 1
+        print("[PASS] " + name + "  " + to_str(info))
+    } else {
+        set FAIL = FAIL + 1
+        print("[FAIL] " + name + "  " + to_str(info))
+    }
+}
+
+def main() {
+    if !ipc.ready() {
+        print("ipc 绑定不可用：" + ipc.why())
+        exit(1)
+    }
+
+    var srv = ipc.serve(BUS, 3000)
+    ok("创建服务端管道", srv > 0, "srv=" + to_str(srv))
+
+    var cli = ipc.open(BUS, 3000)
+    ok("客户端连上管道", cli > 0, "cli=" + to_str(cli) + " err=" + ipc.last_error())
+    if cli <= 0 {
+        ipc.close(srv)
+        exit(1)
+    }
+
+    var acc = ipc.accept(srv, 3000)
+    ok("accept 到客户端", acc == 1, "accept=" + to_str(acc))
+
+    // 单行回显
+    ipc.write_line(cli, "ping")
+    var st = ipc.poll(srv, 2000)
+    var line = ipc.line(srv)
+    ok("服务端收到一行", st >= 1 and line == "ping", line)
+    ipc.write_line(srv, "echo:" + line)
+    st = ipc.poll(cli, 2000)
+    var back = ipc.line(cli)
+    ok("回环内容正确", st >= 1 and back == "echo:ping", back)
+
+    // UTF-8 中文往返
+    ipc.write_line(cli, "中文测试")
+    st = ipc.poll(srv, 2000)
+    line = ipc.line(srv)
+    ok("中文到达服务端", st >= 1 and line == "中文测试", line)
+    ipc.write_line(srv, "echo:" + line)
+    st = ipc.poll(cli, 2000)
+    back = ipc.line(cli)
+    ok("中文往返完整", st >= 1 and back == "echo:中文测试", back)
+
+    // 批量：服务端一次吐三条，验「一次读到多行」
+    ipc.write_line(cli, "batch")
+    st = ipc.poll(srv, 2000)
+    line = ipc.line(srv)
+    ok("收到 batch 指令", st >= 1 and line == "batch", line)
+    ipc.write_line(srv, "第一条")
+    ipc.write_line(srv, "第二条")
+    ipc.write_line(srv, "第三条")
+
+    var total = 0
+    var rounds = 0
+    while rounds < 40 and total < 3 {
+        st = ipc.poll(cli, 500)
+        while st > 0 {
+            ipc.line(cli)
+            set total = total + 1
+            set st = ipc.poll(cli, 0)
+        }
+        set rounds = rounds + 1
+    }
+    ok("批量三行全部入队", total >= 3, "total=" + to_str(total))
+
+    ipc.close(cli)
+    ok("close 后标记关闭", ipc.closed(cli) == 1, "closed=" + to_str(ipc.closed(cli)))
+    ok("重复 close 不崩", ipc.close(cli) == 0, "ret=" + to_str(ipc.close(cli)))
+    ipc.close(srv)
+
+    print("")
+    print("通过 " + to_str(PASS) + " / " + to_str(PASS + FAIL))
+    if FAIL > 0 {
+        exit(1)
+    }
+}
+
+main()

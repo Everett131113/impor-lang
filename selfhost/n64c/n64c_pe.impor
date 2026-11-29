@@ -1,0 +1,389 @@
+// n64c_pe.impor — Impor 版 PE32+ 链接器（对照 pe64.py 逐函数移植）
+// 依赖 n64c_asm.impor 的 g_code/g_labels/g_fix_*/g_extern 与 finish()。
+// 用 int list 当字节缓冲，dict 只做符号->RVA 存取（不迭代），for-in 只用于 list。
+// 全部多字节整数走小端算术追加，不依赖 struct。
+
+// ---------- 常量 ----------
+var PE_IMAGE_BASE = 5368709120
+var PE_SECTION_ALIGN = 4096
+var PE_FILE_ALIGN = 512
+var PE_TEXT_RVA = 4096
+
+// 节区标志
+var SCN_CNT_CODE = 32
+var SCN_MEM_EXEC = 536870912
+var SCN_MEM_READ = 1073741824
+var SCN_CNT_INIT = 64
+var SCN_MEM_WRITE = 2147483648
+
+// 运行期缓冲
+var g_rd = []
+var g_sym_rva = {}
+var g_iat_start = 0
+var g_iid_rva = 0
+var g_iat_total = 0
+var g_iid_size = 0
+
+// ---------- 通用工具 ----------
+def align_up(v, n) {
+    var rem = v % n
+    if rem == 0 { return v }
+    return v + n - rem
+}
+
+def le_put(buf, v, bytes_n) {
+    var q = v
+    var i = 0
+    while i < bytes_n {
+        buf.append(q % 256)
+        set q = div(q, 256)
+        set i = i + 1
+    }
+}
+
+def ascii_bytes(s) {
+    var bs = []
+    var n = len(s)
+    var i = 0
+    while i < n {
+        bs.append(ord(s[i]))
+        set i = i + 1
+    }
+    return bs
+}
+
+// ---------- rdata 缓冲 ----------
+def pe_reset() {
+    set g_rd = []
+    set g_sym_rva = {}
+    set g_iat_start = 0
+    set g_iid_rva = 0
+    set g_iat_total = 0
+    set g_iid_size = 0
+}
+
+def rd_align(n) {
+    while len(g_rd) % n != 0 {
+        g_rd.append(0)
+    }
+}
+
+def rd_add_list(bs) {
+    var off = len(g_rd)
+    for b in bs {
+        g_rd.append(b)
+    }
+    return off
+}
+
+def rd_add_zero(bytes_n) {
+    var i = 0
+    while i < bytes_n {
+        g_rd.append(0)
+        set i = i + 1
+    }
+}
+
+// ---------- 主链接流程 ----------
+// str_sym/str_val：字符串字面量（符号 list + 字节 list 的 list）
+// dll_list：dll 名 list；dll_funcs：每个 dll 的函数名 list 的 list
+// data_sym/data_val：可写 .data；entry：入口标签
+def link_exe_imp(str_sym, str_val, dll_list, dll_funcs,
+                 data_sym, data_val, entry) {
+    pe_reset()
+    // 1) 内部回填，得到代码（g_code 已被 finish 回填内部偏移）
+    set g_code = finish()
+    var code_len = len(g_code)
+    var text_raw = align_up(code_len, PE_FILE_ALIGN)
+    var text_mem = align_up(code_len, PE_SECTION_ALIGN)
+
+    // 2) rdata 布局
+    var rdata_rva = PE_TEXT_RVA + text_mem
+
+    // 2.1 字符串字面量（2 字节对齐）
+    var si = 0
+    while si < len(str_sym) {
+        rd_align(2)
+        var off = rd_add_list(str_val[si])
+        set g_sym_rva[str_sym[si]] = rdata_rva + off
+        set si = si + 1
+    }
+
+    // 2.2 IMAGE_IMPORT_BY_NAME
+    var di = 0
+    while di < len(dll_list) {
+        var funcs = dll_funcs[di]
+        var fi = 0
+        while fi < len(funcs) {
+            rd_align(2)
+            var bs = []
+            bs.append(0)
+            bs.append(0)
+            var nm = ascii_bytes(funcs[fi])
+            for c in nm { bs.append(c) }
+            bs.append(0)
+            var bn_off = rd_add_list(bs)
+            set g_sym_rva[("__bn_" + funcs[fi])] = rdata_rva + bn_off
+            set fi = fi + 1
+        }
+        set di = di + 1
+    }
+
+    // 2.3 DLL 名
+    var dn = 0
+    while dn < len(dll_list) {
+        var dbs = ascii_bytes(dll_list[dn])
+        dbs.append(0)
+        var doff = rd_add_list(dbs)
+        set g_sym_rva[("__dll_" + dll_list[dn])] = rdata_rva + doff
+        set dn = dn + 1
+    }
+
+    // 2.4 ILT（每 DLL：8 字节项 + 末尾 0）
+    var ilt_first = []
+    di = 0
+    while di < len(dll_list) {
+        rd_align(8)
+        ilt_first.append(rdata_rva + len(g_rd))
+        var funcs = dll_funcs[di]
+        var fi = 0
+        while fi < len(funcs) {
+            var bn_rva = g_sym_rva["__bn_" + funcs[fi]]
+            le_put(g_rd, bn_rva, 8)
+            set fi = fi + 1
+        }
+        le_put(g_rd, 0, 8)
+        set di = di + 1
+    }
+
+    // 2.5 IAT
+    di = 0
+    var first_done = false
+    while di < len(dll_list) {
+        rd_align(8)
+        var table_rva = rdata_rva + len(g_rd)
+        if !first_done {
+            set g_iat_start = table_rva
+            set first_done = true
+        }
+        var funcs = dll_funcs[di]
+        var fi = 0
+        while fi < len(funcs) {
+            var bn_rva = g_sym_rva["__bn_" + funcs[fi]]
+            set g_sym_rva[funcs[fi]] = rdata_rva + len(g_rd)
+            le_put(g_rd, bn_rva, 8)
+            set fi = fi + 1
+        }
+        le_put(g_rd, 0, 8)
+        set di = di + 1
+    }
+    set g_iat_total = (rdata_rva + len(g_rd)) - g_iat_start
+
+    // 2.6 IID 数组
+    rd_align(8)
+    set g_iid_rva = rdata_rva + len(g_rd)
+    di = 0
+    while di < len(dll_list) {
+        var funcs = dll_funcs[di]
+        var ilt_rva = ilt_first[di]
+        var dll_rva = g_sym_rva["__dll_" + dll_list[di]]
+        var iat_first_rva = g_sym_rva[funcs[0]]
+        le_put(g_rd, ilt_rva, 4)
+        le_put(g_rd, 0, 4)
+        le_put(g_rd, 0, 4)
+        le_put(g_rd, dll_rva, 4)
+        le_put(g_rd, iat_first_rva, 4)
+        set di = di + 1
+    }
+    rd_add_zero(20)
+    set g_iid_size = len(dll_list) * 20 + 20
+
+    var rdata_raw = align_up(len(g_rd), PE_FILE_ALIGN)
+    var rdata_mem = align_up(len(g_rd), PE_SECTION_ALIGN)
+
+    // 2.7 可写 .data
+    var has_data = len(data_sym) > 0
+    var data_rva = 0
+    var data_raw = 0
+    var data_mem = 0
+    var data_content = []
+    if has_data {
+        data_rva = rdata_rva + rdata_mem
+        var db = []
+        var di2 = 0
+        while di2 < len(data_sym) {
+            while len(db) % 8 != 0 { db.append(0) }
+            var doff2 = len(db)
+            var dv = data_val[di2]
+            for x in dv { db.append(x) }
+            set g_sym_rva[data_sym[di2]] = data_rva + doff2
+            set di2 = di2 + 1
+        }
+        data_content = db
+        data_raw = align_up(len(data_content), PE_FILE_ALIGN)
+        data_mem = align_up(len(data_content), PE_SECTION_ALIGN)
+    }
+
+    // 3) 回填外部 fixup（RIP 相对）
+    var fx = 0
+    while fx < len(g_fix_at) {
+        var is_ex = g_fix_ex[fx]
+        if is_ex {
+            var target = g_fix_target[fx]
+            var at = g_fix_at[fx]
+            var length = g_fix_len[fx]
+            var tgt = g_sym_rva[target]
+            var disp = tgt - (PE_TEXT_RVA + at + length)
+            patch32(at, disp)
+        }
+        set fx = fx + 1
+    }
+
+    // 4) 入口 RVA
+    var entry_rva = PE_TEXT_RVA + g_labels[entry]
+
+    // 5) 组装并返回完整 PE
+    return build_pe_output(text_raw, text_mem, rdata_rva, rdata_raw, rdata_mem,
+                           has_data, data_rva, data_raw, data_mem,
+                           data_content, entry_rva)
+}
+
+// ---------- 头部生成 ----------
+def section_header(h, name, vsize, rva, raw_size, raw_ptr, flags) {
+    var nb = ascii_bytes(name)
+    for c in nb { h.append(c) }
+    var i = len(nb)
+    while i < 8 {
+        h.append(0)
+        set i = i + 1
+    }
+    le_put(h, vsize, 4)
+    le_put(h, rva, 4)
+    le_put(h, raw_size, 4)
+    le_put(h, raw_ptr, 4)
+    le_put(h, 0, 4)
+    le_put(h, 0, 4)
+    le_put(h, 0, 2)
+    le_put(h, 0, 2)
+    le_put(h, flags, 4)
+}
+
+def optional_header(h, entry_rva, text_raw, rdata_raw, image_size, headers_size) {
+    le_put(h, 523, 2)
+    h.append(14)
+    h.append(0)
+    le_put(h, text_raw, 4)
+    le_put(h, rdata_raw, 4)
+    le_put(h, 0, 4)
+    le_put(h, entry_rva, 4)
+    le_put(h, PE_TEXT_RVA, 4)
+    le_put(h, PE_IMAGE_BASE, 8)
+    le_put(h, PE_SECTION_ALIGN, 4)
+    le_put(h, PE_FILE_ALIGN, 4)
+    le_put(h, 6, 2)
+    le_put(h, 0, 2)
+    le_put(h, 0, 2)
+    le_put(h, 0, 2)
+    le_put(h, 6, 2)
+    le_put(h, 0, 2)
+    le_put(h, 0, 4)
+    le_put(h, image_size, 4)
+    le_put(h, headers_size, 4)
+    le_put(h, 0, 4)
+    le_put(h, 3, 2)
+    le_put(h, 33024, 2)
+    le_put(h, 1048576, 8)
+    le_put(h, 4096, 8)
+    le_put(h, 1048576, 8)
+    le_put(h, 4096, 8)
+    le_put(h, 0, 4)
+    le_put(h, 16, 4)
+    var d = 0
+    while d < 16 {
+        var rv = 0
+        var sz = 0
+        if d == 1 {
+            set rv = g_iid_rva
+            set sz = g_iid_size
+        }
+        if d == 12 {
+            set rv = g_iat_start
+            set sz = g_iat_total
+        }
+        le_put(h, rv, 4)
+        le_put(h, sz, 4)
+        set d = d + 1
+    }
+}
+
+def build_pe_output(text_raw, text_mem, rdata_rva, rdata_raw, rdata_mem,
+                    has_data, data_rva, data_raw, data_mem,
+                    data_content, entry_rva) {
+    var num_sections = 2
+    if has_data { set num_sections = 3 }
+    var opt_size = 240
+    var headers_size = align_up(64 + 4 + 20 + opt_size + num_sections * 40,
+                               PE_FILE_ALIGN)
+    var size_of_image = rdata_rva + rdata_mem
+    if has_data { set size_of_image = data_rva + data_mem }
+
+    var h = []
+    var i = 0
+    while i < 64 {
+        h.append(0)
+        set i = i + 1
+    }
+    set h[0] = 77
+    set h[1] = 90
+    set h[60] = 64
+    h.append(80)
+    h.append(69)
+    h.append(0)
+    h.append(0)
+    le_put(h, 34404, 2)
+    le_put(h, num_sections, 2)
+    le_put(h, 0, 4)
+    le_put(h, 0, 4)
+    le_put(h, 0, 4)
+    le_put(h, opt_size, 2)
+    le_put(h, 34, 2)
+    optional_header(h, entry_rva, text_raw, rdata_raw, size_of_image, headers_size)
+    section_header(h, ".text", text_mem, PE_TEXT_RVA, text_raw, headers_size,
+                   SCN_CNT_CODE + SCN_MEM_EXEC + SCN_MEM_READ)
+    section_header(h, ".rdata", rdata_mem, rdata_rva, rdata_raw,
+                   headers_size + text_raw,
+                   SCN_CNT_INIT + SCN_MEM_READ + SCN_MEM_WRITE)
+    if has_data {
+        section_header(h, ".data", data_mem, data_rva, data_raw,
+                       headers_size + text_raw + rdata_raw,
+                       SCN_CNT_INIT + SCN_MEM_READ + SCN_MEM_WRITE)
+    }
+    while len(h) < headers_size {
+        h.append(0)
+    }
+
+    for b in g_code { h.append(b) }
+    var pad = text_raw - len(g_code)
+    i = 0
+    while i < pad {
+        h.append(0)
+        set i = i + 1
+    }
+    for b in g_rd { h.append(b) }
+    pad = rdata_raw - len(g_rd)
+    i = 0
+    while i < pad {
+        h.append(0)
+        set i = i + 1
+    }
+    if has_data {
+        for b in data_content { h.append(b) }
+        pad = data_raw - len(data_content)
+        i = 0
+        while i < pad {
+            h.append(0)
+            set i = i + 1
+        }
+    }
+    return h
+}

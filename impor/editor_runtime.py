@@ -384,6 +384,13 @@ class RuntimeMixin:
                                  debug_mode=False,
                                  filename=path)
             self._interp = interp
+            try:
+                # Igame 补丁：与 CLI 一致，按脚本目录套用 impor.toml（模块搜索路径）
+                from .config import apply_config
+                _base = os.path.dirname(os.path.abspath(path)) if path else os.getcwd()
+                apply_config(interp, _base)
+            except Exception:
+                pass
             if stable_from_env():
                 # 4.1：编辑器里的「安全运行」由环境变量打开（IMPOR_STABLE=1），
                 # 每次运行重置额度，熔断后编辑器本身不受影响。
@@ -452,6 +459,13 @@ class RuntimeMixin:
                                           if ln - self._dbg_offset > 0}
         self._interp = interp
         self._dbg_interp = interp
+        try:
+            # Igame 补丁：与 CLI 一致，按脚本目录套用 impor.toml（调试运行同样适用）
+            from .config import apply_config
+            _base = os.path.dirname(os.path.abspath(path)) if path else os.getcwd()
+            apply_config(interp, _base)
+        except Exception:
+            pass
         if stable_from_env():
             interp.enable_stability()
         if coverage:

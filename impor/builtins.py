@@ -19,6 +19,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -29,6 +30,9 @@ from .interpreter import (
 )
 from .builtin_manifest import check_interpreter_names
 from .observability import note_swallowed
+
+# 子进程句柄表：proc_spawn 返回的 id -> Popen 实例（wait/kill 按 id 接管）
+_PROC_HANDLES = {}
 
 
 def make_builtins(interp):
@@ -563,6 +567,49 @@ def make_builtins(interp):
         except Exception as e:
             raise ImporException("IOError", str(e), 0)
 
+    # ---------- 子进程句柄表（v5.15：spawn 不阻塞，wait/kill 显式接管） ----------
+    def builtin_proc_spawn(cmd):
+        """proc_spawn(cmd)：后台拉起子进程，返回句柄 id（>0）；失败返回 -1。
+        输出不抓取，需要落盘就命令里自己重定向（> 文件 2>&1）。"""
+        _check_sandbox("proc_spawn")
+        try:
+            p = subprocess.Popen(str(cmd), shell=True)
+        except Exception as e:
+            raise ImporException("IOError", str(e), 0)
+        _PROC_HANDLES[len(_PROC_HANDLES) + 1] = p
+        return len(_PROC_HANDLES)
+        # 注：句柄 id 用插入序号；wait/kill 后条目保留，重复 wait 返回缓存退出码。
+
+    def builtin_proc_wait(handle):
+        """proc_wait(id)：阻塞等到子进程退出，返回退出码。句柄无效返回 -1。"""
+        _check_sandbox("proc_wait")
+        p = _PROC_HANDLES.get(int(handle))
+        if p is None:
+            return -1
+        try:
+            return p.wait()
+        except Exception as e:
+            raise ImporException("IOError", str(e), 0)
+
+    def builtin_proc_kill(handle):
+        """proc_kill(id)：终止子进程（含其子进程树），返回 0；句柄无效返回 -1。"""
+        _check_sandbox("proc_kill")
+        p = _PROC_HANDLES.get(int(handle))
+        if p is None:
+            return -1
+        try:
+            if sys.platform == "win32":
+                # shell=True 拉起的 cmd 下面还挂着真正的程序，taskkill /T 连根端掉
+                subprocess.run(
+                    ["taskkill", "/PID", str(p.pid), "/T", "/F"],
+                    capture_output=True, timeout=5,
+                )
+            p.kill()
+            p.wait()
+        except Exception:
+            pass
+        return 0
+
     # ---------- 自动内存管理（v3.2） ----------
     def builtin_mem():
         """mem()：打印并返回当前内存摘要。"""
@@ -876,6 +923,17 @@ def make_builtins(interp):
     def builtin_ffi_buffers():
         return len(_ffi_buffers)
 
+    def builtin_mem_get8(addr):
+        """mem_get8(addr)：读原生内存地址处的 1 字节（0..255）。
+        给 mem.alloc 返回的页地址做原始字节扫描用；地址 0 返回 0。"""
+        try:
+            p = int(addr)
+        except Exception:
+            raise ImporException("FFIError", "mem_get8 的地址必须是整数", 0)
+        if p == 0:
+            return 0
+        return ctypes.c_ubyte.from_address(p).value
+
     def builtin_ffi_call(lib, func, args=None, ret="int", argtypes=None, calling=None):
         """ffi_call(handle, "func", [args], "int|float|str|bool|ptr|addr|cstr|void", [types], "stdcall"?)。
 
@@ -992,6 +1050,9 @@ def make_builtins(interp):
         "fileexists": builtin_fileexists, "filesize": builtin_filesize,
         "exedir": builtin_exedir,
         "system": builtin_system,
+        "proc_spawn": builtin_proc_spawn,
+        "proc_wait": builtin_proc_wait,
+        "proc_kill": builtin_proc_kill,
         "mem": builtin_mem, "memstats": builtin_memstats,
         "gc": builtin_gc, "autogc": builtin_autogc,
         "json_encode": builtin_json_encode, "json_decode": builtin_json_decode,
@@ -1010,6 +1071,7 @@ def make_builtins(interp):
         "ffi_read_str": builtin_ffi_read_str, "ffi_write_str": builtin_ffi_write_str,
         "ffi_read_str_at": builtin_ffi_read_str_at,
         "ffi_buffers": builtin_ffi_buffers,
+        "mem_get8": builtin_mem_get8,
     }
     # 4.2：线程/锁/原子量——实现集中在 rt_concurrency.py，解释器与转译产物共用。
     # thread_spawn 额外绑定当前解释器：新线程会拿到一份执行副本（独立 cur_env）。
@@ -1204,6 +1266,9 @@ BUILTIN_DOCS = {
     "filesize": "filesize(路径)：返回文件字节数，目录返回 0。",
     "exedir": "exedir()：返回当前程序所在目录（自举编译器用于定位随包运行时）。",
     "system": "system(命令)：执行外部命令，返回退出码。",
+    "proc_spawn": "proc_spawn(命令)：后台拉起子进程，返回句柄 id；输出需自行重定向到文件。",
+    "proc_wait": "proc_wait(id)：阻塞等待子进程退出，返回退出码。",
+    "proc_kill": "proc_kill(id)：终止子进程，返回 0。",
     "mem": "mem()：打印并返回当前内存摘要（v3.2 自动内存管理）。",
     "memstats": "memstats()：返回内存统计字典（分配/峰值/存活/回收次数）。",
     "gc": "gc()：手动触发一次自动内存回收，返回清理的循环对象数。",

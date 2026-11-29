@@ -1,0 +1,213 @@
+# std/socket.impor — TCP 服务端 / 客户端（v5.10.0）
+#
+# 这一层只做「把绑定 DLL 的函数包成 Impor 函数」，不做任何协议。
+# HTTP 在 std/httpd.impor 里，纯 Impor 实现。
+#
+# 用法：
+#   import std.socket as sock
+#   var srv = sock.listen("127.0.0.1", 8080)
+#   var c = sock.accept(srv, 1000)          # 1000ms 超时，0 = 没人来
+#   var line = sock.recv(c, 4096)           # 一次读最多 4096 字节
+#   sock.send(c, "pong")
+#   sock.close(c)
+#   sock.close_server(srv)
+#
+# 边界（和绑定层一致，别指望这一层兜住）：
+# - 传输按 UTF-8 文本处理。Impor 字符串装不下 NUL，所以二进制内容发不出去。
+# - 单进程最多 8 个监听、64 条连接。
+# - accept / wait 的 timeout_ms 是毫秒；accept 返回 0 表示「这段时间内没人连」，不是错误。
+
+var __lib = nil
+var __ready = false
+var __shim = ""
+var __why = ""
+
+def _try(path) {
+    var lib = nil
+    try {
+        set lib = ffi_open(path)
+    } catch e {
+        set __why = to_str(e.msg)
+        return false
+    }
+    if lib == nil {
+        return false
+    }
+    set __lib = lib
+    set __ready = true
+    set __shim = path
+    set __why = ""
+    return true
+}
+
+# 按顺序试几个常见位置。这里不做 fileexists 预检：
+# fileexists 按进程 cwd 解析，ffi_open 按脚本目录解析，两者不一致时
+# 会出现「存在检查过了、加载却报找不到」。直接试加载，失败就换下一个。
+def _ensure() {
+    if __ready {
+        return true
+    }
+    if len(__shim) > 0 and _try(__shim) {
+        return true
+    }
+    var cands = [
+        "bindings/socket/impor_bind_socket.dll",
+        "impor/bindings/socket/impor_bind_socket.dll",
+        "../bindings/socket/impor_bind_socket.dll",
+        "../../bindings/socket/impor_bind_socket.dll"
+    ]
+    for p in cands {
+        if _try(p) {
+            return true
+        }
+    }
+    if _try(exedir() + "/bindings/socket/impor_bind_socket.dll") {
+        return true
+    }
+    if _try(exedir() + "/../bindings/socket/impor_bind_socket.dll") {
+        return true
+    }
+    if __why == "" {
+        set __why = "没找到 impor_bind_socket.dll；用 sock.configure(路径) 显式指定"
+    }
+    return false
+}
+
+export def configure(path) {
+    set __shim = to_str(path)
+    set __ready = false
+    return _try(__shim)
+}
+
+export def ready() {
+    return _ensure()
+}
+
+export def why() {
+    return __why
+}
+
+export def last_error() {
+    if !_ensure() {
+        return __why
+    }
+    return ffi_call(__lib, "impor_socket_last_error",[], "cstr",[])
+}
+
+export def listen(host, port) {
+    if !_ensure() {
+        return 0
+    }
+    return ffi_call(__lib, "impor_socket_listen",[to_str(host), int(port)], "int",["cstr", "int"])
+}
+
+export def port(srv) {
+    if !_ensure() {
+        return 0
+    }
+    return ffi_call(__lib, "impor_socket_port",[srv], "int",["int"])
+}
+
+export def accept(srv, timeout_ms) {
+    if !_ensure() {
+        return - 1
+    }
+    return ffi_call(__lib, "impor_socket_accept",[srv, timeout_ms], "int",["int", "int"])
+}
+
+export def wait(conn, timeout_ms) {
+    if !_ensure() {
+        return - 1
+    }
+    return ffi_call(__lib, "impor_socket_wait",[conn, timeout_ms], "int",["int", "int"])
+}
+
+export def recv(conn, max_bytes) {
+    if !_ensure() {
+        return ""
+    }
+    return ffi_call(__lib, "impor_socket_recv",[conn, max_bytes], "cstr",["int", "int"])
+}
+
+export def last_len(conn) {
+    if !_ensure() {
+        return 0
+    }
+    return ffi_call(__lib, "impor_socket_last_len",[conn], "int",["int"])
+}
+
+export def closed(conn) {
+    if !_ensure() {
+        return true
+    }
+    return ffi_call(__lib, "impor_socket_closed",[conn], "int",["int"]) == 1
+}
+
+export def send(conn, data) {
+    if !_ensure() {
+        return - 1
+    }
+    return ffi_call(__lib, "impor_socket_send",[conn, to_str(data)], "int",["int", "cstr"])
+}
+
+export def close(conn) {
+    if !_ensure() {
+        return 0
+    }
+    return ffi_call(__lib, "impor_socket_close",[conn], "int",["int"])
+}
+
+export def close_server(srv) {
+    if !_ensure() {
+        return 0
+    }
+    return ffi_call(__lib, "impor_socket_close_server",[srv], "int",["int"])
+}
+
+export def nodelay(conn) {
+    if !_ensure() {
+        return 0
+    }
+    return ffi_call(__lib, "impor_socket_nodelay",[conn], "int",["int"])
+}
+
+export def peer(conn) {
+    if !_ensure() {
+        return ""
+    }
+    return ffi_call(__lib, "impor_socket_peer",[conn], "cstr",["int"])
+}
+
+export def count() {
+    if !_ensure() {
+        return 0
+    }
+    return ffi_call(__lib, "impor_socket_count",[], "int",[])
+}
+
+# UTF-8 字节长度（在 C 侧数，O(n) 但不经过语言层逐字符调用）
+export def bytelen(s) {
+    if !_ensure() {
+        return len(to_str(s))
+    }
+    return ffi_call(__lib, "impor_socket_bytelen",[to_str(s)], "int",["cstr"])
+}
+
+export configure
+export ready
+export why
+export last_error
+export listen
+export port
+export accept
+export wait
+export recv
+export last_len
+export closed
+export send
+export close
+export close_server
+export nodelay
+export peer
+export count
+export bytelen

@@ -1,0 +1,77 @@
+// std/vlist.impor — 虚拟列表：窗口切片纯函数（不碰 DOM，可单测）
+//
+// 大数据列表不一次性渲染全部行，只把当前可视窗口的切片画出去。
+// 这里只做「切片 / 分页」的纯计算，DOM 渲染交给上层组件。
+
+// 取窗口内的切片：items[offset .. offset+size)，越界自动收拢。
+export def window(items, offset, size) {
+    var total = len(items)
+    var start = int(offset)
+    if start < 0 {
+        set start = 0
+    }
+    if start >= total {
+        return[]
+    }
+    var sz = int(size)
+    if sz < 1 {
+        set sz = 1
+    }
+    var end = start + sz
+    if end > total {
+        set end = total
+    }
+    var out = []
+    var i = start
+    while i < end {
+        arrappend(out, items[i])
+        set i = i + 1
+    }
+    return out
+}
+
+// 总行数需要几页（每页 size 行）；0 行返回 0。
+export def page_count(total, size) {
+    var t = int(total)
+    var s = int(size)
+    if s < 1 {
+        set s = 1
+    }
+    if t <= 0 {
+        return 0
+    }
+    var p = floor(t / s)
+    if t % s != 0 {
+        set p = p + 1
+    }
+    return p
+}
+
+// 把页码夹到合法范围 [0, page_count-1]；空列表返回 0。
+export def clamp_page(page, total, size) {
+    var pages = page_count(total, size)
+    if pages <= 0 {
+        return 0
+    }
+    var p = int(page)
+    if p < 0 {
+        set p = 0
+    }
+    if p > pages - 1 {
+        set p = pages - 1
+    }
+    return p
+}
+
+// 当前窗口在全列表里的起始下标（页码 × 每页行数）。
+export def page_offset(page, size) {
+    var p = int(page)
+    var s = int(size)
+    if s < 1 {
+        set s = 1
+    }
+    if p < 0 {
+        set p = 0
+    }
+    return p * s
+}

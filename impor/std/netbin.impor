@@ -1,0 +1,474 @@
+// std/netbin.impor — 真·二进制 TCP（纯 .impor + ffi，v5.12.0）
+//
+// 它绕开了 std/socket 的文本限制：
+//   std/socket 的 send 走 cstr，任意二进制会在第一个 NUL 处被截断；
+//   这里直接用 winsock 的 send(fd, 地址, 长度, 0)，地址来自 std.mem，字节由 memset 逐字节写入，
+//   所以 0x00 / 0xFF 这类字节都能原样发出去（见 apps/impor_binhttp 的验收）。
+//
+// 能做的：监听 / 接受 / 发任意字节 / 发文件 / 收请求
+// 不能做的：读内存里的内容（ffi 只能把值写进内存，没有「把内存读成整数」的导出函数；
+//           需要看请求内容时，本模块把收到的字节 WriteFile 落盘，再用 fileread 当文本读 —— 请求头是 UTF-8，够用）
+//
+// 内存约定：每个助手内部 mem.alloc 出来的临时页，在 FFI 调用结束后立即 mem.free 释放；
+//           只有跨调用复用的持久槽位（__wsa、__nd_buf、事件句柄）保留。
+
+import std.mem as mem
+
+var WS = "C:/Windows/System32/ws2_32.dll"
+var K32 = "C:/Windows/System32/kernel32.dll"
+var __wsa =- 1
+var __dbg = false
+
+// 打开 send_all 的失败诊断（只影响日志，不影响行为）
+export def debug(on) {
+    set __dbg = on
+    return __dbg
+}
+
+// ffi 的 int 返回值是无符号的：-1 会变成 4294967295，直接比大小会全判错。
+// 所有「可能失败」的调用都先过 sgn 再判断。
+def sgn(n) {
+    var v = int(n)
+    if v > 2147483647 {
+        return v - 4294967296
+    }
+    return v
+}
+
+export def startup() {
+    if __wsa < 0 {
+        set __wsa = mem.alloc(1024)
+    }
+    return ffi_call(WS, "WSAStartup",[514, __wsa], "int",["int", "int"])
+}
+
+export def cleanup() {
+    return ffi_call(WS, "WSACleanup",[], "int",[])
+}
+
+// 只在 127.0.0.1 上监听；port 建议 < 32768（sockaddr 字段用单字节写，高位字节保持小值更稳）
+export def listen(port, backlog) {
+    var sa = mem.alloc(64)
+    mem.zero(sa, 16)
+    mem.put8(sa, 2)
+    mem.put8(sa + 2, int(int(port) / 256) % 256)
+    mem.put8(sa + 3, int(port) % 256)
+    mem.put8(sa + 4, 127)
+    mem.put8(sa + 7, 1)
+    var fd = ffi_call(WS, "socket",[2, 1, 0], "int",["int", "int", "int"])
+    if fd < 0 {
+        mem.free(sa)
+        return - 1
+    }
+    var rc = ffi_call(WS, "bind",[fd, sa, 16], "int",["int", "int", "int"])
+    if rc != 0 {
+        ffi_call(WS, "closesocket",[fd], "int",["int"])
+        mem.free(sa)
+        return - 2
+    }
+    rc = ffi_call(WS, "listen",[fd, int(backlog)], "int",["int", "int"])
+    if rc != 0 {
+        ffi_call(WS, "closesocket",[fd], "int",["int"])
+        mem.free(sa)
+        return - 3
+    }
+    mem.free(sa)
+    return fd
+}
+
+// 阻塞接受一个连接
+export def accept(lfd) {
+    return ffi_call(WS, "accept",[int(lfd), 0, 0], "int",["int", "int", "int"])
+}
+
+// 主动连 127.0.0.1:port（自测客户端、健康检查探针用）
+export def connect(port) {
+    var sa = mem.alloc(32)
+    mem.zero(sa, 32)
+    mem.put8(sa, 2)
+    mem.put8(sa + 1, 0)
+    mem.put8(sa + 2, int(int(port) / 256) % 256)
+    mem.put8(sa + 3, int(port) % 256)
+    mem.put8(sa + 4, 127)
+    mem.put8(sa + 7, 1)
+    var fd = ffi_call(WS, "socket",[2, 1, 0], "int",["int", "int", "int"])
+    if sgn(fd) < 0 {
+        mem.free(sa)
+        return - 1
+    }
+    var rc = sgn(ffi_call(WS, "connect",[int(fd), int(sa), 16], "int",["int", "int", "int"]))
+    if rc != 0 {
+        ffi_call(WS, "closesocket",[int(fd)], "int",["int"])
+        mem.free(sa)
+        return - 2
+    }
+    mem.free(sa)
+    return fd
+}
+
+// 追加一行文本（访问日志 / 守护日志）：OPEN_ALWAYS + FILE_APPEND_DATA
+export def append_text(path, s) {
+    var wb = mem.alloc(2048)
+    _wpath(wb, to_str(path))
+    // GENERIC_APPEND(0x40000000=1073741824) | OPEN_ALWAYS(4) | FILE_ATTRIBUTE_NORMAL(128)
+    var h = ffi_call(K32, "CreateFileW",[wb, 1073741824, 1, 0, 4, 128, 0], "int",["int", "int", "int", "int", "int", "int", "int"])
+    if sgn(h) < 0 {
+        mem.free(wb)
+        return - 1
+    }
+    var a = mem.alloc(len(s) * 4 + 64)
+    var end = mem.put_text(a, to_str(s))
+    var n = end - a
+    var got = mem.alloc(8)
+    ffi_call(K32, "WriteFile",[int(h), a, n, got, 0], "int",["int", "int", "int", "int", "int"])
+    ffi_call(K32, "CloseHandle",[int(h)], "int",["int"])
+    mem.free(a)
+    mem.free(got)
+    mem.free(wb)
+    return n
+}
+
+export def send_buf(fd, addr, n) {
+    return ffi_call(WS, "send",[int(fd), int(addr), int(n), 0], "int",["int", "int", "int", "int"])
+}
+
+// 发一段文本（UTF-8；HTTP 头这种 ASCII 内容用它）
+export def send_text(fd, s) {
+    var a = mem.alloc(len(s) * 4 + 64)
+    var end = mem.put_text(a, s)
+    var n = end - a
+    var rc = send_buf(fd, a, n)
+    mem.free(a)
+    return rc
+}
+
+// 文本直发：把 Impor 字符串当 cstr 交给 ffi，运行时在 C 侧一次性转成 UTF-8，
+// 然后再调 send。这条路径不用 mem.put_text（那个是逐字节 memset，一句 150 字的响应要约 140ms），
+// 实测把「一句响应」从 ~330ms 压到 ~1ms 级。字节内容与 send_text 完全一致。
+export def send_text_fast(fd, s) {
+    var bytes = u8len(s)
+    var rc = sgn(ffi_call(WS, "send",[int(fd), s, bytes, 0], "int",["int", "cstr", "int", "int"]))
+    return rc
+}
+
+// UTF-8 字节数（按码点算，不算内容的字节，只是要告诉 send 发多少）
+export def u8len(s) {
+    var t = to_str(s)
+    var n = len(t)
+    var total = 0
+    var i = 0
+    while i < n {
+        var cp = ord(t[i])
+        if cp < 128 {
+            set total = total + 1
+        } elif cp < 2048 {
+            set total = total + 2
+        } elif cp < 65536 {
+            set total = total + 3
+        } else {
+            set total = total + 4
+        }
+        set i = i + 1
+    }
+    return total
+}
+
+// UTF-8 路径 -> UTF-16 宽字符（CreateFileW 要宽的）
+def _wpath(wbuf, path) {
+    return ffi_call(K32, "MultiByteToWideChar",[65001, 0, path,- 1, int(wbuf), 1024], "int",["int", "int", "cstr", "int", "int", "int"])
+}
+
+export def file_size(path) {
+    var wb = mem.alloc(2048)
+    _wpath(wb, to_str(path))
+    var h = ffi_call(K32, "CreateFileW",[wb, 2147483648, 1, 0, 3, 128, 0], "int",["int", "int", "int", "int", "int", "int", "int"])
+    if h < 0 {
+        mem.free(wb)
+        return - 1
+    }
+    var n = ffi_call(K32, "GetFileSize",[h, 0], "int",["int", "int"])
+    ffi_call(K32, "CloseHandle",[h], "int",["int"])
+    mem.free(wb)
+    return n
+}
+
+// 把一个文件的原始字节读进内存，再原样发给连接；返回发出的字节数
+export def send_file(fd, path) {
+    var wb = mem.alloc(2048)
+    _wpath(wb, to_str(path))
+    var h = ffi_call(K32, "CreateFileW",[wb, 2147483648, 1, 0, 3, 128, 0], "int",["int", "int", "int", "int", "int", "int", "int"])
+    if h < 0 {
+        mem.free(wb)
+        return - 1
+    }
+    var n = ffi_call(K32, "GetFileSize",[h, 0], "int",["int", "int"])
+    var buf = mem.alloc(n + 1)
+    var got = mem.alloc(8)
+    ffi_call(K32, "ReadFile",[h, buf, n, got, 0], "int",["int", "int", "int", "int", "int"])
+    ffi_call(K32, "CloseHandle",[h], "int",["int"])
+    var rc = send_buf(fd, buf, n)
+    mem.free(buf)
+    mem.free(got)
+    mem.free(wb)
+    return rc
+}
+
+// 把收到的字节落盘（请求头是 UTF-8 文本，之后用 fileread 读出来解析）；返回收到的字节数
+export def recv_to_file(fd, path, max_bytes) {
+    var cap = int(max_bytes)
+    if cap < 1024 {
+        set cap = 1024
+    }
+    var buf = mem.alloc(cap)
+    var n = ffi_call(WS, "recv",[int(fd), buf, cap, 0], "int",["int", "int", "int", "int"])
+    if n <= 0 {
+        mem.free(buf)
+        return 0
+    }
+    var wb = mem.alloc(2048)
+    _wpath(wb, to_str(path))
+    var h = ffi_call(K32, "CreateFileW",[wb, 1073741824, 0, 0, 2, 128, 0], "int",["int", "int", "int", "int", "int", "int", "int"])
+    if h < 0 {
+        mem.free(buf)
+        mem.free(wb)
+        return - 1
+    }
+    var got = mem.alloc(8)
+    ffi_call(K32, "WriteFile",[h, buf, n, got, 0], "int",["int", "int", "int", "int", "int"])
+    ffi_call(K32, "CloseHandle",[h], "int",["int"])
+    mem.free(buf)
+    mem.free(got)
+    mem.free(wb)
+    return n
+}
+
+export def close_sock(fd) {
+    return ffi_call(WS, "closesocket",[int(fd)], "int",["int"])
+}
+
+// ---------- 非阻塞与并发支持（v5.13.0） ----------
+// FIONBIO = 0x8004667E，但 c_int 是 32 位有符号，只能传负数：2147775231 - 2^32 = -2147192065
+var __FIONBIO =- 2147192065
+
+// 允许端口立刻复用（重启时不必等 TIME_WAIT）
+export def reuseaddr(fd) {
+    var a = mem.alloc(16)
+    mem.put32(a, 1)
+    var rc = ffi_call(WS, "setsockopt",[int(fd), 65535, 4, int(a), 4], "int",["int", "int", "int", "int", "int"])
+    mem.free(a)
+    return rc
+}
+
+// 切成非阻塞：recv/accept 没数据时立刻返回 -1 而不是卡住
+export def nonblock(fd) {
+    var a = mem.alloc(16)
+    mem.put32(a, 1)
+    var rc = ffi_call(WS, "ioctlsocket",[int(fd), int(a), __FIONBIO, int(a)], "int",["int", "int", "int", "int"])
+    mem.free(a)
+    return rc
+}
+
+// 非阻塞监听：bind + listen + 非阻塞，失败返回 -1/-2/-3
+export def bind_nb(port, backlog) {
+    var sa = mem.alloc(64)
+    mem.zero(sa, 16)
+    mem.put8(sa, 2)
+    mem.put8(sa + 2, int(int(port) / 256) % 256)
+    mem.put8(sa + 3, int(port) % 256)
+    mem.put8(sa + 4, 127)
+    mem.put8(sa + 7, 1)
+    var fd = ffi_call(WS, "socket",[2, 1, 0], "int",["int", "int", "int"])
+    if fd < 0 {
+        mem.free(sa)
+        return - 1
+    }
+    reuseaddr(fd)
+    var rc = ffi_call(WS, "bind",[fd, sa, 16], "int",["int", "int", "int"])
+    if rc != 0 {
+        ffi_call(WS, "closesocket",[fd], "int",["int"])
+        mem.free(sa)
+        return - 2
+    }
+    rc = ffi_call(WS, "listen",[fd, int(backlog)], "int",["int", "int"])
+    if rc != 0 {
+        ffi_call(WS, "closesocket",[fd], "int",["int"])
+        mem.free(sa)
+        return - 3
+    }
+    mem.free(sa)
+    arm(fd, 8)
+    return fd
+}
+
+// ---------- 非阻塞：走 WSAEventSelect（本机唯一可靠的一条路） --------------
+//
+// 本机实测：ioctlsocket(FIONBIO) 恒返回 -1；select 拼 fd_set 恒报就绪；WSAPoll 恒返回 -1。
+// 但 WSAEventSelect 是好的：
+//   它顺手把 socket 切成非阻塞（这是 winsock 的既定行为），于是 accept/recv 没数据时
+//   立刻返回 WSAEWOULDBLOCK（-1），我们只要把 -1 当「暂时没有」就行，不会再卡死。
+// 事件句柄本身也能用 WaitForSingleObject(h, 0) 做就绪探测（0=就绪，258=超时）。
+// mask：FD_READ=1 / FD_ACCEPT=8 / FD_CLOSE=32
+
+var __efd = []
+var __eev = []
+var __nd =- 1
+
+def _ev_new() {
+    return ffi_call(K32, "CreateEventW",[0, 0, 0, 0], "int",["int", "int", "int", "int"])
+}
+
+export def arm(fd, mask) {
+    disarm(fd)
+    var h = _ev_new()
+    var rc = ffi_call(WS, "WSAEventSelect",[int(fd), int(h), int(mask)], "int",["int", "int", "int"])
+    // TCP_NODELAY：不关掉 Nagle，keep-alive 上「先发头、再发体」会被延迟 ACK 拖到 300ms+（实测）
+    ffi_call(WS, "setsockopt",[int(fd), 6, 1, int(__nd_buf()), 4], "int",["int", "int", "int", "int", "int"])
+    arrappend(__efd, int(fd))
+    arrappend(__eev, int(h))
+    return rc
+}
+
+def __nd_buf() {
+    if __nd < 0 {
+        set __nd = mem.alloc(8)
+        mem.put32(__nd, 1)
+    }
+    return __nd
+}
+
+export def disarm(fd) {
+    var i = 0
+    while i < len(__efd) {
+        if __efd[i] == int(fd) {
+            ffi_call(WS, "WSAEventSelect",[int(fd), 0, 0], "int",["int", "int", "int"])
+            ffi_call(K32, "CloseHandle",[__eev[i]], "int",["int"])
+            __eev[i] =- 1
+            return 0
+        }
+        set i = i + 1
+    }
+    return - 1
+}
+
+// 该 socket 现在有没有东西可读（0ms 等待事件）
+export def can_read(fd) {
+    var i = 0
+    while i < len(__efd) {
+        if __efd[i] == int(fd) {
+            var w = ffi_call(K32, "WaitForSingleObject",[__eev[i], 0], "int",["int", "int"])
+            return int(w) == 0
+        }
+        set i = i + 1
+    }
+    return false
+}
+
+// 非阻塞 accept：没新连接返回 0
+export def accept_nb(lfd) {
+    var fd = sgn(ffi_call(WS, "accept",[int(lfd), 0, 0], "int",["int", "int", "int"]))
+    if fd < 0 {
+        return 0
+    }
+    arm(fd, 33)
+    return fd
+}
+
+// 非阻塞收：>0 收到字节数，0 对端已关，-1 暂时没数据
+export def recv_some(fd, addr, max) {
+    var n = sgn(ffi_call(WS, "recv",[int(fd), int(addr), int(max), 0], "int",["int", "int", "int", "int"]))
+    if n < 0 {
+        return - 1
+    }
+    return n
+}
+
+// 发满 n 字节：send 可能只发一部分，这里循环补完；返回实际发出的字节数
+export def send_all(fd, addr, n) {
+    var sent = 0
+    var total = int(n)
+    while sent < total {
+        var rc = sgn(send_buf(fd, int(addr) + sent, total - sent))
+        if rc <= 0 {
+            if __dbg {
+                print("[nb] send rc=" + to_str(rc) + " err=" + to_str(sgn(ffi_call(WS, "WSAGetLastError",[], "int",[]))) + " 已发=" + to_str(sent) + "/" + to_str(total))
+            }
+            return sent
+        }
+        set sent = sent + rc
+    }
+    return sent
+}
+
+// 发文件（走 send_all，大图也不会半截）
+export def send_file_all(fd, path) {
+    var wb = mem.alloc(2048)
+    _wpath(wb, to_str(path))
+    var h = ffi_call(K32, "CreateFileW",[wb, 2147483648, 1, 0, 3, 128, 0], "int",["int", "int", "int", "int", "int", "int", "int"])
+    if h < 0 {
+        mem.free(wb)
+        return - 1
+    }
+    var n = ffi_call(K32, "GetFileSize",[h, 0], "int",["int", "int"])
+    var buf = mem.alloc(n + 1)
+    var got = mem.alloc(8)
+    ffi_call(K32, "ReadFile",[h, buf, n, got, 0], "int",["int", "int", "int", "int", "int"])
+    ffi_call(K32, "CloseHandle",[h], "int",["int"])
+    var rc = send_all(fd, buf, n)
+    mem.free(buf)
+    mem.free(got)
+    mem.free(wb)
+    return rc
+}
+
+// 毫秒级睡眠：事件循环空转时让出 CPU（Sleep(0) 表示只让出时间片）
+export def sleep_ms(ms) {
+    ffi_call(K32, "Sleep",[int(ms)], "int",["int"])
+    return 0
+}
+
+// 把系统定时器精度抬到 1ms（Windows 默认 Sleep(1) 实际睡 15.6ms）
+// 服务端在 serve 开头 on=true，停机收尾时 on=false 归还
+export def hi_res(on) {
+    var d = "C:/Windows/System32/winmm.dll"
+    if int(on) != 0 {
+        ffi_call(d, "timeBeginPeriod",[1], "int",["int"])
+    } else {
+        ffi_call(d, "timeEndPeriod",[1], "int",["int"])
+    }
+    return 0
+}
+
+// 单调毫秒（GetTickCount，开机以来；49.7 天回绕一次，用作间隔/限流足够）
+export def tick_ms() {
+    return int(ffi_call(K32, "GetTickCount",[], "int",[]))
+}
+
+export arm
+export disarm
+export debug
+export hi_res
+export can_read
+export reuseaddr
+export nonblock
+export bind_nb
+export accept_nb
+export recv_some
+export send_all
+export send_file_all
+export sleep_ms
+export tick_ms
+export connect
+export append_text
+
+export startup
+export cleanup
+export listen
+export accept
+export send_buf
+export send_text
+export send_text_fast
+export u8len
+export file_size
+export send_file
+export recv_to_file
+export close_sock

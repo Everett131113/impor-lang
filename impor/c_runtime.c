@@ -35,6 +35,8 @@ int __stdcall WideCharToMultiByte(unsigned int CodePage, unsigned long dwFlags,
 #include <dirent.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <sys/wait.h>
+#include <signal.h>
 #define IMPOR_STDCALL
 #endif
 
@@ -79,16 +81,19 @@ typedef struct Fn Fn;
 typedef struct { VType t; union { long long i; double f; char *s; Arr *a; Obj *o; Fn *fn; }; } Val;
 /* 4.7.2 硬门禁：Val 必须是 16 字节（tag 4 + payload 8 + 对齐）。谁加字段谁编译失败。 */
 typedef char val_size_must_be_16[(sizeof(Val) == 16) ? 1 : -1];
-struct Arr { Val *items; long long n, cap; struct Arr *rp_prev, *rp_next; };
+struct Arr { Val *items; long long n, cap; int mark; struct Arr *rp_prev, *rp_next; };
 /* v4.2：一等函数 / 闭包。code 统一为 (env, args)，env 是捕获变量指针数组 */
 typedef Val (*FnCode)(void *env, Val *args);
-struct Fn { FnCode code; void *env; int ncap; int arity; const char *name; };
+struct Fn { FnCode code; void *env; int ncap; int arity; const char *name;
+            int gc_mark; struct Fn *gc_prev, *gc_next; };
 /* v4.2：模块对象（导出名 -> 值），o 字段按指针复用 */
-typedef struct Mod { const char *name; Val attrs; } Mod;
+typedef struct Mod { const char *name; Val attrs;
+                     int gc_mark; struct Mod *gc_prev, *gc_next; } Mod;
 
 /* 对象系统类型定义（前向声明区；函数实现见文件后部） */
 typedef struct { char *name; Val v; } Field;
-struct Obj { int cls_id; int n; int cap; Field *fs; };
+struct Obj { int cls_id; int n; int cap; Field *fs;
+             int gc_mark; struct Obj *gc_prev, *gc_next; };
 typedef Val (*Mfn)(Obj *, Val *);
 typedef struct { const char *name; Mfn fn; } Method;
 typedef struct ClassInfo { const char *name; const char *disp; const char *base; const Method *methods; void (*init_fields)(Obj *); } ClassInfo;
@@ -102,6 +107,7 @@ static Val rt_ffi_call(Val lib, Val func, Val args, Val ret, Val argtypes);
 static Val rt_ffi_alloc(Val size);
 static Val rt_ffi_read_i64(Val addr);
 static Val rt_ffi_read_str_at(Val addr);
+static Val rt_mem_get8(Val addr);
 static void *rt_ffi_sym(Val lib, Val func);
 
 static void rt_report_abort(const char *msg);
@@ -223,6 +229,20 @@ static long long g_rt_peak = 0;
 static long long g_rt_frees = 0;
 static Arr *g_rt_arr_head = NULL;
 static long long g_rt_arr_n = 0;
+/* GC：运行时分配（非驻留字面量）的字符串登记表。驻留常量 v_str_lit 不入表、永久保留。 */
+typedef struct RtGcStr { char *s; int mark; struct RtGcStr *prev, *next; } RtGcStr;
+static RtGcStr *g_rt_str_head = NULL;
+static long long g_rt_str_n = 0;
+/* GC：对象 / 模块 / 堆闭包（静态 fob_* 不入表，由代码段长期持有）登记表 */
+static Obj *g_rt_obj_head = NULL;
+static long long g_rt_obj_n = 0;
+static Mod *g_rt_mod_head = NULL;
+static long long g_rt_mod_n = 0;
+static Fn *g_rt_fn_head = NULL;
+static long long g_rt_fn_n = 0;
+/* GC 根表：由代码生成器在文件尾部按全局 static Val 变量发出（见 ctrans 全局变量段）。 */
+static Val **g_rt_gc_roots;
+static int g_rt_gc_roots_n;
 static int g_rt_shutdown_ready = 0;
 static void rt_shutdown(void);
 static void rt_wait_all_threads(void);   /* v4.2：定义在本文件末尾的并发区 */
@@ -286,8 +306,61 @@ static void rt_arr_unreg(Arr *a) {
     if (g_rt_arr_n > 0) g_rt_arr_n--;
     rt_unlock_mem();
 }
+static void rt_str_reg(char *s) {
+    RtGcStr *n;
+    if (!s) return;
+    rt_lock_mem();
+    n = (RtGcStr *)malloc(sizeof(RtGcStr));
+    n->s = s; n->mark = 0;
+    n->prev = NULL;
+    n->next = g_rt_str_head;
+    if (g_rt_str_head) g_rt_str_head->prev = n;
+    g_rt_str_head = n;
+    g_rt_str_n++;
+    rt_unlock_mem();
+}
+static void rt_str_unreg(const char *s) {
+    RtGcStr *n;
+    if (!s) return;
+    rt_lock_mem();
+    for (n = g_rt_str_head; n; n = n->next) {
+        if (n->s == s) {
+            if (n->prev) n->prev->next = n->next;
+            else if (g_rt_str_head == n) g_rt_str_head = n->next;
+            if (n->next) n->next->prev = n->prev;
+            if (g_rt_str_n > 0) g_rt_str_n--;
+            free(n);
+            break;
+        }
+    }
+    rt_unlock_mem();
+}
+static void rt_obj_reg(Obj *o) {
+    if (!o) return;
+    rt_lock_mem();
+    o->gc_mark = 0; o->gc_prev = NULL; o->gc_next = g_rt_obj_head;
+    if (g_rt_obj_head) g_rt_obj_head->gc_prev = o;
+    g_rt_obj_head = o; g_rt_obj_n++;
+    rt_unlock_mem();
+}
+static void rt_mod_reg(Mod *m) {
+    if (!m) return;
+    rt_lock_mem();
+    m->gc_mark = 0; m->gc_prev = NULL; m->gc_next = g_rt_mod_head;
+    if (g_rt_mod_head) g_rt_mod_head->gc_prev = m;
+    g_rt_mod_head = m; g_rt_mod_n++;
+    rt_unlock_mem();
+}
+static void rt_fn_reg(Fn *f) {
+    if (!f) return;
+    rt_lock_mem();
+    f->gc_mark = 0; f->gc_prev = NULL; f->gc_next = g_rt_fn_head;
+    if (g_rt_fn_head) g_rt_fn_head->gc_prev = f;
+    g_rt_fn_head = f; g_rt_fn_n++;
+    rt_unlock_mem();
+}
 static void rt_shutdown(void) {
-    Arr *p;
+    Arr *p; RtGcStr *q;
     rt_wait_all_threads();   /* v4.2：先等线程收尾，再释放数组登记表 */
     rt_lock_mem();
     p = g_rt_arr_head;
@@ -299,6 +372,27 @@ static void rt_shutdown(void) {
     }
     g_rt_arr_head = NULL;
     g_rt_arr_n = 0;
+    q = g_rt_str_head;
+    while (q) {
+        RtGcStr *nx = q->next;
+        free(q->s); free(q);
+        q = nx;
+    }
+    g_rt_str_head = NULL;
+    g_rt_str_n = 0;
+    {
+        Obj *o = g_rt_obj_head;
+        while (o) { Obj *nx = o->gc_next;
+            for (int k = 0; k < o->n; k++) free(o->fs[k].name);
+            free(o->fs); free(o); o = nx; }
+        g_rt_obj_head = NULL; g_rt_obj_n = 0;
+        Mod *m = g_rt_mod_head;
+        while (m) { Mod *nx = m->gc_next; free(m); m = nx; }
+        g_rt_mod_head = NULL; g_rt_mod_n = 0;
+        Fn *f = g_rt_fn_head;
+        while (f) { Fn *nx = f->gc_next; free(f->env); free(f); f = nx; }
+        g_rt_fn_head = NULL; g_rt_fn_n = 0;
+    }
     rt_unlock_mem();
     rt_leak_report();   /* 4.5：IMPOR_LEAK_CHECK=1 时打印分配/释放差额，=2 时泄漏即退出码 3 */
 }
@@ -544,22 +638,167 @@ static Val v_null(void) { Val v; v.t = V_NULL; v.i = 0; return v; }
 static Val v_int(long long x) { Val v; v.t = V_INT; v.i = x; return v; }
 static Val v_float(double x) { Val v; v.t = V_FLOAT; v.f = x; return v; }
 static Val v_bool(int b) { Val v; v.t = V_BOOL; v.i = b ? 1 : 0; return v; }
-static Val v_str(const char *s) { Val v; v.t = V_STR; v.s = strdup(s ? s : ""); return v; }
+static Val v_str(const char *s) { Val v; v.t = V_STR; v.s = strdup(s ? s : ""); rt_str_reg(v.s); return v; }
+/* 接管一块已 malloc 的字符串缓冲并纳入 GC 登记（拼接/切分等自建缓冲路径用） */
+static Val rt_str_own(char *buf) { Val v; v.t = V_STR; v.s = buf; rt_str_reg(buf); return v; }
 /* v3.2：字符串字面量走驻留池（相同常量复用同一块内存；该指针不会被 rt_val_free 释放） */
 static Val v_str_lit(const char *s) { Val v; v.t = V_STR; v.s = rt_intern(s); return v; }
 
-/* v3.2：mem() / gc() —— C 侧内存统计与托管状态（ctrans 内建映射） */
+/* v3.2：mem() / gc() —— C 侧内存统计与托管状态（ctrans 内建映射）。
+   GC 为保守标记-清扫：根集合 = 代码生成的全局变量表 + 线程槽结果/闭包；
+   只回收托管数组（含字典）与运行时字符串，驻留字面量、对象、FFI 句柄不回收。 */
+static void gc_mark_thread_roots(void);
+static void gc_mark_val(Val v);
+static void gc_mark_arr(Arr *a) {
+    long long k;
+    if (!a || a->mark) return;
+    a->mark = 1;
+    for (k = 0; k < a->n; k++) gc_mark_val(a->items[k]);
+}
+static void gc_mark_str(const char *s) {
+    RtGcStr *n;
+    if (!s) return;
+    for (n = g_rt_str_head; n; n = n->next) {
+        if (n->s == s) { n->mark = 1; return; }
+    }
+}
+static void gc_mark_obj(Obj *o) {
+    long long k;
+    if (!o || o->gc_mark) return;
+    o->gc_mark = 1;
+    for (k = 0; k < o->n; k++) gc_mark_val(o->fs[k].v);
+}
+static void gc_mark_mod(Mod *m) {
+    if (!m || m->gc_mark) return;
+    m->gc_mark = 1;
+    gc_mark_val(m->attrs);
+}
+static void gc_mark_fn(Fn *f) {
+    int i; Val **caps;
+    if (!f || f->gc_mark) return;
+    f->gc_mark = 1;
+    caps = (Val **)f->env;
+    for (i = 0; i < f->ncap; i++)
+        if (caps && caps[i]) gc_mark_val(*caps[i]);
+}
+static void gc_mark_val(Val v) {
+    switch (v.t) {
+        case V_ARR: case V_DICT: gc_mark_arr(v.a); break;
+        case V_STR: gc_mark_str(v.s); break;
+        case V_OBJ: gc_mark_obj(v.o); break;
+        case V_MODULE: gc_mark_mod((Mod *)v.o); break;
+        case V_FUNC: gc_mark_fn(v.fn); break;
+        default: break;
+    }
+}
 static Val rt_mem(void) {
-    char b[320];
+    char b[360];
     snprintf(b, sizeof(b),
-             "C 运行时内存: 分配 %lld 次 / 累计 %lld 字节 / 峰值 %lld 字节 / 托管数组 %lld 个 / 驻留常量 %lld 条",
-             g_rt_allocs, g_rt_bytes, g_rt_peak, g_rt_arr_n, g_rt_intern_n);
+             "C 运行时内存: 分配 %lld 次 / 累计 %lld 字节 / 峰值 %lld 字节 / 存活数组 %lld 个 / 存活字符串 %lld 条 / 对象 %lld 个 / 闭包 %lld 个 / 模块 %lld 个 / 驻留常量 %lld 条",
+             g_rt_allocs, g_rt_bytes, g_rt_peak, g_rt_arr_n, g_rt_str_n,
+             g_rt_obj_n, g_rt_fn_n, g_rt_mod_n, g_rt_intern_n);
     printf("%s\n", b);
     return v_str(b);
 }
+/* 读原生内存地址处的 1 字节（0..255）。配合 mem.alloc 返回的页地址，
+   让上层能按原始字节扫描接收缓冲（二进制上传 / 报文分帧），不必经过文本往返。 */
+static Val rt_mem_get8(Val addr) {
+    if (addr.t != V_INT || addr.i == 0)
+        rt_throw("FFIError", "mem_get8 的地址必须是非零整数");
+    return v_int((long long)(*(const unsigned char *)(intptr_t)addr.i));
+}
 static Val rt_gc(void) {
-    printf("自动内存回收：C 后端由运行时托管（数组登记，退出统一释放；常量驻留），无需手动回收\n");
-    return v_int(0);
+    Arr *a; RtGcStr *n; Obj *o; Mod *m; Fn *f;
+    long long freed_arr = 0, freed_str = 0, freed_obj = 0, freed_fn = 0, freed_mod = 0;
+    int i;
+    rt_lock_mem();
+    for (a = g_rt_arr_head; a; a = a->rp_next) a->mark = 0;
+    for (n = g_rt_str_head; n; n = n->next) n->mark = 0;
+    for (o = g_rt_obj_head; o; o = o->gc_next) o->gc_mark = 0;
+    for (m = g_rt_mod_head; m; m = m->gc_next) m->gc_mark = 0;
+    for (f = g_rt_fn_head; f; f = f->gc_next) f->gc_mark = 0;
+    if (g_rt_gc_roots) {
+        for (i = 0; i < g_rt_gc_roots_n; i++)
+            if (g_rt_gc_roots[i]) gc_mark_val(*g_rt_gc_roots[i]);
+    }
+    gc_mark_thread_roots();
+    rt_unlock_mem();
+
+    rt_lock_mem();
+    a = g_rt_arr_head;
+    while (a) {
+        Arr *nx = a->rp_next;
+        if (!a->mark) {
+            /* 已持有 rt_lock_mem：这里内联摘链，不调 rt_arr_unreg（它会重复加锁自死锁） */
+            if (a->rp_prev) a->rp_prev->rp_next = a->rp_next;
+            else if (g_rt_arr_head == a) g_rt_arr_head = a->rp_next;
+            if (a->rp_next) a->rp_next->rp_prev = a->rp_prev;
+            if (g_rt_arr_n > 0) g_rt_arr_n--;
+            rt_note_free((long long)(sizeof(Arr) + sizeof(Val) * (size_t)a->cap));
+            free(a->items); free(a);
+            freed_arr++;
+        }
+        a = nx;
+    }
+    n = g_rt_str_head;
+    while (n) {
+        RtGcStr *nx = n->next;
+        if (!n->mark) {
+            free(n->s);
+            if (n->prev) n->prev->next = n->next;
+            else if (g_rt_str_head == n) g_rt_str_head = n->next;
+            if (n->next) n->next->prev = n->prev;
+            if (g_rt_str_n > 0) g_rt_str_n--;
+            free(n);
+            freed_str++;
+        }
+        n = nx;
+    }
+    o = g_rt_obj_head;
+    while (o) {
+        Obj *nx = o->gc_next;
+        if (!o->gc_mark) {
+            if (o->gc_prev) o->gc_prev->gc_next = o->gc_next;
+            else if (g_rt_obj_head == o) g_rt_obj_head = o->gc_next;
+            if (o->gc_next) o->gc_next->gc_prev = o->gc_prev;
+            if (g_rt_obj_n > 0) g_rt_obj_n--;
+            for (int k = 0; k < o->n; k++) free(o->fs[k].name);
+            free(o->fs); free(o);
+            freed_obj++;
+        }
+        o = nx;
+    }
+    m = g_rt_mod_head;
+    while (m) {
+        Mod *nx = m->gc_next;
+        if (!m->gc_mark) {
+            if (m->gc_prev) m->gc_prev->gc_next = m->gc_next;
+            else if (g_rt_mod_head == m) g_rt_mod_head = m->gc_next;
+            if (m->gc_next) m->gc_next->gc_prev = m->gc_prev;
+            if (g_rt_mod_n > 0) g_rt_mod_n--;
+            free(m);
+            freed_mod++;
+        }
+        m = nx;
+    }
+    f = g_rt_fn_head;
+    while (f) {
+        Fn *nx = f->gc_next;
+        if (!f->gc_mark) {
+            if (f->gc_prev) f->gc_prev->gc_next = f->gc_next;
+            else if (g_rt_fn_head == f) g_rt_fn_head = f->gc_next;
+            if (f->gc_next) f->gc_next->gc_prev = f->gc_prev;
+            if (g_rt_fn_n > 0) g_rt_fn_n--;
+            free(f->env); free(f);
+            freed_fn++;
+        }
+        f = nx;
+    }
+    rt_unlock_mem();
+    printf("gc(): 回收数组 %lld / 字符串 %lld / 对象 %lld / 闭包 %lld / 模块 %lld，存活数组 %lld / 字符串 %lld / 对象 %lld / 闭包 %lld / 模块 %lld\n",
+           freed_arr, freed_str, freed_obj, freed_fn, freed_mod,
+           g_rt_arr_n, g_rt_str_n, g_rt_obj_n, g_rt_fn_n, g_rt_mod_n);
+    return v_int(freed_arr + freed_str + freed_obj + freed_fn + freed_mod);
 }
 static Val v_arr(void) { Val v; v.t = V_ARR; v.a = NULL; return v; }
 static Val v_obj(Obj *o) { Val v; v.t = V_OBJ; v.o = o; return v; }
@@ -578,6 +817,7 @@ static Fn *rt_fn_alloc(FnCode code, void *env, int ncap, const char *name, int a
     if (!f) rt_abort("内存不足");
     f->code = code; f->env = env; f->ncap = ncap;
     f->name = name ? name : "<函数>"; f->arity = arity;
+    rt_fn_reg(f);
     return f;
 }
 static Val rt_fn_new(FnCode code, Val **caps, int ncap, const char *name, int arity) {
@@ -927,7 +1167,7 @@ static Val rt_tostr(Val v) {
                         if (!b) rt_abort("内存不足");
                     }
                     memcpy(b + n, e.s ? e.s : "", el); n += el;
-                    free(e.s);
+                    rt_str_unreg(e.s); free(e.s);
                 }
             }
             b[n++] = ']';
@@ -955,7 +1195,8 @@ static Val rt_tostr(Val v) {
                     memcpy(b + n, ks.s ? ks.s : "", kl); n += kl;
                     b[n++] = ':'; b[n++] = ' ';
                     memcpy(b + n, vs.s ? vs.s : "", vl); n += vl;
-                    free(ks.s); free(vs.s);
+                    rt_str_unreg(ks.s); free(ks.s);
+                    rt_str_unreg(vs.s); free(vs.s);
                 }
             }
             b[n++] = '}';
@@ -973,7 +1214,6 @@ static Val rt_add(Val a, Val b) {
         Val sa, sb;
         size_t na, nb, n;
         char *buf;
-        Val r;
         /* 对齐解释器：只有 字符串 + 字符串 合法；字符串与数字相加报 TypeError */
         if (a.t != V_STR || b.t != V_STR)
             rt_abort("TypeError: 不能将字符串与数字相加（请用 to_str() 显式转换）");
@@ -986,8 +1226,7 @@ static Val rt_add(Val a, Val b) {
         if (!buf) rt_abort("内存不足");
         memcpy(buf, sa.s ? sa.s : "", na);
         memcpy(buf + na, sb.s ? sb.s : "", nb + 1);
-        r.t = V_STR; r.s = buf;
-        return r;
+        return rt_str_own(buf);
     }
     if (a.t == V_FLOAT || b.t == V_FLOAT) return v_float(rt_num(a) + rt_num(b));
     return v_int(rt_ck_add(rt_int(a), rt_int(b)));
@@ -1000,6 +1239,7 @@ static Arr *arr_new(long long cap) {
     if (!a) rt_abort("内存不足");
     a->n = 0;
     a->cap = cap > 0 ? cap : 8;
+    a->mark = 0;
     a->items = (Val *)malloc(sizeof(Val) * (size_t)a->cap);
     if (!a->items) rt_abort("内存不足");
     rt_arr_reg(a);
@@ -1015,7 +1255,7 @@ static void arr_push(Arr *a, Val v) {
     a->items[a->n++] = v;
 }
 static void rt_val_free(Val v) {
-    if (v.t == V_STR && v.s) { free(v.s); v.s = NULL; }
+    if (v.t == V_STR && v.s) { rt_str_unreg(v.s); free(v.s); v.s = NULL; }
     else if ((v.t == V_ARR || v.t == V_DICT) && v.a) {
         for (long long k = 0; k < v.a->n; k++) rt_val_free(v.a->items[k]);
         rt_arr_unreg(v.a);
@@ -1264,6 +1504,7 @@ static Obj *obj_new(int cls_id) {
     o->n = 0; o->cap = 4;
     o->fs = (Field *)malloc(sizeof(Field) * (size_t)o->cap);
     if (!o->fs) rt_abort("内存不足");
+    rt_obj_reg(o);
     return o;
 }
 static int obj_find(Obj *o, const char *name) {
@@ -1308,6 +1549,7 @@ static Val rt_module_new(Val namev, Val attrs) {
     if (!m) rt_abort("内存不足");
     m->name = (namev.t == V_STR && namev.s) ? namev.s : "?";
     m->attrs = attrs;
+    rt_mod_reg(m);
     return v_mod(m);
 }
 static int mod_find(Mod *m, const char *name, Val *out) {
@@ -1345,6 +1587,7 @@ static Val rt_err_obj(void) {
     Obj *o = obj_new(0);
     rt_objset(o, "name", v_str(g_err_type));
     rt_objset(o, "msg", v_str(g_err_msg));
+    rt_objset(o, "line", v_int(g_cur_line));
     return v_obj(o);
 }
 
@@ -1386,12 +1629,10 @@ static Val obj_call(Obj *o, const char *name, Val *args, int n) {
    （strstr 命中的分隔符前后天然是边界）。 */
 static Val rt_vstr_range(const char *p, size_t len) {
     char *b = (char *)malloc(len + 1);
-    Val r;
     if (!b) rt_abort("内存不足");
     memcpy(b, p, len);
     b[len] = '\0';
-    r.t = V_STR; r.s = b;
-    return r;
+    return rt_str_own(b);
 }
 
 static Val rt_method(Val self, const char *name, Val *args, int n) {
@@ -1681,8 +1922,7 @@ static Val rt_index(Val c, Val i) {
         if (!buf) rt_abort("内存不足");
         memcpy(buf, p, w);
         buf[w] = '\0';
-        r.t = V_STR; r.s = buf;
-        return r;
+        return rt_str_own(buf);
     }
     return rt_arr_get(c, i);
 }
@@ -1767,8 +2007,7 @@ static Val rt_str_repeat(const char *s, long long n) {
     p = buf;
     for (k = 0; k < n; k++) { memcpy(p, s, len); p += len; }
     *p = '\0';
-    r.t = V_STR; r.s = buf;
-    return r;
+    return rt_str_own(buf);
 }
 static Val rt_sub(Val a, Val b) {
     if (a.t == V_FLOAT || b.t == V_FLOAT) return v_float(rt_num(a) - rt_num(b));
@@ -2042,8 +2281,40 @@ static Val rt_strcut(Val v, Val st, Val ed) {
     if (!buf) rt_abort("内存不足");
     memcpy(buf, s + boff, eoff - boff);
     buf[eoff - boff] = '\0';
-    r.t = V_STR; r.s = buf;
-    return r;
+    return rt_str_own(buf);
+}
+
+static Val rt_strstart(Val v, Val pre) {          /* 5.14.0：C 后端补 strstart */
+    const char *s = rt_str_of(v);
+    const char *p = rt_str_of(pre);
+    size_t n = strlen(p);
+    return v_bool(strncmp(s, p, n) == 0);
+}
+
+static Val rt_round(Val v) {                      /* 5.14.0：C 后端补 round/floor/ceil */
+    double x = rt_num(v);
+    if (v.t != V_FLOAT) return v_int((long long)x);
+    return v_int((long long)(x < 0 ? -floor(-x + 0.5) : floor(x + 0.5)));
+}
+
+static Val rt_floor(Val v) {
+    double x = rt_num(v);
+    if (v.t != V_FLOAT) return v_int((long long)x);
+    return v_int((long long)floor(x));
+}
+
+static Val rt_ceil(Val v) {
+    double x = rt_num(v);
+    if (v.t != V_FLOAT) return v_int((long long)x);
+    return v_int((long long)ceil(x));
+}
+
+static Val rt_strend(Val v, Val suf) {
+    const char *s = rt_str_of(v);
+    const char *p = rt_str_of(suf);
+    size_t n = strlen(p), m = strlen(s);
+    if (n > m) return v_bool(0);
+    return v_bool(strcmp(s + m - n, p) == 0);
 }
 
 static Val rt_strfind(Val v, Val sub, Val start) {
@@ -2270,7 +2541,7 @@ static Val rt_fileread(Val path) {
 static Val rt_filelines(Val path) {
     Val text = rt_fileread(path);
     Val lines = rt_strlines(text);
-    if (text.s) free(text.s);
+    if (text.s) { rt_str_unreg(text.s); free(text.s); }
     return lines;
 }
 static Val rt_filewrite(Val path, Val content) {
@@ -2443,6 +2714,116 @@ static Val rt_system(Val cmd) {
 #else
     return v_int(system(rt_str_of(cmd)));
 #endif
+}
+
+/* ================= v5.15 子进程句柄表 =================
+   proc_spawn 后台拉起（不等退出），proc_wait 阻塞回收，proc_kill 强杀。
+   输出不抓取：需要落盘就在命令里重定向（`> 文件 2>&1`）。 */
+#define RT_MAX_PROCS 16
+typedef struct {
+    int used;
+    int waited;
+    long long exit_code;
+#if defined(_WIN32)
+    HANDLE h;
+#else
+    pid_t pid;
+#endif
+} RtProcSlot;
+static RtProcSlot g_procs[RT_MAX_PROCS];
+
+static RtProcSlot *rt_proc_slot(Val h, const char *what) {
+    long long i;
+    if (h.t != V_INT) rt_abort(what);
+    i = h.i - 1;
+    if (i < 0 || i >= RT_MAX_PROCS || !g_procs[i].used) rt_abort(what);
+    return &g_procs[i];
+}
+
+static Val rt_proc_spawn(Val cmd) {
+    int i;
+    RtProcSlot *s;
+#ifdef _WIN32
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    wchar_t wcl[8192];
+    wchar_t wsh[8192 + 64];
+    const char *cs = rt_str_of(cmd);
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    ZeroMemory(&pi, sizeof(pi));
+    if (MultiByteToWideChar(CP_UTF8, 0, cs, -1, wcl, 8192) <= 0)
+        return v_int(-1);
+    if (swprintf(wsh, 8192 + 64, L"cmd.exe /c \"%ls\"", wcl) < 0)
+        return v_int(-1);
+    if (!CreateProcessW(NULL, wsh, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi))
+        return v_int(-1);
+    CloseHandle(pi.hThread);   /* 等进程句柄即可，线程句柄立即释放 */
+    for (i = 0; i < RT_MAX_PROCS; i++) if (!g_procs[i].used) break;
+    if (i >= RT_MAX_PROCS) { CloseHandle(pi.hProcess); return v_int(-1); }
+    s = &g_procs[i];
+    memset(s, 0, sizeof(*s));
+    s->used = 1;
+    s->h = pi.hProcess;
+    return v_int(i + 1);
+#else
+    pid_t pid = fork();
+    if (pid < 0) return v_int(-1);
+    if (pid == 0) {
+        execl("/bin/sh", "sh", "-c", rt_str_of(cmd), (char *)NULL);
+        _exit(127);
+    }
+    for (i = 0; i < RT_MAX_PROCS; i++) if (!g_procs[i].used) break;
+    if (i >= RT_MAX_PROCS) { kill(pid, SIGKILL); return v_int(-1); }
+    s = &g_procs[i];
+    memset(s, 0, sizeof(*s));
+    s->used = 1;
+    s->pid = pid;
+    return v_int(i + 1);
+#endif
+}
+
+static Val rt_proc_wait(Val h) {
+    RtProcSlot *s = rt_proc_slot(h, "proc_wait 的句柄无效");
+#ifdef _WIN32
+    if (!s->waited) {
+        DWORD code = 0;
+        if (s->h) {
+            WaitForSingleObject(s->h, INFINITE);
+            GetExitCodeProcess(s->h, &code);
+            CloseHandle(s->h);
+            s->h = NULL;
+        }
+        s->exit_code = (long long)code;
+        s->waited = 1;
+    }
+    return v_int(s->exit_code);
+#else
+    if (!s->waited) {
+        int st = 0;
+        waitpid(s->pid, &st, 0);
+        s->exit_code = WIFEXITED(st) ? (long long)WEXITSTATUS(st) : -1;
+        s->waited = 1;
+    }
+    return v_int(s->exit_code);
+#endif
+}
+
+static Val rt_proc_kill(Val h) {
+    RtProcSlot *s = rt_proc_slot(h, "proc_kill 的句柄无效");
+#ifdef _WIN32
+    if (s->h) {
+        TerminateProcess(s->h, 1);
+        WaitForSingleObject(s->h, INFINITE);
+        CloseHandle(s->h);
+        s->h = NULL;
+    }
+#else
+    kill(s->pid, SIGKILL);
+    waitpid(s->pid, NULL, 0);
+#endif
+    s->used = 0;
+    return v_int(0);
 }
 
 /* ================= v3.2.1 JSON / 正则 / FFI =================
@@ -3025,6 +3406,16 @@ static RtThreadSlot g_threads[RT_MAX_THREADS];
 static RtMutexSlot g_mutexes[RT_MAX_MUTEXES];
 static RtAtomSlot g_atoms[RT_MAX_ATOMS];
 static RtCondSlot g_conds[RT_MAX_CONDS];
+
+static void gc_mark_thread_roots(void) {
+    int i;
+    for (i = 0; i < RT_MAX_THREADS; i++) {
+        RtThreadSlot *s = &g_threads[i];
+        if (!s->used) continue;
+        gc_mark_val(s->result);
+        if (s->fn) gc_mark_val(v_fn(s->fn));
+    }
+}
 
 static RtThreadSlot *rt_thread_slot(Val h, const char *what) {
     long long i;

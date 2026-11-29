@@ -1,0 +1,15 @@
+{
+  "app": "apps/impor_httpbin/server.impor",
+  "python": "python",
+  "cli": "Impor.py",
+  "port": 18101,
+  "health_path": "/healthz",
+  "health_every_ms": 1500,
+  "max_restarts": 20,
+  "backoff_ms": 1000,
+  "max_backoff_ms": 15000,
+  "graceful_timeout_ms": 10000,
+  "hard_kill_after_ms": 12000,
+  "child_stopfile": "apps/impor_httpbin/_live/stop.flag",
+  "logfile": "apps/impor_httpbin/_live/supervisor.log"
+}

@@ -1,0 +1,248 @@
+// apps/impor_bench/bench.impor — 纯 .impor 压测客户端（keep-alive + 多线程 + 延迟直方图）
+//
+// 为什么要用「直方图」而不是「存每个样本再排序」：Impor 拿不到内存里的值，读回响应要靠
+// 落盘 + fileread；如果再为每个请求存一条样本，2 小时就是十几万次文件写，测的就不是服务端了。
+// 这里按 1ms 一档统计（0..999ms），百分位直接从桶里累加算，误差 ≤1ms。
+//
+// 跑法：
+//   python Impor.py run apps/impor_bench/bench.impor            # 读 apps/impor_bench/bench.json
+//
+// bench.json：{ "port": 18101, "conns": 8, "seconds": 30, "think_ms": 0,
+//               "target": "/healthz", "out_dir": "apps/impor_bench/_bench" }
+
+import std.netbin as nb
+import std.mem as mem
+import std.json as json
+
+var BUF = mem.alloc(65536)
+var DUMP = "C:\\TempShots\\_bench_chunk.bin"
+var CFG = { }
+
+var TOTAL = 0
+var ERRORS = 0
+var T0 = 0
+
+def load_cfg() {
+    var d = json.try_parse(fileread("apps/impor_bench/bench.json"))
+    if d == nil {
+        set d = { }
+    }
+    var c = { "port": 18101, "conns": 8, "seconds": 30, "think_ms": 0, "target": "/healthz", "out_dir": "apps/impor_bench/_bench" }
+    var k = ""
+    for k in d {
+        if json.has(c, k) {
+            set c[k] = d[k]
+        }
+    }
+    return c
+}
+
+// 一个 worker 跑完写一个文件：第一行 "count,errors,max_ms"，后面 1000 行是各档计数
+def worker() {
+    var id = thread_id()
+    var port = int(CFG["port"])
+    var deadline = T0 + int(CFG["seconds"]) * 1000
+    var target = to_str(CFG["target"])
+    var think = int(CFG["think_ms"])
+    var hist = []
+    var i = 0
+    while i < 1000 {
+        arrappend(hist, 0)
+        set i = i + 1
+    }
+    var count = 0
+    var errs = 0
+    var mx = 0
+    var sock = nb.connect(port)
+    var since = 0
+    while nb.tick_ms() < deadline {
+        if sock <= 0 {
+            set sock = nb.connect(port)
+            if sock <= 0 {
+                nb.sleep_ms(20)
+                set errs = errs + 1
+                continue
+            }
+        }
+        var t0 = nb.tick_ms()
+        var req = "GET " + target + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        var sent = nb.send_text_fast(sock, req)
+        var got =- 1
+        if sent > 0 {
+            // 非阻塞 recv 会先返回 -1，必须轮询到有数据（上限 3s 防卡死）
+            var stop_at = t0 + 3000
+            var n = 0
+            while n <= 0 and nb.tick_ms() < stop_at {
+                set n = nb.recv_some(sock, BUF, 65536)
+                if n <= 0 {
+                    nb.sleep_ms(0)
+                }
+            }
+            set got = n
+        }
+        var dt = nb.tick_ms() - t0
+        if got <= 0 {
+            set errs = errs + 1
+            nb.close_sock(sock)
+            set sock = nb.connect(port)
+        } else {
+            if dt > 999 {
+                set dt = 999
+            }
+            set hist[dt] = int(hist[dt]) + 1
+            set count = count + 1
+            if dt > mx {
+                set mx = dt
+            }
+        }
+        set since = since + 1
+        // 每 300 个请求换一条连接：万一某次响应被拆成两段，漂移在这里自愈
+        if since >= 300 {
+            nb.close_sock(sock)
+            set sock = nb.connect(port)
+            set since = 0
+        }
+        if think > 0 {
+            nb.sleep_ms(think)
+        }
+    }
+    if sock > 0 {
+        nb.close_sock(sock)
+    }
+    // 线程返回值就是结果（thread_join 会把 return 的东西交回来），不落盘
+    var out = [count, errs, mx]
+    var b = 0
+    while b < 1000 {
+        arrappend(out, hist[b])
+        set b = b + 1
+    }
+    return out
+}
+
+def pct(merged, total, q) {
+    var want = total * q / 100
+    var cum = 0
+    var i = 0
+    while i < len(merged) {
+        set cum = cum + int(merged[i])
+        if cum >= want {
+            return i
+        }
+        set i = i + 1
+    }
+    return 999
+}
+
+def main() {
+    set CFG = load_cfg()
+    var head = "=== Impor 压测：端口 " + to_str(CFG["port"]) + "，连接 " + to_str(CFG["conns"])
+    set head = head + "，时长 " + to_str(CFG["seconds"]) + "s，目标 " + to_str(CFG["target"]) + " ==="
+    print(head)
+    var out = to_str(CFG["out_dir"])
+    system("cmd /c if not exist \"" + out + "\" mkdir \"" + out + "\"")
+    nb.startup()
+    nb.hi_res(true)
+    set T0 = nb.tick_ms()
+    var threads = []
+    var n = int(CFG["conns"])
+    var i = 0
+    while i < n {
+        arrappend(threads, thread_spawn(worker))
+        set i = i + 1
+    }
+    var wall = nb.tick_ms() - T0
+    // 合并直方图
+    var merged = []
+    var b = 0
+    while b < 1000 {
+        arrappend(merged, 0)
+        set b = b + 1
+    }
+    var total = 0
+    var errors = 0
+    var mx = 0
+    var j = 0
+    while j < n {
+        var r = thread_join(threads[j])
+        var w = nb.tick_ms() - T0
+        if w > wall {
+            set wall = w
+        }
+        if r != nil {
+            set total = total + int(r[0])
+            set errors = errors + int(r[1])
+            if int(r[2]) > mx {
+                set mx = int(r[2])
+            }
+            var q = 0
+            while q < 1000 {
+                set merged[q] = int(merged[q]) + int(r[q + 3])
+                set q = q + 1
+            }
+        }
+        set j = j + 1
+    }
+    var p50 = pct(merged, total, 50)
+    var p95 = pct(merged, total, 95)
+    var p99 = pct(merged, total, 99)
+    var qps = 0.0
+    if wall > 0 {
+        set qps = total * 1000.0 / wall
+    }
+    print("")
+    print("请求 " + to_str(total) + "，错误 " + to_str(errors) + "，墙钟 " + to_str(wall) + "ms")
+    print("QPS " + _f2(qps) + "（keep-alive，" + to_str(n) + " 条并发连接）")
+    print("延迟 p50 " + to_str(p50) + "ms / p95 " + to_str(p95) + "ms / p99 " + to_str(p99) + "ms / max " + to_str(mx) + "ms")
+    var line = _f2(qps) + "," + to_str(total) + "," + to_str(errors) + "," + to_str(wall)
+    set line = line + "," + to_str(p50) + "," + to_str(p95) + "," + to_str(p99) + "," + to_str(mx)
+    nb.append_text(out + "\\summary.csv", line + "\n")
+    print("结果已追加：" + out + "\\summary.csv")
+}
+
+def _f2(x) {
+    var s = to_str(x)
+    var at = strfind(s, ".")
+    if at < 0 {
+        return s + ".00"
+    }
+    var t = strcut(s, 0, at + 1)
+    var r = strcut(s, at + 1, len(s))
+    while len(r) < 2 {
+        set r = r + "0"
+    }
+    return t + strcut(r, 0, 2)
+}
+
+def _lines(s) {
+    var out = []
+    var start = 0
+    var i = 0
+    while i < len(s) {
+        if s[i] == "\n" {
+            arrappend(out, strcut(s, start, i))
+            set start = i + 1
+        }
+        set i = i + 1
+    }
+    if start < len(s) {
+        arrappend(out, strcut(s, start, len(s)))
+    }
+    return out
+}
+
+def _split(s, sep) {
+    var out = []
+    var start = 0
+    var i = 0
+    while i < len(s) {
+        if s[i] == sep {
+            arrappend(out, strcut(s, start, i))
+            set start = i + 1
+        }
+        set i = i + 1
+    }
+    arrappend(out, strcut(s, start, len(s)))
+    return out
+}
+
+main()

@@ -1,0 +1,193 @@
+# std/ipc.impor — Windows 命名管道（v5.10.0）
+#
+# 这一层只把 bindings/ipc 的 C 函数包成 Impor 函数，不做协议。
+# 用途：和原生宿主（WebView2 外壳、别的进程）做低延迟双向通信，
+# 替代 v5.8 WebView2 那套「文件总线 + 200ms 轮询」。
+#
+# 用法：
+#   import std.ipc as ipc
+#   var h = ipc.open("impor_webview_bus", 5000)      # 不带前缀时自动补 \\.\pipe\
+#   if h > 0 {
+#       ipc.write_line(h, "imporLog('hello')")
+#       var n = ipc.poll(h, 1000)                     # 就绪几行？0 = 超时，<0 = 对端关了
+#       while n > 0 {
+#           print(ipc.line(h))
+#           set n = ipc.poll(h, 0)
+#       }
+#       ipc.close(h)
+#   }
+#
+# 边界：
+# - 按 UTF-8 文本传（Impor 字符串装不下 NUL），二进制请走文件。
+# - 单进程最多 8 条连接，单行上限 64KB。
+# - poll 是「查队列」，不阻塞读；超时最小粒度约 1ms。
+
+var __lib = nil
+var __ready = false
+var __shim = ""
+var __why = ""
+
+def _try(path) {
+    var lib = nil
+    try {
+        set lib = ffi_open(path)
+    } catch e {
+        set __why = to_str(e.msg)
+        return false
+    }
+    if lib == nil {
+        return false
+    }
+    set __lib = lib
+    set __ready = true
+    set __shim = path
+    set __why = ""
+    return true
+}
+
+def _ensure() {
+    if __ready {
+        return true
+    }
+    if len(__shim) > 0 and _try(__shim) {
+        return true
+    }
+    var cands = [
+        "bindings/ipc/impor_bind_ipc.dll",
+        "impor/bindings/ipc/impor_bind_ipc.dll",
+        "../bindings/ipc/impor_bind_ipc.dll",
+        "../../bindings/ipc/impor_bind_ipc.dll"
+    ]
+    for p in cands {
+        if _try(p) {
+            return true
+        }
+    }
+    if _try(exedir() + "/bindings/ipc/impor_bind_ipc.dll") {
+        return true
+    }
+    if _try(exedir() + "/../bindings/ipc/impor_bind_ipc.dll") {
+        return true
+    }
+    if __why == "" {
+        set __why = "没找到 impor_bind_ipc.dll；用 ipc.configure(路径) 显式指定"
+    }
+    return false
+}
+
+export def configure(path) {
+    set __shim = to_str(path)
+    set __ready = false
+    return _try(__shim)
+}
+
+export def ready() {
+    return _ensure()
+}
+
+export def why() {
+    return __why
+}
+
+export def last_error() {
+    if !_ensure() {
+        return __why
+    }
+    return ffi_call(__lib, "impor_ipc_last_error",[], "cstr",[])
+}
+
+# 创建服务端管道实例；返回句柄 id（>0），失败 <0。随后用 accept 等客户端连上来
+export def serve(name, timeout_ms) {
+    if !_ensure() {
+        return - 1
+    }
+    return ffi_call(__lib, "impor_ipc_serve",[to_str(name), int(timeout_ms)], "int",["cstr", "int"])
+}
+
+# 等客户端连到 serve 创建的管道；1 已连接，0 超时/没来，<0 错
+export def accept(id, timeout_ms) {
+    if !_ensure() {
+        return - 1
+    }
+    return ffi_call(__lib, "impor_ipc_accept",[int(id), int(timeout_ms)], "int",["int", "int"])
+}
+
+# 连上宿主侧的同名管道服务端；返回连接 id（>0），失败 <0
+export def open(name, timeout_ms) {
+    if !_ensure() {
+        return - 1
+    }
+    return ffi_call(__lib, "impor_ipc_open",[to_str(name), int(timeout_ms)], "int",["cstr", "int"])
+}
+
+export def write(conn, text) {
+    if !_ensure() {
+        return - 1
+    }
+    return ffi_call(__lib, "impor_ipc_write",[conn, to_str(text)], "int",["int", "cstr"])
+}
+
+export def write_line(conn, text) {
+    if !_ensure() {
+        return - 1
+    }
+    return ffi_call(__lib, "impor_ipc_write_line",[conn, to_str(text)], "int",["int", "cstr"])
+}
+
+export def poll(conn, timeout_ms) {
+    if !_ensure() {
+        return - 1
+    }
+    return ffi_call(__lib, "impor_ipc_poll",[conn, timeout_ms], "int",["int", "int"])
+}
+
+export def line(conn) {
+    if !_ensure() {
+        return ""
+    }
+    return ffi_call(__lib, "impor_ipc_line",[conn], "cstr",["int"])
+}
+
+export def lines(conn) {
+    if !_ensure() {
+        return 0
+    }
+    return ffi_call(__lib, "impor_ipc_lines",[conn], "int",["int"])
+}
+
+export def closed(conn) {
+    if !_ensure() {
+        return true
+    }
+    return ffi_call(__lib, "impor_ipc_closed",[conn], "int",["int"]) == 1
+}
+
+export def close(conn) {
+    if !_ensure() {
+        return 0
+    }
+    return ffi_call(__lib, "impor_ipc_close",[conn], "int",["int"])
+}
+
+export def close_all() {
+    if !_ensure() {
+        return 0
+    }
+    return ffi_call(__lib, "impor_ipc_close_all",[], "int",[])
+}
+
+export configure
+export ready
+export why
+export last_error
+export serve
+export accept
+export open
+export write
+export write_line
+export poll
+export line
+export lines
+export closed
+export close
+export close_all

@@ -1,0 +1,1015 @@
+// n64c_codegen.impor — Impor 版朴素栈式机器码生成器（对照 naive_ref.py）
+// 读取 .nir 文本（FN/CN/BO/... 行），为每个变量分配固定栈槽，调用 n64c_asm
+// 发射机器码，再经 n64c_pe.link_exe_imp 出 PE。不做寄存器分配，纯栈槽。
+
+// ---------- 寄存器编号（对照 x64asm REG） ----------
+var R_RCX = 1
+var R_RDX = 2
+var R_RSP = 4
+var R_RBP = 5
+var R_R8 = 8
+var R_R9 = 9
+var R_R10 = 10
+var R_R11 = 11
+var R_RSI = 6
+var R_RDI = 7
+
+// ---------- codegen 全局状态 ----------
+var g_slot = {}            // 当前函数 变量名 -> 槽号
+var g_nslots = 0
+var g_frame = 0
+var g_intbuf = 0
+var g_str_sym = []         // 字符串常量符号（跨函数）
+var g_str_val = []         // 对应字节 list
+var g_str_n = 0
+var g_argregs = [1, 2, 8, 9]
+
+// ---------- 字符串工具 ----------
+def index_from(hay, needle, start) {
+    var hl = len(hay)
+    var nl = len(needle)
+    var i = start
+    while i <= hl - nl {
+        if strcut(hay, i, i + nl) == needle { return i }
+        set i = i + 1
+    }
+    return -1
+}
+
+def split_by(s, sep) {
+    var out = []
+    var start = 0
+    while true {
+        var p = index_from(s, sep, start)
+        if p < 0 {
+            out.append(strcut(s, start, len(s)))
+            break
+        }
+        out.append(strcut(s, start, p))
+        start = p + len(sep)
+    }
+    return out
+}
+
+// ---------- 槽分配 ----------
+var g_slot_names = []
+def ensure_slot(name) {
+    var nm = g_slot_names_get(name)
+    if nm >= 0 { return nm }
+    set g_slot[name] = g_nslots
+    g_slot_names.append(name)
+    set g_nslots = g_nslots + 1
+    return g_nslots - 1
+}
+
+def g_slot_names_get(name) {
+    var i = 0
+    while i < len(g_slot_names) {
+        if g_slot_names[i] == name { return i }
+        set i = i + 1
+    }
+    return -1
+}
+
+def slot_disp(name) {
+    return -8 * (g_slot[name] + 1)
+}
+
+// ---------- 字符串常量 ----------
+def intern_str(s) {
+    var sym = "__s_" + to_str(g_str_n)
+    g_str_sym.append(sym)
+    g_str_val.append(ascii_bytes(s))
+    set g_str_n = g_str_n + 1
+    return sym
+}
+
+// ---------- 帧布局（对照 _frame_layout） ----------
+def frame_layout(nslots) {
+    var raw = 8 * nslots + 64
+    # 注意：Impor 的 / 是浮点除法，整数向上对齐必须用 div 内建（// 不支持）
+    set g_frame = div(raw + 15, 16) * 16
+    set g_intbuf = 32 - g_frame
+}
+
+// ---------- 加载/存储到栈槽 ----------
+def load_slot(name, reg) {
+    load(reg, R_RBP, slot_disp(name))
+}
+def store_slot(reg, name) {
+    store(reg, R_RBP, slot_disp(name))
+}
+
+// ---------- 函数：两趟处理 ----------
+// 第一趟：重置槽，扫描 params + 指令行，收集全部变量（不发射）
+def fn_pass1(params, rows) {
+    set g_slot = {}
+    set g_nslots = 0
+    set g_slot_names = []
+    var pi = 0
+    while pi < len(params) {
+        ensure_slot(params[pi])
+        set pi = pi + 1
+    }
+    var ri = 0
+    while ri < len(rows) {
+        collect_row(rows[ri])
+        set ri = ri + 1
+    }
+    frame_layout(g_nslots)
+}
+
+// 第二趟头部：发射 label/push rbp/mov rbp,rsp/sub rsp/参数落槽
+def fn_emit_header(name, params) {
+    label("fn_" + name)
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    sub_rsp(g_frame)
+    var i = 0
+    while i < len(params) {
+        if i < 4 {
+            store(g_argregs[i], R_RBP, slot_disp(params[i]))
+        } else {
+            load(R_R10, R_RBP, 16 + 8 * i)
+            store(R_R10, R_RBP, slot_disp(params[i]))
+        }
+        set i = i + 1
+    }
+}
+
+// 第二趟尾部：发射 epilogue
+def fn_emit_footer(name) {
+    label("__ep_" + name)
+    add_rsp(g_frame)
+    pop(R_RBP)
+    ret()
+}
+
+// 第一趟：从一条指令行收集出现的变量名
+def collect_row(fields) {
+    var t = fields[0]
+    if t == "CN" {
+        ensure_slot(fields[1])
+    }
+    if t == "LD" {
+        ensure_slot(fields[1])
+        ensure_slot(fields[2])
+    }
+    if t == "ST" {
+        ensure_slot(fields[1])
+        ensure_slot(fields[2])
+    }
+    if t == "BO" {
+        ensure_slot(fields[1])
+        ensure_slot(fields[3])
+        ensure_slot(fields[4])
+    }
+    if t == "UN" {
+        ensure_slot(fields[1])
+        ensure_slot(fields[3])
+    }
+    if t == "JF" {
+        ensure_slot(fields[1])
+    }
+    if t == "CL" {
+        ensure_slot(fields[1])
+        var ai = 3
+        while ai < len(fields) {
+            ensure_slot(fields[ai])
+            set ai = ai + 1
+        }
+    }
+    if t == "NV" {
+        ensure_slot(fields[1])
+        var an = 3
+        while an < len(fields) {
+            ensure_slot(fields[an])
+            set an = an + 1
+        }
+    }
+    if t == "RT" {
+        ensure_slot(fields[1])
+    }
+    if t == "PR" {
+        ensure_slot(fields[1])
+    }
+}
+
+// ---------- 指令发射 ----------
+def emit_label(fname, lname) {
+    label("__lb_" + fname + "_" + lname)
+}
+
+def emit_const_int(dst, val) {
+    ensure_slot(dst)
+    mov_imm32(R_R10, val)
+    store(R_R10, R_RBP, slot_disp(dst))
+}
+
+def emit_const_str(dst, s) {
+    ensure_slot(dst)
+    var sym = intern_str(s)
+    lea_rip(R_R10, sym)
+    store(R_R10, R_RBP, slot_disp(dst))
+}
+
+def emit_load(dst, src) {
+    ensure_slot(dst)
+    load_slot(src, R_R10)
+    store_slot(R_R10, dst)
+}
+
+def emit_store(name, src) {
+    ensure_slot(name)
+    load_slot(src, R_R10)
+    store_slot(R_R10, name)
+}
+
+def emit_binop_arith(dst, bop, l, r) {
+    ensure_slot(dst)
+    load_slot(l, R_R10)
+    load_slot(r, R_R11)
+    if bop == "+" {
+        alu_rr("add", R_R10, R_R11)
+    }
+    if bop == "-" {
+        alu_rr("sub", R_R10, R_R11)
+    }
+    if bop == "*" {
+        mov_rr(0, R_R10)
+        imul_rr(0, R_R11)
+        mov_rr(R_R10, 0)
+    }
+    if bop == "//" {
+        mov_rr(0, R_R10)
+        cqo()
+        idiv(R_R11)
+        mov_rr(R_R10, 0)
+    }
+    if bop == "%" {
+        mov_rr(0, R_R10)
+        cqo()
+        idiv(R_R11)
+        mov_rr(R_R10, R_RDX)
+    }
+    store_slot(R_R10, dst)
+}
+
+def emit_binop_cmp(dst, bop, l, r) {
+    ensure_slot(dst)
+    load_slot(l, R_R10)
+    load_slot(r, R_R11)
+    var cc = "je"
+    if bop == "==" { set cc = "je" }
+    if bop == "!=" { set cc = "jne" }
+    if bop == "<" { set cc = "jl" }
+    if bop == ">" { set cc = "jg" }
+    if bop == "<=" { set cc = "jle" }
+    if bop == ">=" { set cc = "jge" }
+    xor_rr(0, 0)
+    alu_rr("cmp", R_R10, R_R11)
+    setcc(cc, 0)
+    mov_rr(R_R10, 0)
+    store_slot(R_R10, dst)
+}
+
+def emit_binop_logic(dst, bop, l, r) {
+    ensure_slot(dst)
+    load_slot(l, R_R10)
+    load_slot(r, R_R11)
+    if bop == "and" { alu_rr("and", R_R10, R_R11) }
+    if bop == "or" { alu_rr("or", R_R10, R_R11) }
+    store_slot(R_R10, dst)
+}
+
+def emit_unop(dst, uop, s) {
+    ensure_slot(dst)
+    load_slot(s, R_R10)
+    if uop == "-" { neg(R_R10) }
+    if uop == "not" {
+        xor_rr(0, 0)
+        test_rr(R_R10, R_R10)
+        setcc("je", 0)
+        mov_rr(R_R10, 0)
+    }
+    store_slot(R_R10, dst)
+}
+
+def emit_jump(fname, lname) {
+    jmp("__lb_" + fname + "_" + lname)
+}
+
+def emit_jfalse(fname, cond, lname) {
+    load_slot(cond, R_R10)
+    test_rr(R_R10, R_R10)
+    jcc("je", "__lb_" + fname + "_" + lname)
+}
+
+def emit_call(fname, dst, callee, cargs) {
+    ensure_slot(dst)
+    var i = 0
+    while i < len(cargs) {
+        if i < 4 {
+            load_slot(cargs[i], g_argregs[i])
+        } else {
+            load_slot(cargs[i], R_R10)
+            store(R_R10, R_RSP, 32 + 8 * (i - 4))
+        }
+        set i = i + 1
+    }
+    call("fn_" + callee)
+    store(0, R_RBP, slot_disp(dst))
+}
+
+def emit_nv(dst, rtname, nargs) {
+    ensure_slot(dst)
+    var i = 0
+    while i < len(nargs) {
+        if i < 4 {
+            load_slot(nargs[i], g_argregs[i])
+        } else {
+            load_slot(nargs[i], R_R10)
+            store(R_R10, R_RSP, 32 + 8 * (i - 4))
+        }
+        set i = i + 1
+    }
+    call("__rt_" + rtname)
+    store(0, R_RBP, slot_disp(dst))
+}
+
+def emit_return(fname, s) {
+    load_slot(s, 0)
+    jmp("__ep_" + fname)
+}
+
+def emit_print_int(s) {
+    load_slot(s, R_RCX)
+    lea_mem(R_RDX, R_RBP, g_intbuf)
+    call("__rt_int_to_str")
+    lea_mem(R_RCX, R_RBP, g_intbuf)
+    mov_rr(R_RDX, 0)
+    call("__rt_write")
+    mov_imm32(R_R10, 10)
+    store_byte(R_R10, R_RBP, g_intbuf)
+    lea_mem(R_RCX, R_RBP, g_intbuf)
+    mov_imm32(R_RDX, 1)
+    call("__rt_write")
+}
+
+// ---------- 运行时例程（codegen 自己发射） ----------
+// 内存布局与 heap_rt 保持一致：块 = 16 字节 header（偏移0 size、偏移8 tag）+ 数据区。
+// T3 阶段先用极简 bump 分配（不回收，进程结束释放），mark-sweep GC 后续再补。
+var BUMP_BLOCK = 16777216
+
+// list 布局（对照 heap_rt）
+var LIST_LEN = 0
+var LIST_CAP = 8
+var LIST_ELEMS = 16
+var LIST_BYTES = 24
+var TAG_RAW = 0
+var TAG_LIST = 1
+var TAG_DICT = 3
+
+// 简化 dict（并行 keys/vals list，线性查找）
+var DICT_KEYS = 0
+var DICT_VALS = 8
+var DICT_S_BYTES = 16
+
+def emit_runtime() {
+    rt_bump_alloc()
+    rt_strlen()
+    rt_str_new()
+    rt_str_eq()
+    rt_list_new()
+    rt_list_get()
+    rt_list_store()
+    rt_list_append()
+    rt_list_len()
+    rt_dict_new()
+    rt_dict_get()
+    rt_dict_store()
+    rt_dict_len()
+    rt_write()
+    rt_int_to_str()
+}
+
+def rt_bump_alloc() {
+    label("__rt_bump_alloc")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    sub_rsp(48)
+    store(R_RCX, R_RBP, -8)            // data_bytes
+    store(R_RDX, R_RBP, -16)          // tag
+    // need = align16(data_bytes) + 16，用无符号 div/imul 实现 &~15
+    load(R_RCX, R_RBP, -8)
+    alu_ri("add", R_RCX, 15)
+    mov_rr(0, R_RCX)
+    xor_rr(R_RDX, R_RDX)
+    mov_imm32(R_R10, 16)
+    udiv(R_R10)                       // rax = (data_bytes+15)/16
+    mov_imm32(R_R11, 16)
+    imul_rr(0, R_R11)                 // rax *= 16
+    alu_ri("add", 0, 16)
+    mov_rr(R_R10, 0)
+    store(R_R10, R_RBP, -24)          // L3 = need
+    // cur + need > end 则开新块
+    lea_rip(R_R11, "__bump_globals")
+    load(R_R9, R_R11, 0)              // r9 = cur
+    load(R_R10, R_R11, 8)             // r10 = end
+    load(R_R8, R_RBP, -24)            // r8 = need
+    mov_rr(R_RCX, R_R9)
+    alu_rr("add", R_RCX, R_R8)        // rcx = cur + need
+    alu_rr("cmp", R_RCX, R_R10)
+    jcc("jbe", "__ba_ok")
+    xor_rr(R_RCX, R_RCX)
+    mov_imm32(R_RDX, BUMP_BLOCK)
+    mov_imm32(R_R8, 12288)            // MEM_COMMIT|RESERVE 0x3000
+    mov_imm32(R_R9, 4)                // PAGE_READWRITE
+    call_rip("VirtualAlloc")
+    test_rr(0, 0)
+    jcc("je", "__ba_oom")
+    lea_rip(R_R11, "__bump_globals")
+    store(0, R_R11, 0)                // cur = 新块 base
+    mov_rr(R_R10, 0)
+    alu_ri("add", R_R10, BUMP_BLOCK)
+    store(R_R10, R_R11, 8)            // end = base + 16MB
+    label("__ba_ok")
+    lea_rip(R_R11, "__bump_globals")
+    load(R_R9, R_R11, 0)              // r9 = block
+    load(R_R8, R_RBP, -24)            // r8 = need
+    mov_rr(R_R10, R_R9)
+    alu_rr("add", R_R10, R_R8)
+    store(R_R10, R_R11, 0)            // cur = block + need
+    store(R_R8, R_R9, 0)              // [block].size = need
+    load(R_R10, R_RBP, -16)
+    store(R_R10, R_R9, 8)             // [block].tag
+    mov_rr(0, R_R9)
+    alu_ri("add", 0, 16)              // rax = 数据区
+    raw1(201)
+    ret()
+    label("__ba_oom")
+    mov_imm32(R_RCX, 7)
+    call_rip("ExitProcess")
+}
+
+def rt_strlen() {
+    label("__rt_strlen")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    mov_rr(R_R10, R_RCX)            // 扫描指针
+    xor_rr(R_R11, R_R11)           // 计数
+    label("__sl_l")
+    load_byte(R_R8, R_R10, 0)
+    test_rr(R_R8, R_R8)
+    jcc("je", "__sl_d")
+    alu_ri("add", R_R10, 1)
+    alu_ri("add", R_R11, 1)
+    jmp("__sl_l")
+    label("__sl_d")
+    mov_rr(0, R_R11)
+    raw1(201)
+    ret()
+}
+
+def rt_str_new() {
+    label("__rt_str_new")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    push(R_RSI)
+    push(R_RDI)
+    sub_rsp(48)
+    store(R_RCX, R_RBP, -8)         // L1 src
+    call("__rt_strlen")
+    store(0, R_RBP, -16)           // L2 len
+    load(R_RCX, R_RBP, -16)
+    alu_ri("add", R_RCX, 1)
+    mov_imm32(R_RDX, 2)            // TAG_STR
+    call("__rt_bump_alloc")
+    store(0, R_RBP, -24)           // L3 dst
+    load(R_RSI, R_RBP, -8)
+    load(R_RDI, R_RBP, -24)
+    load(R_RCX, R_RBP, -16)
+    rep_movsb()
+    load(R_RDI, R_RBP, -24)
+    load(R_R9, R_RBP, -16)
+    xor_rr(R_R8, R_R8)
+    store_byte_idx(R_R8, R_RDI, R_R9, 1, 0)
+    load(0, R_RBP, -24)
+    add_rsp(48)
+    pop(R_RDI)
+    pop(R_RSI)
+    raw1(201)
+    ret()
+}
+
+def rt_list_new() {
+    label("__rt_list_new")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    sub_rsp(48)
+    store(R_RCX, R_RBP, -8)
+    mov_imm32(R_RCX, LIST_BYTES)
+    mov_imm32(R_RDX, TAG_LIST)
+    call("__rt_bump_alloc")
+    store(0, R_RBP, -16)
+    load(R_RCX, R_RBP, -8)
+    mov_rr(R_R10, R_RCX)
+    mov_imm32(R_R11, 8)
+    imul_rr(R_R10, R_R11)
+    mov_rr(R_RCX, R_R10)
+    mov_imm32(R_RDX, TAG_RAW)
+    call("__rt_bump_alloc")
+    load(R_R10, R_RBP, -16)
+    load(R_R11, R_RBP, -8)
+    xor_rr(R_R9, R_R9)
+    store(R_R9, R_R10, LIST_LEN)
+    store(R_R11, R_R10, LIST_CAP)
+    store(0, R_R10, LIST_ELEMS)
+    mov_rr(0, R_R10)
+    raw1(201)
+    ret()
+}
+
+def rt_list_get() {
+    label("__rt_list_get")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    push(R_RSI)
+    sub_rsp(48)
+    store(R_RCX, R_RBP, -8)
+    store(R_RDX, R_RBP, -16)
+    load(R_R11, R_RCX, LIST_LEN)
+    load(R_R9, R_RBP, -16)
+    alu_rr("cmp", R_R9, R_R11)
+    jcc("jae", "__lg_bad")
+    test_rr(R_R9, R_R9)
+    jcc("js", "__lg_bad")
+    load(R_RSI, R_RCX, LIST_ELEMS)
+    mov_rr(R_R8, R_R9)
+    mov_imm32(R_R10, 8)
+    imul_rr(R_R8, R_R10)
+    load_idx(0, R_RSI, R_R8, 1, 0)
+    add_rsp(48)
+    pop(R_RSI)
+    raw1(201)
+    ret()
+    label("__lg_bad")
+    mov_imm32(R_RCX, 9)
+    call_rip("ExitProcess")
+}
+
+def rt_list_store() {
+    label("__rt_list_store")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    push(R_RSI)
+    sub_rsp(48)
+    store(R_R8, R_RBP, -8)
+    load(R_R11, R_RCX, LIST_LEN)
+    alu_rr("cmp", R_RDX, R_R11)
+    jcc("jae", "__ls_bad")
+    test_rr(R_RDX, R_RDX)
+    jcc("js", "__ls_bad")
+    load(R_RSI, R_RCX, LIST_ELEMS)
+    mov_rr(R_R9, R_RDX)
+    mov_imm32(R_R10, 8)
+    imul_rr(R_R9, R_R10)
+    load(R_R8, R_RBP, -8)
+    store_idx(R_R8, R_RSI, R_R9, 1, 0)
+    add_rsp(48)
+    pop(R_RSI)
+    raw1(201)
+    ret()
+    label("__ls_bad")
+    mov_imm32(R_RCX, 9)
+    call_rip("ExitProcess")
+}
+
+def rt_list_append() {
+    label("__rt_list_append")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    push(R_RSI)
+    push(R_RDI)
+    sub_rsp(48)
+    store(R_RDX, R_RBP, -8)
+    store(R_RCX, R_RBP, -16)
+    load(R_R11, R_RCX, LIST_LEN)
+    load(R_R9, R_RCX, LIST_CAP)
+    alu_rr("cmp", R_R11, R_R9)
+    jcc("jl", "__la_nogrow")
+    mov_rr(R_R8, R_R9)
+    mov_imm32(R_R10, 2)
+    imul_rr(R_R8, R_R10)
+    mov_imm32(R_R11, 4)
+    alu_rr("cmp", R_R8, R_R11)
+    jcc("jge", "__la_capok")
+    mov_imm32(R_R8, 4)
+    label("__la_capok")
+    store(R_R8, R_RBP, -24)
+    mov_rr(R_RCX, R_R8)
+    mov_imm32(R_R10, 8)
+    imul_rr(R_RCX, R_R10)
+    mov_imm32(R_RDX, TAG_RAW)
+    call("__rt_bump_alloc")
+    store(0, R_RBP, -32)
+    load(R_R10, R_RBP, -16)
+    load(R_RSI, R_R10, LIST_ELEMS)
+    load(R_RDI, R_RBP, -32)
+    load(R_RCX, R_R10, LIST_CAP)
+    rep_movsq()
+    load(R_R10, R_RBP, -16)
+    load(R_R11, R_RBP, -24)
+    store(R_R11, R_R10, LIST_CAP)
+    load(R_R11, R_RBP, -32)
+    store(R_R11, R_R10, LIST_ELEMS)
+    label("__la_nogrow")
+    load(R_R10, R_RBP, -16)
+    load(R_R11, R_R10, LIST_LEN)
+    load(R_RSI, R_R10, LIST_ELEMS)
+    mov_rr(R_R9, R_R11)
+    mov_imm32(R_R8, 8)
+    imul_rr(R_R9, R_R8)
+    load(R_R8, R_RBP, -8)
+    store_idx(R_R8, R_RSI, R_R9, 1, 0)
+    alu_ri("add", R_R11, 1)
+    store(R_R11, R_R10, LIST_LEN)
+    add_rsp(48)
+    pop(R_RDI)
+    pop(R_RSI)
+    raw1(201)
+    ret()
+}
+
+def rt_list_len() {
+    label("__rt_list_len")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    load(0, R_RCX, LIST_LEN)
+    raw1(201)
+    ret()
+}
+
+def rt_str_eq() {
+    label("__rt_str_eq")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    push(R_RSI)
+    push(R_RDI)
+    sub_rsp(48)
+    store(R_RCX, R_RBP, -8)
+    store(R_RDX, R_RBP, -16)
+    mov_rr(R_RSI, R_RCX)
+    mov_rr(R_RDI, R_RDX)
+    label("__eq_l")
+    load_byte(R_R8, R_RSI, 0)
+    load_byte(R_R9, R_RDI, 0)
+    alu_rr("cmp", R_R8, R_R9)
+    jcc("jne", "__eq_no")
+    test_rr(R_R8, R_R8)
+    jcc("je", "__eq_yes")
+    alu_ri("add", R_RSI, 1)
+    alu_ri("add", R_RDI, 1)
+    jmp("__eq_l")
+    label("__eq_yes")
+    mov_imm32(0, 1)
+    jmp("__eq_ret")
+    label("__eq_no")
+    mov_imm32(0, 0)
+    label("__eq_ret")
+    add_rsp(48)
+    pop(R_RDI)
+    pop(R_RSI)
+    raw1(201)
+    ret()
+}
+
+def rt_dict_new() {
+    label("__rt_dict_new")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    sub_rsp(48)
+    mov_imm32(R_RCX, DICT_S_BYTES)
+    mov_imm32(R_RDX, TAG_DICT)
+    call("__rt_bump_alloc")
+    store(0, R_RBP, -8)
+    xor_rr(R_RCX, R_RCX)
+    call("__rt_list_new")
+    load(R_R10, R_RBP, -8)
+    store(0, R_R10, DICT_KEYS)
+    xor_rr(R_RCX, R_RCX)
+    call("__rt_list_new")
+    load(R_R10, R_RBP, -8)
+    store(0, R_R10, DICT_VALS)
+    load(0, R_RBP, -8)
+    raw1(201)
+    ret()
+}
+
+def rt_dict_get() {
+    label("__rt_dict_get")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    push(R_RSI)
+    push(R_RDI)
+    sub_rsp(48)
+    store(R_RCX, R_RBP, -8)
+    store(R_RDX, R_RBP, -16)
+    load(R_R10, R_RCX, DICT_KEYS)
+    store(R_R10, R_RBP, -24)
+    xor_rr(R_R11, R_R11)
+    store(R_R11, R_RBP, -32)
+    label("__dg_l")
+    load(R_RCX, R_RBP, -24)
+    call("__rt_list_len")
+    load(R_R9, R_RBP, -32)
+    alu_rr("cmp", R_R9, 0)
+    jcc("jae", "__dg_miss")
+    load(R_RCX, R_RBP, -24)
+    load(R_RDX, R_RBP, -32)
+    call("__rt_list_get")
+    mov_rr(R_RCX, 0)
+    load(R_RDX, R_RBP, -16)
+    call("__rt_str_eq")
+    test_rr(0, 0)
+    jcc("je", "__dg_next")
+    load(R_R10, R_RBP, -8)
+    load(R_RCX, R_R10, DICT_VALS)
+    load(R_RDX, R_RBP, -32)
+    call("__rt_list_get")
+    add_rsp(48)
+    pop(R_RDI)
+    pop(R_RSI)
+    raw1(201)
+    ret()
+    label("__dg_next")
+    load(R_R11, R_RBP, -32)
+    alu_ri("add", R_R11, 1)
+    store(R_R11, R_RBP, -32)
+    jmp("__dg_l")
+    label("__dg_miss")
+    mov_imm32(R_RCX, 9)
+    call_rip("ExitProcess")
+}
+
+def rt_dict_store() {
+    label("__rt_dict_store")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    push(R_RSI)
+    push(R_RDI)
+    sub_rsp(48)
+    store(R_RCX, R_RBP, -8)
+    store(R_RDX, R_RBP, -16)
+    store(R_R8, R_RBP, -24)
+    load(R_R10, R_RCX, DICT_KEYS)
+    store(R_R10, R_RBP, -32)
+    xor_rr(R_R11, R_R11)
+    store(R_R11, R_RBP, -40)
+    label("__ds_l")
+    load(R_RCX, R_RBP, -32)
+    call("__rt_list_len")
+    load(R_R9, R_RBP, -40)
+    alu_rr("cmp", R_R9, 0)
+    jcc("jae", "__ds_insert")
+    load(R_RCX, R_RBP, -32)
+    load(R_RDX, R_RBP, -40)
+    call("__rt_list_get")
+    mov_rr(R_RCX, 0)
+    load(R_RDX, R_RBP, -16)
+    call("__rt_str_eq")
+    test_rr(0, 0)
+    jcc("je", "__ds_next")
+    load(R_R10, R_RBP, -8)
+    load(R_RCX, R_R10, DICT_VALS)
+    load(R_RDX, R_RBP, -40)
+    load(R_R8, R_RBP, -24)
+    call("__rt_list_store")
+    jmp("__ds_done")
+    label("__ds_next")
+    load(R_R11, R_RBP, -40)
+    alu_ri("add", R_R11, 1)
+    store(R_R11, R_RBP, -40)
+    jmp("__ds_l")
+    label("__ds_insert")
+    load(R_RCX, R_RBP, -32)
+    load(R_RDX, R_RBP, -16)
+    call("__rt_list_append")
+    load(R_R10, R_RBP, -8)
+    load(R_RCX, R_R10, DICT_VALS)
+    load(R_R8, R_RBP, -24)
+    mov_rr(R_RDX, R_R8)
+    call("__rt_list_append")
+    label("__ds_done")
+    add_rsp(48)
+    pop(R_RDI)
+    pop(R_RSI)
+    raw1(201)
+    ret()
+}
+
+def rt_dict_len() {
+    label("__rt_dict_len")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    load(R_RCX, R_RCX, DICT_KEYS)
+    call("__rt_list_len")
+    raw1(201)
+    ret()
+}
+
+def rt_write() {
+    label("__rt_write")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    sub_rsp(48)
+    store(R_RCX, R_RBP, -8)
+    store(R_RDX, R_RBP, -16)
+    mov_imm64(R_RCX, -11)
+    call_rip("GetStdHandle")
+    mov_rr(R_RCX, 0)
+    load(R_RDX, R_RBP, -8)
+    load(R_R8, R_RBP, -16)
+    lea_mem(R_R9, R_RBP, -24)
+    xor_rr(R_R10, R_R10)
+    store(R_R10, R_RSP, 32)
+    call_rip("WriteFile")
+    raw1(201)
+    ret()
+}
+
+def rt_int_to_str() {
+    label("__rt_int_to_str")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    sub_rsp(48)
+    store(R_RDX, R_RBP, -8)
+    mov_rr(8, R_RDX)
+    mov_rr(0, R_RCX)
+    xor_rr(R_R11, R_R11)
+    test_rr(0, 0)
+    jcc("jns", "__n_pos")
+    mov_imm32(R_R10, 45)
+    store_byte(R_R10, 8, 0)
+    alu_ri("add", 8, 1)
+    neg(0)
+    label("__n_pos")
+    mov_imm32(R_R10, 10)
+    label("__n_l")
+    xor_rr(R_RDX, R_RDX)
+    udiv(R_R10)
+    alu_ri("add", R_RDX, 48)
+    push(R_RDX)
+    alu_ri("add", R_R11, 1)
+    test_rr(0, 0)
+    jcc("jne", "__n_l")
+    label("__n_p")
+    pop(R_RCX)
+    store_byte(R_RCX, 8, 0)
+    alu_ri("add", 8, 1)
+    alu_ri("sub", R_R11, 1)
+    jcc("jne", "__n_p")
+    xor_rr(R_R10, R_R10)
+    store_byte(R_R10, 8, 0)
+    load(R_R10, R_RBP, -8)
+    mov_rr(0, 8)
+    alu_rr("sub", 0, R_R10)
+    raw1(201)
+    ret()
+}
+
+def raw1(b) {
+    e1(b)
+}
+
+// ---------- 入口 ----------
+def emit_start() {
+    label("__start")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    sub_rsp(48)
+    call("fn___main")
+    xor_rr(R_RCX, R_RCX)
+    call_rip("ExitProcess")
+}
+
+// ---------- 第二趟：逐行分发 ----------
+def emit_row(fname, fields) {
+    var t = fields[0]
+    if t == "LB" {
+        emit_label(fname, fields[1])
+    }
+    if t == "CN" {
+        if fields[2] == "I" {
+            var v = to_num(fields[3])
+            emit_const_int(fields[1], v)
+        } else {
+            emit_const_str(fields[1], fields[3])
+        }
+    }
+    if t == "LD" { emit_load(fields[1], fields[2]) }
+    if t == "ST" { emit_store(fields[1], fields[2]) }
+    if t == "BO" {
+        var bop = fields[2]
+        if bop == "+" or bop == "-" or bop == "*" or bop == "//" or bop == "%" {
+            emit_binop_arith(fields[1], bop, fields[3], fields[4])
+        }
+        if bop == "==" or bop == "!=" or bop == "<" or bop == ">" or bop == "<=" or bop == ">=" {
+            emit_binop_cmp(fields[1], bop, fields[3], fields[4])
+        }
+        if bop == "and" or bop == "or" {
+            emit_binop_logic(fields[1], bop, fields[3], fields[4])
+        }
+    }
+    if t == "UN" { emit_unop(fields[1], fields[2], fields[3]) }
+    if t == "JP" { emit_jump(fname, fields[1]) }
+    if t == "JF" { emit_jfalse(fname, fields[1], fields[2]) }
+    if t == "CL" {
+        var cargs = []
+        var ai = 3
+        while ai < len(fields) {
+            cargs.append(fields[ai])
+            set ai = ai + 1
+        }
+        emit_call(fname, fields[1], fields[2], cargs)
+    }
+    if t == "NV" {
+        var nargs = []
+        var ni = 3
+        while ni < len(fields) {
+            nargs.append(fields[ni])
+            set ni = ni + 1
+        }
+        emit_nv(fields[1], fields[2], nargs)
+    }
+    if t == "RT" { emit_return(fname, fields[1]) }
+    if t == "PR" { emit_print_int(fields[1]) }
+}
+
+// ---------- 解析 nir 为函数块 ----------
+def parse_blocks(lines) {
+    var blocks = []
+    var i = 0
+    while i < len(lines) {
+        var row = lines[i]
+        var fields = split_by(row, "~")
+        if fields[0] == "FN" {
+            var params = []
+            var pj = 2
+            while pj < len(fields) {
+                params.append(fields[pj])
+                set pj = pj + 1
+            }
+            var rows = []
+            set i = i + 1
+            while i < len(lines) {
+                var f2 = split_by(lines[i], "~")
+                if f2[0] == "EN" { break }
+                rows.append(f2)
+                set i = i + 1
+            }
+            blocks.append({"name": fields[1], "params": params, "rows": rows})
+        }
+        set i = i + 1
+    }
+    return blocks
+}
+
+// ---------- 主驱动：nir 文本 -> PE 字节 list ----------
+def codegen_main(nir) {
+    asm_reset()
+    set g_str_sym = []
+    set g_str_val = []
+    set g_str_n = 0
+    var lines = split_by(nir, "\n")
+    var blocks = parse_blocks(lines)
+    emit_runtime()
+    var bi = 0
+    while bi < len(blocks) {
+        var b = blocks[bi]
+        fn_pass1(b["params"], b["rows"])
+        fn_emit_header(b["name"], b["params"])
+        var ri = 0
+        while ri < len(b["rows"]) {
+            emit_row(b["name"], b["rows"][ri])
+            set ri = ri + 1
+        }
+        fn_emit_footer(b["name"])
+        set bi = bi + 1
+    }
+    emit_start()
+
+    var dll_list = ["kernel32.dll"]
+    var dll_funcs = [["GetStdHandle", "WriteFile", "ExitProcess", "VirtualAlloc"]]
+    var data_sym = ["__bump_globals"]
+    var bump_init = []
+    var bi2 = 0
+    while bi2 < 24 {
+        bump_init.append(0)
+        set bi2 = bi2 + 1
+    }
+    var data_val = [bump_init]
+    return link_exe_imp(g_str_sym, g_str_val, dll_list, dll_funcs,
+                       data_sym, data_val, "__start")
+}
+

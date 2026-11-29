@@ -1,0 +1,14 @@
+import m_modlib
+import m_outer
+
+var TEN = 99
+var addf = "本地"
+
+print(m_modlib.addf(1, 2))
+print(m_modlib.TEN)
+print(TEN)
+print(addf)
+var pr = m_modlib.make_pair(5)
+print(pr[0])
+print(pr[1])
+print(m_outer.outer_sum(3))

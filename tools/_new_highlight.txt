@@ -1,0 +1,196 @@
+    # ---------- 高亮 ----------
+    def highlight(self, start_line=None, end_line=None):
+        """重绘语法高亮（逐行增量化）。
+
+        start_line / end_line 是 1 起行号；虚拟窗口传窗口内相对行号。
+
+        三条等价加速：
+          1) 大文件只读取可视窗口那几十行，不再整篇 get + split；
+          2) 每行切词结果按「行号 → (文本, 语义版本, 起始状态, 结束状态, 区间)」缓存，
+             只有内容或跨行状态真的变了的行才重新切词、重新打标；
+          3) 同一 tag 的所有区间攒起来，一趟 tag_add 批量下发。
+        着色结果与旧实现逐字符一致。
+        """
+        self._hl_job = None
+        t = self.text
+        try:
+            total_lines = max(1, int(t.index("end-1c").split(".")[0]))
+        except Exception:
+            return
+        forced = start_line is not None or end_line is not None
+        if forced:
+            try:
+                start_line = max(1, min(int(start_line or 1), total_lines))
+                end_line = max(start_line, min(int(end_line or total_lines), total_lines))
+            except Exception:
+                start_line, end_line = 1, total_lines
+            self._hl_range = (start_line, end_line)
+        else:
+            large = total_lines > 400 or getattr(self, "_large_file", False)
+            # 大文件只重绘可视窗口，避免整篇 tag 反复增删导致卡顿
+            if large:
+                try:
+                    start_line = max(1, int(t.index("@0,0").split(".")[0]) - 60)
+                    end_line = min(total_lines, int(
+                        t.index("@0,%d" % max(1, t.winfo_height())).split(".")[0]) + 60)
+                except Exception:
+                    start_line, end_line = 1, total_lines
+                self._hl_range = (start_line, end_line)
+            else:
+                start_line, end_line = 1, total_lines
+                self._hl_range = None
+        tag_start, tag_end = f"{start_line}.0", f"{end_line}.end"
+
+        # 语义着色需要全文；只有小文件（≤1200 行）和虚拟窗口才整篇读
+        read_full = forced or total_lines <= 1200
+        if read_full:
+            content = t.get("1.0", "end-1c")
+            lines = content.split("\n")
+            win_lines, win_off = lines, 1
+        else:
+            content = None
+            lines = None
+            win_lines = t.get(f"{start_line}.0", f"{end_line}.end").split("\n")
+            win_off = start_line
+        sem_src = content if (content is not None and not forced) else "\n".join(win_lines)
+
+        semantic_on = bool(getattr(self.app, "semantic_highlight", True))
+        virt_cache = getattr(self, "_virtual_sem_cache", None)
+        if virt_cache is not None:
+            m = virt_cache.get(getattr(self, "_virtual_start", -1), {})
+            if m is not self._sem_map:
+                self._sem_map = m
+                self._sem_ver += 1
+        elif (content is not None and semantic_on and not getattr(self, "_sem_dirty", False)
+                and len(content) <= 200_000 and total_lines <= 1200):
+            sem_key = (len(content), hash(content))
+            if sem_key != getattr(self, "_sem_map_key", None):
+                self._sem_map = semantic_symbol_map(sem_src)
+                self._sem_map_cache = self._sem_map
+                self._sem_map_key = sem_key
+                self._sem_ver += 1
+
+        if (not forced and not getattr(self, "_virtual_no_index", False) and semantic_on
+                and getattr(self, "path", "") and content is not None
+                and len(content) <= 200_000 and total_lines <= 1200
+                and not getattr(self, "_sem_dirty", False)):
+            key = (self.path, len(content), hash(content))
+            if key != getattr(self, "_sem_cache_key", None):
+                try:
+                    self._sem_pos = self.app.index.semantic_positions(self.path, content)
+                    self._sem_pos_cache = self._sem_pos
+                    self._sem_cache_key = key
+                    self._sem_ver += 1
+                except Exception:
+                    pass
+        elif not getattr(self, "_sem_dirty", False) and (self._sem_pos or self._sem_map):
+            # 超阈值文件不做整份语义分析，保留词法高亮即可。
+            self._sem_pos = {}
+            self._sem_map = {}
+            self._sem_ver += 1
+
+        sem_pos = self._sem_pos
+        sem_map = self._sem_map
+        nbr = len(BRACKET_COLORS)
+
+        # —— 逐行比对：只有变了的行进 dirty，其余行连标签都不碰 ——
+        ver = (self._sem_ver, getattr(self, "_virtual_start", -1))
+        cache = self._lex_cache
+        spans = {}
+        dirty = []
+        state = (0, False, None)
+        for ln in range(start_line, end_line + 1):
+            k = ln - win_off
+            if k < 0 or k >= len(win_lines):
+                break
+            line = win_lines[k]
+            ent = cache.get(ln)
+            if (ent is not None and ent[0] == line and ent[1] == ver
+                    and ent[2] == state):
+                state = ent[3]
+                continue
+            dirty.append(ln)
+            state_in = state
+            line_spans = {}
+            state = _lex_line(line, ln, state, sem_pos, sem_map, semantic_on, line_spans, nbr)
+            if len(cache) > 5000:
+                cache.clear()
+            cache[ln] = (line, ver, state_in, state, line_spans)
+        self._bdepth = state[0]
+
+        if dirty and len(dirty) <= 24 and (end_line - start_line + 1) > 40:
+            # 常态：只动脏行。先按行撤掉这 21 个 tag，再批量补回
+            for ln in dirty:
+                for tag in _HL_TAGS:
+                    t.tag_remove(tag, f"{ln}.0", f"{ln}.end")
+                for tag, pairs in cache[ln][4].items():
+                    lst = spans.get(tag)
+                    if lst is None:
+                        spans[tag] = list(pairs)
+                    else:
+                        lst.extend(pairs)
+        elif dirty:
+            # 整窗重铺：如回车导致行号整体位移
+            for tag in _HL_TAGS:
+                t.tag_remove(tag, tag_start, tag_end)
+            for ln in range(start_line, end_line + 1):
+                ent = cache.get(ln)
+                if ent is None or ent[1] != ver:
+                    continue
+                for tag, pairs in ent[4].items():
+                    lst = spans.get(tag)
+                    if lst is None:
+                        spans[tag] = list(pairs)
+                    else:
+                        lst.extend(pairs)
+
+        for tag, pairs in spans.items():
+            # 一趟 Tcl 调用带数百个索引对，比逐 token 往返少 5 倍开销
+            step = 400
+            for off in range(0, len(pairs), step):
+                t.tag_add(tag, *pairs[off:off + step])
+
+        # 折叠结构：小文件就地重算（O(n) 单趟），大文件推到停手后的空闲帧
+        if self._folds_dirty:
+            if lines is not None and total_lines <= 1500:
+                old_folds = self._fold_ranges
+                self._compute_folds(lines)
+                self._folds_dirty = False
+                if self._folds_job:
+                    try:
+                        self.after_cancel(self._folds_job)
+                    except Exception:
+                        pass
+                    self._folds_job = None
+                if old_folds != self._fold_ranges:
+                    self.redraw_lineno()
+            else:
+                self._schedule_folds()
+        self._reapply_folds()
+        self._update_current_line()
+        self._match_bracket()
+        if getattr(self, "_mm_job", None) is None:
+            self._mm_job = self.after(350, self._refresh_minimap)
+
+    def _schedule_folds(self, delay=450):
+        """编辑期间只登记脏标记，停手后再整篇重算折叠。"""
+        if self._folds_job:
+            try:
+                self.after_cancel(self._folds_job)
+            except Exception:
+                pass
+        self._folds_job = self.after(delay, self._recompute_folds)
+
+    def _recompute_folds(self):
+        self._folds_job = None
+        self._folds_dirty = False
+        try:
+            lines = self.text.get("1.0", "end-1c").split("\n")
+            old_folds = self._fold_ranges
+            self._compute_folds(lines)
+            self._reapply_folds()
+            if old_folds != self._fold_ranges:
+                self.redraw_lineno()
+        except Exception:
+            pass
+

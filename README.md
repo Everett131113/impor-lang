@@ -1,18 +1,18 @@
 # Impor (I++)
 
-> 本仓库已公开：CI 结论与运行截图见下方「CI 证据」一节，徽章可直接访问，不再有 404。
+> CI 运行结论与截图见下方「CI 证据」一节。仓库当前为 private，shields / GitHub 徽章对外不可用，因此不在首屏放会 404 的徽章。
 
 **Impor**（读作 "I++"）是一个自制的、完整的编程语言：拥有词法分析、语法分析、AST、树遍历解释器、编译到 Python 的转译器、C 后端、WASM 后端、**自有字节码虚拟机（NVM）**、**教科书优化编译器（OPTC，寄存器式）**、**纯自足原生 x64 AOT（Native64，自写机器码+PE32+）**、交互式 REPL、命令行工具和带语法高亮的图形化编辑器。
 
-版本：**5.6.0**。定位：**可交付的小型教学语言**——能解压即用、能编译成 exe 交付、能自举，但它不是系统语言，也不是生产脚本语言。
+版本：**5.14.0**。定位：**可交付的小型教学语言**——能解压即用、能编译成 exe 交付、能自举，但它不是系统语言，也不是生产脚本语言。
 
 **明确不竞争的维度**（写在这里，免得被拿来和 Rust / Go / Java 比时产生误会）：
 
 | 维度 | 现状 | 为什么不去争 |
 | --- | --- | --- |
-| 生态 | 自带 37 个 std 模块 + 4 个自写原生绑定（http / image / sqlite3 / zlib） | 包管理器只做本地与 git 源，不接公共生态；一个人的时间和一个社区的体量不是一个量级 |
+| 生态 | 自带 49 个 std 模块 + 4 个自写原生绑定（http / image / sqlite3 / zlib） | 包管理器只做本地与 git 源，不接公共生态；一个人的时间和一个社区的体量不是一个量级 |
 | 类型系统严格度 | 渐进类型：有标注才检查，默认 WARN，`--strict-types` 才 ERROR | 刻意保留「不标注也能跑」的宽松感；做全域推导/子类型系统是另一个项目 |
-| 后端深度 | C 后端（gcc/tcc）+ WASM + 自有字节码 NVM + **寄存器式优化编译器 OPTC** + **纯自足原生 x64 AOT Native64**（自写机器码字节+PE32+，零外部工具链） | 已能直接发射原生机器码并产出可双击 exe；浮点 SSE/dtoa 与栈传参解 6 参数上限作为下一步独立评估 |
+| 后端深度 | C 后端（gcc/tcc）+ WASM + 自有字节码 NVM + **寄存器式优化编译器 OPTC** + **纯自足原生 x64 AOT Native64**（自写机器码字节+PE32+/ELF64，零外部工具链） | 已能直接发射原生机器码并产出可双击 exe；5.7.0 起覆盖浮点 SSE2/dtoa、堆容器与 GC、栈传参、for-in、调试行号与泛型单态化，闭包/class/try 等子集外能力仍干净拒绝 |
 | 性能极限 | fib(28) 与手写 C 同级（20.4 / 19.9 ms）；1e8 长循环 1.55×（保留 E1012 逐运算检查） | 逐运算溢出判定本身约 +25 ms/1e8 次，物理上换不来 1.2×；要 C 同级得显式 `--no-int-ck` 放弃检查 |
 
 **竞争的维度**：构建与启动速度、错误诊断质量（位置 + 为什么 + 修法 + 文档链接）、便携交付（解压即用、产物是单个 exe）、三端一致（解释器 / C 后端 / IR→C 逐字节对拍）、可自举（A→B→C→D 逐字节一致）。
@@ -52,7 +52,7 @@ python Impor.py run examples/quickstart/hello.impor
 <!-- claims:start -->
 **承诺兑现率：自动验证 22/22（100%），另有 2 项人工验收待测。** 每条承诺都能执行复现，明细见 [`docs/claims.md`](docs/claims.md)，源清单见 [`docs/claims.yaml`](docs/claims.yaml)。CI 会跑 `python tools/verify_claims.py --check`，任一条失败或数字漂移即红。
 
-**当前构建（由本脚本从发布包内文件计算）：版本 5.6.0 · 保留字 55 · 内建 124 · 标准库模块 37 · 错误码 30 · 全仓 `.impor` 237/237 通过（另有 21 个基线/生成文件按规则跳过）。**
+**当前构建（由本脚本从发布包内文件计算）：版本 5.14.0 · 保留字 55 · 内建 141 · 标准库模块 49 · 错误码 30 · 全仓 `.impor` 276/276 通过（另有 21 个基线/生成文件按规则跳过）。**
 <!-- claims:end -->
 
 ### 三个真项目（陌生人可独立跑通）
@@ -535,6 +535,72 @@ token_env = "IMPOR_TOKEN"   # 也可用 IMPOR_REGISTRY 覆盖 url
 ---
 
 ## 更新日志
+
+### v5.12.0（二进制真发、TLS 真过、WASM 真改 DOM：能力落地，不再只写文档）
+
+5.11.0 的结论是「只能做到编码层/文档层」，这一版把它推翻：源码仍然只用 `.impor`，但用 FFI 直接调系统 DLL，三件事全部真落地。
+
+- **能发任意二进制**：新增 `std.mem`（`VirtualAlloc` + `memset` 逐字节写 + 落盘）与 `std.netbin`（winsock `send(fd, addr, len, 0)`，绕开 `cstr` 的 NUL 截断）。
+  实测 PNG **20,798 字节 sha256 与源文件一致**，`/bytes.bin` 的 `0x00..0xFF` 256 字节完好。
+- **TLS 交给 nginx 并实测**：`apps/impor_binhttp/deploy/`（自签证书脚本 + nginx 配置模板）+ 重写的 `docs/部署-nginx-TLS.md`。
+  `https://127.0.0.1:8443/shot.png` 经 TLS 后 sha 仍一致，256 字节流仍完整。
+- **WASM 最小 DOM 绑定**：`apps/impor_wasm_dom/emit.impor` 自己拼 WASM 字节，生成 139 字节模块，导入 `env.dom_text(i32,i32)`，导出 `memory`/`run`；
+  Node 校验结构、Node 实跑拿到文本、WebView2 截图确认 DOM 被 WASM 改写。
+- 踩坑记录（已写进文档）：本机 kernel32 无 `InterlockedExchange`；`VirtualAlloc` 返回低地址小整数；FFI 只能写内存不能读内存成整数；
+  `ffi_call` 的绝对路径要走根 `.impor/ffi_allow.json` 白名单。
+
+详见 `docs/std-mem-netbin.md`、`docs/wasm-dom.md`、`docs/rfc/0014-binary-netbin-wasmdom.md`、`apps/impor_binhttp/README.md`、`apps/impor_wasm_dom/README.md`。
+
+### v5.11.0（字节与 DOM 都归到纯 .impor：`std.bytes` + `std.ui`，不碰一行 Python/C/JS）
+
+自举进行中，本轮硬约束是「只能用 .impor」。原本要「加真 bytes 类型」「给 WASM 补 DOM 导入节」，
+两条路都得改编译器/运行时/绑定，所以先交付两个纯 Impor 模块，把能力边界写死。
+
+**`std.bytes`（字节编码层）**
+
+- 字节串 = 码点 0..255 的字符组成的字符串：一个字符就是一个字节，`len()` 就是字节数，切片/拼接免改运行时。
+- 真 UTF-8 编解码（`from_text/to_text`，非法序列替换 U+FFFD）、`to_hex/from_hex`、`to_base64/from_base64`、
+  `data_uri`（小图内联进 HTML）、`len_of/get/slice/concat/reverse`、`has_nul/is_text_safe`。
+- 边界：字节不能直接进 `std.socket.send`（`cstr` 在 NUL 处截断）、`fileread` 不能当字节源；
+  真二进制上线仍待绑定层支持，大文件交给 nginx 静态目录。
+
+**`std.ui`（DOM 驱动层）**
+
+- WebView2 宿主把管道每行直接 `ExecuteScriptAsync`，所以 Impor 拼 JS 就能改 DOM，页面零专用 JS。
+- `connect/valid/close`、`text/html/attr/add_class/remove_class/css/remove/append_text`、`eval_js`、
+  `on/poll_event`（事件以 `{k:"ev",sel,ev}` 回传）。
+- 只能写不能读（`ExecuteScriptAsync` 无返回值），取值请让页面 `postMessage` 回来。
+
+**示例 `apps/impor_ui`（真跑过，出截图）**
+
+- `python Impor.py run apps/impor_ui/demo.impor`：起窗口 → 4 条写 DOM 命令 → 装 click 监听 →
+  注入点击 → 收到事件 → 截图退出。证据 `apps/impor_ui/_shot.png`。
+- 四个坑已修在 .impor 侧并写进 `apps/impor_ui/README.md`：连上就写会阻塞、反复短超时重连自我锁死、
+  ffi 的 `-1` 变成 `4294967295` 导致判断与循环失控、宿主截图路径不能含中文。
+
+**文档**
+
+`docs/rfc/0013-std-bytes-and-ui.md`、`docs/std-bytes.md`、`docs/wasm-dom-plan.md`（WASM DOM 缺导入节/
+JS 胶水/内存契约，留到自举后）、`apps/impor_ui/README.md`、`docs/部署-nginx-TLS.md`（TLS 交给 nginx）。
+
+**验收**：`bytes_selftest` 29/29、`apps/impor_ui` 跑通并出截图、`verify_claims.py` 22/22。
+语言表面零变化：关键字仍 55、错误码仍 30，**无新增语法糖、无新关键字**。
+
+### v5.10.0（Impor 能当服务器：socket 绑定 + 纯 Impor 的 HTTP 服务 + 管道化 WebView2，无语法糖）
+- **后端补齐唯一那道门**：新增 `bindings/socket`（C 写 Winsock，`listen/accept/recv/send/close` 压成小整数句柄）与 `impor/std/socket.impor` 包装；HTTP/1.1 协议层 100% 写在 `impor/std/httpd.impor`（约 700 行），含路由 `/users/:id`、query/body/form 解析、`/static/` 挂载、keep-alive、405/404/500、worker 池。
+- **示例与验收**：`apps/impor_httpd/` 一条命令跑起来（`python Impor.py run apps/impor_httpd/server.impor 8080`），`verify.impor` 端到端 28 项全部通过（中文不乱码、`Content-Length` 按字节、8 并发、静态文件 MIME、`../` 403）。
+- **前端换成真消息通道**：WebView2 宿主新增 `--pipe`，用命名管道替掉「写文件 + 200ms 轮询」；页面 → Impor 立即送达、Impor → 页面 30ms 取件执行；旧的文件总线保留兼容。无人值守自测 7/7 通过。
+- **native64 修掉 ffi 帧错位**：调用区（shadow + 栈参数）必须紧贴 `rsp`，ffi 参数暂存与宽字符缓冲改 `rbp` 相对寻址；顺带补上 `str/cstr` 返回值转换（`GetCommandLineA` 不再只打印一个引号）。布局说明见 `docs/native64-ffi.md`。
+- **明确不支持**：无 TLS、无 `chunked`、无 HTTP 管道化、二进制响应发不出去（字符串装不下 NUL）；单进程 8 监听 / 64 连接。
+- 语言表面零变化：无新增关键字、无语法糖、无同义写法。
+
+### v5.7.0（Native64 全能力成熟：浮点/容器 GC/ELF64/调试/单态化，无语法糖）
+- **浮点与数值转换**：SSE2 算术/比较/转换，自写机器码 `dtoa/atod` 完成 double↔十进制字符串（无 libc）；栈传参解除 6 参数上限；内建 `len/int/str/ord/chr/div/range` 与 for-in 迭代器，`div()` floor 整除、`%` floor 取模。
+- **容器与多目标**：堆 list/str/迭代器 + 标记-清除 GC；同一 IR 可产出 PE32+ 与静态 ELF64（`--elf/--linux`，无动态链接器/libc/PLT/GOT）。
+- **调试信息**：当前行号全局槽，运行错误打印「运行错误（第 N 行）：消息」，整数除零带行号 trap。
+- **正确性修复**：枚举成员编译期内联（修跨函数访问）、泛型按调用点单态化（修 int/float/str 混合调用算错），并修复 dtoa 栈越界、`/` 误走整数路径、STORE 目标类型错位等。
+- **验证**：test_native64 55 用例 + 核心 105 测试全绿、语义 222 测试全绿（2 skip）；examples 可编译程序 19/19 与解释器逐字节一致、0 mismatch。设计见 `docs/rfc/0010-native64-maturation.md`。
+- 语言表面零变化：无新增关键字、无语法糖、无同义写法。
 
 ### v5.6.0（纯自足原生 x64 AOT，自写机器码 + PE32+，零外部工具链）
 - **新增第五执行后端 Native64**：三地址 IR → 自写 x86-64 机器码字节 → 自写 PE32+ 可执行文件，产出可双击 exe，不调 nasm/gcc/ld；XLang 同类后端只生成汇编文本再调外部 nasm/ld，本后端为真正超越。

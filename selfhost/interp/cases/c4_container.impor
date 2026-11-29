@@ -1,0 +1,9 @@
+var xs = [3, 1, 4]
+arrappend(xs, 5)
+print("len", len(xs), "first", xs[0], "last", xs[3])
+var d = {"a": 1, "b": 2}
+print("d", d["a"], d["b"], len(d))
+var k = ""
+for key in d
+    set k = k + key
+print("keys", k)

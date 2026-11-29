@@ -1,0 +1,30 @@
+# native64 ffi 探针 4：长字符串（逼近 260 码元上限）+ 宽字符返回值 + 循环内变量
+# 编译：python Impor.py native build tests/probes/native_ffi_wide.impor -o native_ffi_wide.exe
+
+# 拼一个约 240 字的中文串，逼近 MultiByteToWideChar 的 260 码元上限
+var chunk = "很长的中文路径测试片段用来撑满缓冲ABCDEFGHIJ"
+var longstr = ""
+var k = 0
+while k < 9 {
+    set longstr = longstr + chunk
+    set k = k + 1
+}
+print("longstr 字符数 = " + to_str(len(longstr)))
+
+# 1) 宽字符返回值：GetCommandLineA 会被自动改调 W 版，返回 LPWSTR，应转成正常字符串
+var cl = ffi_call("C:/Windows/System32/kernel32.dll", "GetCommandLineA",[], "cstr",[])
+print("GetCommandLineA -> 字符数 " + to_str(len(cl)))
+print("  前 40 字符: " + strcut(cl, 0, 40))
+
+# 2) 长中文串当参数：GetFileAttributesW 应返回 -1（文件不存在），且不能踩坏栈
+var i = 0
+var acc = 0
+var marks = "abcdefgh"
+while i < 20 {
+    var rc = ffi_call("C:/Windows/System32/kernel32.dll", "GetFileAttributesW",[longstr + to_str(i)], "int",["str"])
+    set acc = acc + rc
+    print("第 " + to_str(i) + " 轮 rc=" + to_str(rc) + " marks=" + marks)
+    set i = i + 1
+}
+print("acc 期望 -20 = " + to_str(acc))
+print("end")

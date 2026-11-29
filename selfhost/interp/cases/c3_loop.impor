@@ -1,0 +1,9 @@
+var total = 0
+for i in range(10)
+    if i == 3
+        continue
+    if i == 8
+        break
+    for j in range(3)
+        total = total + i * j
+print("total", total)

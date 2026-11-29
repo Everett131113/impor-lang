@@ -621,7 +621,10 @@ def _native_run(fname, src, ast, script_args, cc_choice, opt, verbose=False):
         exe = _native_product(fname, src, ast, opt, "full", cc_choice, verbose)
     if exe is None:
         return None
-    workdir = os.path.dirname(os.path.abspath(fname)) or None
+    # 5.13.0：原生产物的工作目录必须与解释器一致（进程 cwd），
+    # 否则同一个脚本 `impor run` 在原生/解释器两条路上读到的相对路径不一样，
+    # 表现为「解释器能跑、原生报 fileread 打不开文件」。
+    workdir = os.getcwd() or None
     try:
         r = subprocess.run([exe] + list(script_args), cwd=workdir)
     except Exception as e:
@@ -4127,12 +4130,17 @@ def cmd_native(args):
 
     out = None
     fname = None
+    elf_mode = False
     i = 0
     while i < len(args):
         a = args[i]
         if a in ("-o", "--out") and i + 1 < len(args):
             out = args[i + 1]
             i += 2
+            continue
+        if a in ("--elf", "--linux"):
+            elf_mode = True
+            i += 1
             continue
         if a in ("-h", "--help"):
             print(__doc__)
@@ -4148,12 +4156,15 @@ def cmd_native(args):
         _err("impor: 文件不存在: %s" % fname)
         return EXIT_USAGE
 
-    from .native64 import build_exe_from_source
+    from .native64 import build_exe_from_source, build_elf_from_source
     source = None
     try:
         with open(fname, encoding="utf-8") as f:
             source = f.read()
-        data = build_exe_from_source(source, os.path.basename(fname))
+        if elf_mode:
+            data = build_elf_from_source(source, os.path.basename(fname))
+        else:
+            data = build_exe_from_source(source, os.path.basename(fname))
     except ImporException as e:
         _err(_render_exc(e, source.splitlines() if source else None))
         return EXIT_RUNTIME
@@ -4162,6 +4173,10 @@ def cmd_native(args):
         return EXIT_SYNTAX
 
     if action == "run":
+        if elf_mode:
+            _err("ELF64 是 Linux 可执行文件，无法在当前 Windows 上运行；"
+                 "请拷贝到 x86-64 Linux 执行。")
+            return EXIT_USAGE
         d = tempfile.mkdtemp(prefix="impornative_")
         exe = os.path.join(d, "t.exe")
         try:
@@ -4172,10 +4187,12 @@ def cmd_native(args):
         finally:
             shutil.rmtree(d, ignore_errors=True)
 
-    out = out or (os.path.splitext(fname)[0] + ".exe")
+    default_ext = ".elf" if elf_mode else ".exe"
+    out = out or (os.path.splitext(fname)[0] + default_ext)
     with open(out, "wb") as f:
         f.write(data)
-    print("已生成原生可执行文件: %s（%d 字节，零外部工具链）" % (out, len(data)))
+    kind = "ELF64（Linux）" if elf_mode else "原生可执行文件"
+    print("已生成%s: %s（%d 字节，零外部工具链）" % (kind, out, len(data)))
     return EXIT_OK
 
 

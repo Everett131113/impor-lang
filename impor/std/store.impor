@@ -1,0 +1,118 @@
+// std/store.impor — 薄表存储：JSON 文件-backed 的记录 CRUD（不引数据库驱动）
+//
+// 用法：
+//   import std.store as store
+//   var db = store.open("C:\\TempShots\\notes.json")
+//   var id = store.insert(db, {"title": "买牛奶", "done": false})
+//   store.update(db, id, {"done": true})
+//   var rows = store.all(db)
+//   store.save(db)
+//
+// 记录主键是字符串 id；文件结构 {"next_id": 1, "rows": {"1": {...}}}。
+// 这是玩具级本地表，不是并发安全的数据库；多写者需在上层加锁。
+
+import std.fs as fs
+import std.json as json
+
+def _load(path) {
+    var data = { "next_id": 1, "rows": { } }
+    if fs.exists(path) {
+        try {
+            var loaded = fs.read_json(path)
+            if loaded != nil {
+                set data = loaded
+                if json.get(data, "rows", nil) == nil {
+                    data["rows"] = { }
+                }
+                if json.get(data, "next_id", 0) == 0 {
+                    data["next_id"] = 1
+                }
+            }
+        } catch e {
+            // 文件损坏就从空表起，不把进程带走
+        }
+    }
+    return { "path": path, "data": data }
+}
+
+export def open(path) {
+    return _load(path)
+}
+
+export def all(db) {
+    var rows = db["data"]["rows"]
+    var out = []
+    for id in rows {
+        var row = rows[id]
+        row["id"] = id
+        arrappend(out, row)
+    }
+    return out
+}
+
+export def get(db, id) {
+    var rows = db["data"]["rows"]
+    var key = to_str(id)
+    if json.has(rows, key) {
+        var row = rows[key]
+        row["id"] = key
+        return row
+    }
+    return nil
+}
+
+export def find(db, field, value) {
+    var out = []
+    for row in all(db) {
+        if to_str(json.get(row, field, "")) == to_str(value) {
+            arrappend(out, row)
+        }
+    }
+    return out
+}
+
+export def insert(db, record) {
+    var data = db["data"]
+    var rows = data["rows"]
+    var id = to_str(data["next_id"])
+    var row = { }
+    for k in record {
+        row[k] = record[k]
+    }
+    row["id"] = id
+    rows[id] = row
+    data["rows"] = rows
+    set data["next_id"] = int(data["next_id"]) + 1
+    return id
+}
+
+export def update(db, id, patch) {
+    var rows = db["data"]["rows"]
+    var key = to_str(id)
+    if !json.has(rows, key) {
+        return nil
+    }
+    var row = rows[key]
+    for k in patch {
+        row[k] = patch[k]
+    }
+    row["id"] = key
+    rows[key] = row
+    return row
+}
+
+export def delete(db, id) {
+    var rows = db["data"]["rows"]
+    var key = to_str(id)
+    if json.has(rows, key) {
+        rows[key] = nil
+        db["data"]["rows"] = rows
+        return true
+    }
+    return false
+}
+
+export def save(db) {
+    fs.write_json(db["path"], db["data"])
+    return true
+}

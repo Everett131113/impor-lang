@@ -8,6 +8,335 @@ Impor (I++) 的版本变更记录。每条只列**用户可感知的变化**；�
 
 ## [未发布]
 
+### 5.13.0：后端能长期跑了，前端能读回 DOM 了——四件架构债一次清
+
+上一版之后我给出的结论是「后端只能算内测级、前端只是通路证明」。用户把四步原样贴回来并要求
+「不管你用多少个 .impor，功能必须实现，只能用 .impor」。所以这一版不加新的语法糖、不碰 C 源，
+四件事全部落在纯 `.impor` 里。
+
+**① 二进制 + keep-alive + 并发合成一套：`std/httpdbin`（新增）**
+- 不改 `std/httpd`（它绑死 `bindings/socket` 的 cstr send 与阻塞 accept），新模块复用它的公开构造器
+  （`text/html/json_resp/header/router/route/mount`），只把传输层换成 `std.netbin`。
+- 真正的坑：`ioctlsocket(FIONBIO)`、手工拼 `fd_set` 的 `select`、`WSAPoll` 在本机全部不可靠；
+  最终落点是 `WSAEventSelect` + `CreateEventW` + `WaitForSingleObject(h,0)`（winsock 会顺手把 socket 切非阻塞）。
+- FFI 的 int 返回是**无符号**的，`-1` 变成 `4294967295`，于是 `n < 0` 永假 —— 新增 `netbin.sgn()` 统一折算。
+- 性能真凶是 `mem.put_text` 逐字节 memset（每次 FFI ≈1ms，150 字符响应头要 141ms）；
+  改用 `send(fd, cstr, len)` 让 C 侧一次编码 UTF-8，一句响应降到 **0–16ms**；`arm()` 里补 `TCP_NODELAY`，
+  否则 keep-alive 上单次 send 会被拖到 ~330ms。
+- 实测（`apps/impor_httpbin`，端口 18101）：`/healthz` 200、`/shot.png` **20,798B sha 与 5.12 全同**、
+  `/bytes` 256B 全通、同 socket 连发 3 次 keep-alive 通过、**8 条并发连接全部 200**。
+- 新写纯 `.impor` 端到端自测 `apps/impor_httpbin/selftest.impor`：**14/14 PASS**。
+
+**② 薄中间件（同模块内，应用只写路由）**
+- `middleware({cors, origin, limit_rps, logfile, stopfile, server})` 声明一次。
+- 日志 `note()` 打屏 + 落盘；限流按秒分桶，超限 **429 + `Retry-After: 1`** 并立刻释放槽位。
+- CORS 五个头补到所有响应，`OPTIONS` 预检不进路由直接 **204**。
+- 错误兜底两级：分发内 try → 500 JSON；主循环对槽位再包一层 try → 记 `errors` 并关槽位，**进程不倒**。
+- 优雅停机：主循环每 200ms 看 `stopfile`，当前响应写完才退。
+- `stats()` 扩到 `served/errors/active/slots/closed/rejected/uptime_ms/rps`，响应头带 `X-Request-No`。
+- 实测：`limit_rps:3` 连打 7 次得 `200,200,200,429,429,429,429`，过一秒恢复；`/debug/boom` → 500 后 `/healthz` 仍 200。
+
+**③ 进程守护：`apps/impor_supervise/supervisor.impor`（纯 .impor）**
+- FFI 读不回内存，拿不到 `CreateProcessW` 的 pid/句柄；改成 `thread_spawn` 里阻塞跑 `system("python -u Impor.py run <app>")`，
+  用 `thread_alive` 判死活。
+- `GET /healthz` 探活，连续 6 次失败判卡死；重启退避 1s 起翻倍到 15s，20 次封顶；硬杀只匹配自己的 `server.impor` 命令行。
+- 停机信号给子进程写 stopfile，等 10s 未退再硬杀。
+- 实测：杀掉两个子进程 pid 后 **6 秒内自动拉回并恢复 200**；写守护 stopfile 后依次打印
+  「检测到 stopfile → httpdbin 已停机（共处理 8 个请求）→ 子进程退出（退出码 0）→ 守护退出」，端口释放、无残留进程。
+
+**④ 前端补上「能读 DOM + 能跑事件循环」：`std/browser`（新增）**
+- 宿主协议不变（一行 = 一段 `ExecuteScriptAsync`，返回值丢掉）。往页面注入一个 IIFE 代理 `window.__imp`：
+  `evalQ(id, code)` 求值后 `postMessage({k:'ret',id,v})`；Impor 侧带自增 id 轮询，收到同 id 即返回。
+- `read_text/read_attr/read_html/read_value/count` 全部走这条回路；`every(sel, ms)` 是**页面侧**定时器
+  （setInterval 盯文本变化，变了推 change 事件）；`tick/dispatch` 是 **Impor 侧**事件循环（按 sel 分发到处理函数）。
+- 实测（`apps/impor_browser_dom`）：读标题、读 `data-n`、数 `li.item`、读 innerHTML、页内计数器变化 `0→1→2→3`、
+  click 分发到处理函数 —— **6/6 PASS**，截图见 `apps/impor_browser_dom/_shot.png`。
+- 踩坑记录：这个语言的字符串拼接**不能跨行加 `+`**（`"A"` 换行 `+ "B"` 会把后段当独立表达式丢掉，
+  表现为宿主起来了但 `--pipe` 没传进去、永远连不上）；注入代理必须等页面导航完成（`connect()` 里反复注入 + 等 ack）。
+
+**其他**
+- `impor/cli.py` 修正：原生产物的工作目录从「脚本目录」改成「进程 cwd」，与解释器模式一致（相对路径不再因运行方式不同而找不到文件）。
+- 新增文档：`docs/std-httpdbin.md`、`docs/std-browser.md`、`docs/rfc/0015-httpdbin-browser.md`。
+- 版本号常量：`std/httpdbin.impor` 内 `__VER = "5.13.0"`（模块内读不到 VERSION）。
+- 破坏性变更：无（全部为新增模块/函数）。
+
+### 5.12.0：「一定要实现」——二进制真发出去了，TLS 真过了 nginx，WASM 真改了 DOM
+
+5.11.0 交付了 `std.bytes`（编码层）与 `std.ui`（JS 下发），但图片/二进制仍然发不出去、WASM 仍然进不来。
+用户否决了这个降级结论（「不管你创建多少个 .impor，你一定要实现这些功能」），因此本版换成另一条路：
+**源码仍然只用 `.impor`，但允许用 FFI 直接调系统 DLL**，把能力真正落地。
+
+**① 真二进制：`std.mem` + `std.netbin`（新增，19 个导出）**
+- `std.mem`：`VirtualAlloc` 申请内存、`memset(addr, b, 1)` 逐字节写任意 0..255、`save_buf/save_ints` 把内存原样落盘。
+- `std.netbin`：winsock `send(fd, 地址, 长度, 0)` 发送，绕开 `cstr` 的 NUL 截断；`send_file` 直接发文件原始字节。
+- 实测（`apps/impor_binhttp`，端口 18100）：PNG **20,798 字节 sha256 与源文件全同**；
+  `/bytes.bin` 送 `0x00..0xFF` 共 256 字节，NUL 与 `0xFC..0xFF` 全部完好。
+- 关键结论（推翻旧假设）：`InterlockedExchange` 在本机 kernel32 **无导出**，改用 `msvcrt.memset` 逐字节写；
+  `VirtualAlloc` 返回低地址小整数，所以「地址」能当普通整数在 Impor 里传递；
+  FFI **只能写内存、不能读内存成整数**，故请求内容只能 `recv` → `WriteFile` 落盘 → `fileread` 解析（已写进文档）。
+
+**② TLS 交给 nginx，并做了真机实测**
+- 新增 `apps/impor_binhttp/deploy/`（`make-cert.ps1` 自签证书 + `nginx.conf.template`），
+  `docs/部署-nginx-TLS.md` 重写为可照做的步骤与实测记录。
+- 实测：nginx 1.26.2 + 自签 RSA2048，`https://127.0.0.1:8443/shot.png` 收到 20,798B **sha 与源文件一致**；
+  `/bytes.bin` 经 TLS 仍为 256B 全通；nginx access.log 对得上。
+- 边界定死：**Impor = 业务与字节，nginx = 传输安全**；纯 Impor 不手写 TLS 握手。
+
+**③ WASM 导出 + 最小 DOM 绑定（真跑起来）**
+- 新示例 `apps/impor_wasm_dom`：`emit.impor` 按 WASM 规范**自己拼字节**，生成带 import 节的 `dom.wasm`（139 字节），
+  唯一导入 `env.dom_text(i32 ptr, i32 len)`，导出 `memory` 与 `run`；胶水 `glue.js` 与页面也由 `.impor` 生成。
+- 三重验收：Node 校验结构（exports=memory+run，imports=env.dom_text）→ Node 实跑拿到文本与 `run()` 返回 1 →
+  WebView2 打开页面截图，DOM 文本确由 WASM 写入（`_shot.png`）。
+- 这同时补上了 `impor wasm` 的最大缺口（**import 节的真实字节样本**），后续搬进编译器不必再猜。
+
+**其他**
+- `.impor/ffi_allow.json` 登记 `msvcrt/ws2_32/kernel32/user32/gdi32/shell32/advapi32/ucrtbase/ntdll`（模块内库名走绝对路径）。
+- 新增文档：`docs/std-mem-netbin.md`、`docs/wasm-dom.md`、`docs/rfc/0014-binary-netbin-wasmdom.md`。
+- 破坏性变更：无（全部为新增 API；`use std` 行为不变，`std.mem`/`std.netbin` 需显式 import）。
+
+### 5.11.0：字节与 DOM 都归到纯 .impor——`std.bytes` + `std.ui`，一行 Python/C/JS 都没动
+
+自举进行中，本轮硬约束是「只能用 .impor」。原先「加真 bytes 类型」和「给 WASM 补 DOM 导入节」
+两条路都要改编译器/运行时/绑定，因此改为两个纯 Impor 模块落地，能力边界写进文档、不含糊。
+
+**新增 `std.bytes`（字节编码层）**
+- 表示法：字节串 = 码点 0..255 的字符组成的字符串（一个字符就是一个字节，`len()` 就是字节数）。
+- 提供：真 UTF-8 编解码（`from_text/to_text`，非法序列替换 U+FFFD 不抛异常）、`to_hex/from_hex`、
+  `to_base64/from_base64`（复用 `std.encoding`）、`data_uri`（小图/图标内联进 HTML）、
+  `len_of/get/slice/concat/reverse`、`has_nul/is_text_safe`。
+- 边界：不能把字节直接交给 `std.socket.send`（`cstr` 在 NUL 处截断），不能 `fileread` PNG 当字节；
+  真二进制上线仍待绑定层支持 bytes 类型，大文件走 nginx 静态目录。
+
+**新增 `std.ui`（DOM 驱动层，走既有命名管道）**
+- WebView2 宿主把管道里每一行直接 `ExecuteScriptAsync`，所以 Impor 拼 JS 就能操作 DOM，页面零专用 JS。
+- 提供：`connect/valid/close`、`text/html/attr/add_class/remove_class/css/remove/append_text`、
+  `eval_js`、`on/poll_event`（事件以 `{k:"ev",sel,ev}` 回传）。
+- 边界：只写不读（`ExecuteScriptAsync` 无返回值），要取值让页面 `postMessage` 回来。
+
+**新示例 `apps/impor_ui`（真开窗跑过）**
+- `demo.impor` 起宿主 → 连管道 → 4 条写 DOM 命令 → 装 click 监听 → 注入点击 → 收到事件 → 截图退出。
+- 截图证据 `apps/impor_ui/_shot.png`（28,588B，888×576 窗口内可见标题已被 Impor 改写、
+  日志区出现「收到页面 click 事件，sel=#btn」）。
+
+**踩出来的四个坑（已修在 .impor 侧，写进文档）**
+- 连上就写会永久阻塞（宿主建窗口/加载页面期间读循环未起）→ `connect` 等宿主先吐第一行。
+- 反复短超时重连会把单实例服务端占满、自我锁死 → 只调一次 `ipc.open`，超时 6000ms。
+- ffi 失败返回 `-1` 会变成 `4294967295`，`c <= 0` 判不出来 → `ui.valid()` 按 1..4096 判；
+  `ipc.poll` 同样的值会把 `k < n` 变成死循环，需先夹。
+- 宿主截图路径不能含中文（ASCII 才行）；`sleep()` 单位是秒不是毫秒。
+
+**文档**
+- `docs/rfc/0013-std-bytes-and-ui.md`（本次 API 基线登记依据）
+- `docs/std-bytes.md`（API 表 + 已验证向量 + 三条边界）
+- `docs/wasm-dom-plan.md`（WASM DOM 缺什么：导入节、JS 胶水、内存契约；为何留到自举后）
+- `apps/impor_ui/README.md`（跑法 + 8 个坑对照表）
+- `docs/部署-nginx-TLS.md`（TLS 交给 nginx 的完整配置与 10 条上线检查）
+
+**验收（实测）**
+- `tests/probes/bytes_selftest.impor` 29/29（含 RFC 4648 base64 向量、UTF-8 已知向量、截断序列容错）
+- `apps/impor_ui/demo.impor` 跑通并出截图；事件往返成功
+- `verify_claims.py` 22/22（`api_frozen` 通过；API 基线刷新为 55 关键字 / 141 内建 / 45 模块 / 30 错误码）
+
+### 5.10.0（续）：native64 纯机器码编译器跑通完整自举——编译自身、世代字节一致
+
+让 native64（零工具链直接出 PE 机器码的后端）能完整编译 `bootstrap/imporc.impor`（2800 行），
+得到的纯机器码 `imporc_native.exe` 运行时不再需要 CPython，且能正确编译自身。语言表面零变化，
+全部是实现层修复，不新增关键字、不新增语法糖。
+
+**四个根因修复（均为实测定位）**
+- **GC 比较口径**：`find_block` 段上界/LOS 上界把有符号 `jge` 改为无符号 `jae`，
+  寄存器残留的 `-1` 不再绕过边界检查读到非规范地址，消除 0xC0000005 崩溃。
+- **静态字符串码点表永久化**：静态串在 `.rdata`、不是 GC 堆块，其码点表此前被 GC 误回收导致
+  悬空指针；建表前用 `find_block` 分流，堆串走 `gc_alloc`、静态串走 `VirtualAlloc` 永久块。
+- **内存布局扩大**：`GC_MAX_SEGS` 256→512、`G_LOS_SLOTS` 1024→4096、标记栈 1MiB→4MiB，
+  给保守 GC 的浮垃圾留峰值空间，消除「堆段上限」OOM。
+- **指令前缀顺序**：`store_word16` 把 legacy 前缀 `66` 移到 REX 之前，修正 REX 被 CPU 忽略、
+  R11 被误读成 RBX 的写访问崩溃。
+
+**性能：从 O(n²) 到可在 30 秒内自举**
+- `mi_line_at` 改为单调缓存（缓存已扫描位置与行号），摊还 O(1)，自举耗时从「280 秒跑不完」
+  降到约 28 秒；`system` 内建改用 `cmd.exe /S /c` 并整体加引号，修正含引号命令被 cmd 误剥引号。
+
+**验收（实测，非推断）**
+- 纯机器码 `imporc_native.exe` 编译自身 → out2.exe，退出码 0；第二代 gen2.exe 与第一代
+  out2.exe 字节大小完全一致（723800），两者编译同一脚本的产物也逐字节一致（383143）。
+- 自举产物编译 hello.impor 并运行，输出与预期完全一致。
+- 已知边界：当前链路最后一步仍由 `cc64.bat` 调 gcc 出机器码，「零外部工具链直接出机器码」
+  属 RFC 0012 后续 T2/T3 目标，本次不混入。
+
+
+### 5.10.0：Impor 能当服务器了——socket 绑定 + 纯 Impor 的 std/httpd + 真消息通道
+
+回答的是「这个语言能不能做前后端」。后端这次补上了唯一缺的那道门（网络监听），
+前端把 WebView2 从「写文件 + 200ms 轮询」换成命名管道。语言表面零变化——不新增关键字、
+不新增语法糖、无同义写法；新增能力全部走「C 绑定 + std 模块 + 后端修复」。
+
+**后端：`bindings/socket` + `std/httpd`（纯 .impor 的 HTTP/1.1）**
+- 新增 `bindings/socket/impor_bind_socket.c`（约 500 行，Winsock2）：把句柄压成 1..64 的小整数，
+  收发的字节按 UTF-8 文本返回，Impor 侧只看到 `int`/`cstr`。导出 16 个函数：
+  `init/listen/port/accept/wait/recv/last_len/closed/send/close/close_server/nodelay/peer/`
+  `last_error/count/bytelen`。
+- 三个实现细节：监听口非阻塞 + `select` 做 accept 超时（超时返 0 不算错）、**accept 出来的
+  连接显式设回阻塞**（否则 `recv` 空转）、每连接带 8 字节 carry 做 UTF-8 跨块凑字
+  （「中文请求体测试」被切成 1+4+剩余字节仍完整还原）。
+- `impor/std/socket.impor` 只做绑定包装 + DLL 自动发现（刻意不做 `fileexists` 预检：
+  它按进程 cwd 解析、`ffi_open` 按脚本目录解析，两者不一致会「检查通过了却 E1099」），
+  改为在 `try/catch` 里依次试四个候选路径，首个成功即用。
+- `impor/std/httpd.impor`（约 700 行，**协议全在 Impor 里**）：HTTP/1.0/1.1 明文、
+  keep-alive、`/users/:id` 路径参数、query/body/form 解析（percent-decode 按 UTF-8 首字节
+  做 2/3/4 字节拼接，中文不乱码）、`/static/` 挂载防 `../` 穿越、405 + `Allow`、
+  异常兜 500、8 并发 worker 池（`std.thread` 的 `spawn`）。
+  `Content-Length` 用绑定的 `bytelen` 按**字节**算，HEAD 不发 body 但有长度。
+- 示例服务 `apps/impor_httpd/`（`server.impor` + `public/` + `verify.py`），26 项端到端验收
+  **26/26 通过**：中文、字节长度、`/users/:id`、POST 体、form（中文与 `+` 还原空格）、
+  HEAD、404、405、静态 + MIME、`../` 403、500 兜底、302、keep-alive 单连接连发 3 个、
+  8 并发全 200、`/health` 计数递增。
+
+**前端：WebView2 换成命名管道（能做「自制 Electron」了）**
+- 新增 `bindings/ipc/impor_bind_ipc.c`（约 350 行）+ `impor/std/ipc.impor`：行协议、UTF-8、
+  `\n` 分隔并容忍 `\r\n`；`open` 自动补 `\\.\pipe\` 前缀，`ERROR_PIPE_BUSY` 时
+  `WaitNamedPipe` + 20ms 重试到超时。
+- **踩到的致命坑**：同一个同步句柄上「后台线程阻塞 ReadFile + WriteFile」会互相排队，
+  写一个 `"hello"` 就永久卡死（CPU 0、进程挂在 `WriteFile`）。改成不开读线程，
+  用 `PeekNamedPipe` 查就绪字节、只读已就绪部分，`poll` 用 1ms `Sleep` 循环。
+- `bindings/webview2/impor_webview_host.cs` 重写：新增 `--pipe <名字>`，
+  `NamedPipeServerStream` 后台读行；页面 → Impor 走 `WebMessageReceived` 立即送达，
+  Impor → 页面用 30ms 取件定时器喂 `ExecuteScriptAsync`（不在后台线程直接碰控件）；
+  `--bus-in/--bus-out` 文件总线完整保留作兼容；断连后 150ms 重建实例等重连。
+- `bindings/webview2/selftest.py` 无人值守验收 **7/7 通过**：连上管道、收到 `#log`、
+  收到页面 `postMessage`（合法 JSON）、Impor 写入 JS 成功、无 JS 执行错误、截图落盘
+  （截图里能看到 `[Impor] selftest ping`，证明注入的 JS 真执行了）。
+
+**native64：修掉 ffi 帧里的栈错位（5.8 那次 `ShellExecuteW` 0xC0000005 的根因）**
+- 现象先说清：5.8 记录「AOT 调 `ShellExecuteW` 偶发 0xC0000005」，本轮在 5.10.0 的旧代码上
+  也没能复现（3 个 native 探针都正常返回 42），于是回头查帧布局，找到了确定性的错位。
+- 根因：`_work_size` 把 `call_area` 排在 ffi 区**前面**（因此调用区被顶到 `rsp` 之上），
+  而 `_emit_ffi_call` 又用 `rsp + call_area + GAP` 当参数暂存区起点 —— 两者互相矛盾，
+  `tmp/wbuf` 实际落在 slot/strbuf 那片内存上。短字符串只写几十字节，坏得不明显；
+  一旦 `MultiByteToWideChar` 写满 520 字节宽字符缓冲，就会盖掉还在用的变量槽。
+- 修法：**调用区排到帧最底部紧贴 `rsp`**（Win64 的第 5+ 个参数与 shadow space 都在 `rsp+`），
+  ffi 区与系统区一律改成 `rbp` 相对寻址、块内自下而上编号。帧布局与编号规则写进
+  `docs/native64-ffi.md`。
+- 顺手补上 `str/cstr` 返回值：以前直接把 `RAX` 当字符串指针用（`GetCommandLineA` 只打印
+  一个引号）。现在 wide 的先 `WideCharToMultiByte(CP_UTF8, …, 1024)` 转回 UTF-8 再
+  `__rt_str_new`，非 wide 的直接拷。`GetCommandLineA` 现在能打印出完整命令行。
+- 验证：新增探针 `tests/probes/native_ffi_layout.impor`（循环内调用 + 变量读回）与
+  `tests/probes/native_ffi_wide.impor`（243 字长中文串 + 宽字符返回值），均正常退出；
+  `native_ffi_win32` 示例（Beep/Sleep/lstrlenA/VirtualAlloc/MessageBoxA）实测无回归。
+
+**工程**
+- `bindings/socket/build.bat`、`bindings/ipc/build.bat` 一键重建（纯 ASCII + CRLF，缺 gcc 时给人话
+  提示）；两处 `README.md` 写清导出表、行协议、踩坑与验收命令；`apps/impor_httpd/README.md`
+  写明 API 与「明确不支持」（无 TLS、无 chunked、无管道化、不发 Date 头）。
+- 修复 socket 绑定 `inet_ntop` 的隐式声明警告（`_WIN32_WINNT 0x0600`），`-Wall` 重新零警告。
+
+**边界（照实写）**
+- 传输按 UTF-8 文本，Impor 字符串装不下 NUL —— 二进制响应（图片/压缩包）发不出去，
+  要发得先把绑定扩成 bytes 类型，本版没做。
+- 单进程 8 个监听 / 64 条连接，够小服务；没有 TLS、没有 chunked、没有 HTTP 管道化。
+- `int` 返回值按 `RAX` 全 64 位读，Win32 的 32 位返回值走 `EAX`（高 32 位清零），
+  所以 `INVALID_FILE_ATTRIBUTES` 这类「-1」会打印成 `4294967295`。
+- `test_native64` 仍有 1 个历史 float 用例（`test_float_mixed_and_loop`，与 ffi 无关）为红，
+  与本次改动无关。
+
+### 5.9.0：向独立化迈出第一步——native64 字典与自举闭环验证
+
+这一版服务于 RFC 0012「实现独立化」的 T1 阶段，语言表面零变化——不新增关键字、不新增语法糖、
+无同义写法，全部是实现层改造。目标是让零外部工具链的 native64 纯机器码后端补上编译器自举最依赖的
+数据结构，并验证 Impor 自己写的编译器已经能脱离 CPython 运行。
+
+**native64 后端补齐字典（dict）**
+- 开放寻址哈希表 + 线性探测，容量恒为 2 的幂（哈希取模用 `and cap-1`，避免除法）；
+  负载因子 50%（`count*2 >= cap`）触发翻倍 rehash。
+- 键支持字符串（FNV-1a）与整数/指针（splitmix64 finalizer）；支持字面量构造、存取、更新、
+  `len`、键存在判断，扩容后旧键零丢失。
+- 运行时 `heap_rt` 新增 8 个字典例程并接入 mark-sweep GC；发射层 `native64` 补齐 DICT/INDEX/SETINDEX
+  分发、类型推断与 print 兜底。
+
+**修复 x64 指令编码器 imul_rr 的 REX 前缀 R/B 位颠倒**
+- 当乘法操作数含高编号寄存器（R8–R15）时，硬件会把目标与源误解析（如 `imul rcx,r11` 被编成
+  `imul r9,rbx`），这是字典扩容 rehash 串键/丢键的真正根因，也影响所有高编号寄存器乘法。
+- 修正后 native64 30 键扩容实测无重复、无缺失；该编码修复对其他后端路径无副作用。
+
+**自举闭环验证（gcc）**
+- 利用本机 64 位 MinGW64 gcc，`bootstrap/selfhost_check.py` 跑通 4 步：Impor 写的编译器产出 C，
+  gcc 编出 64 位自举编译器，再编译种子得到的两代产物逐字节一致，证明 Impor 写的编译器能脱离
+  CPython 运行（当前仍需 gcc 出机器码；零工具链完全自举是后续 T2/T3 工程）。
+
+**验证**
+- `test_native64` 59 用例全绿（含 4 个新字典用例）；`test_native_gc/test_ssa/test_optc/test_ir/
+  test_elf64/test_vm` 共 66 个核心后端用例全绿。
+
+### 5.8.0：给 Impor 补上「原生软件」的两条腿（Win32 直调 / 系统能力绑定 / WebView2 窗口）
+
+上一版把 Native64 磨成了完整原生后端，这一版回答另一个问题：**Impor 能做出什么样的原生软件**。
+按性价比分 S / A 两档落地，语言表面依然零变化——不新增关键字、不新增语法糖。
+
+**S 档：native64 支持编译期常量 `ffi_call`（Win32 直调，零外部工具链）**
+- 库名 / 函数名 / 返回类型 / 参数类型表在编译期确定的 `ffi_call`，会被直接烘焙进 PE 导入表，
+  用 Win64 ABI 发射调用；运行时不再 `LoadLibrary`，产物仍是单文件 exe。
+- 类型表支持 `int/bool/i32/float/str/cstr/ptr/addr/void`，最多 8 个参数（第 5 个起按 ABI 落栈）；
+  函数名以 `A` 结尾自动改调 `W` 版并把字符串参数转 UTF-16；参数值可以是变量。
+- 新增 `examples/native_ffi_win32/`：Beep、Sleep+GetTickCount64、`lstrlenA("中文测试")`、
+  VirtualAlloc、6 参数 MultiByteToWideChar、8 参数 WideCharToMultiByte、浮点 `lround`、
+  MessageBoxA 中文弹窗，编译成 14848 字节 exe 后逐项实测通过。
+- 修正类型推断：`ffi_call` 的结果原本被推断成 unknown，导致 `print` 走错分支输出为空。
+
+**A 档一：`bindings/native/impor_native.dll`（薄 C 绑定层，70 行 Impor 代码就能用）**
+- 14 个导出：文件打开/保存对话框、剪贴板读写、全屏截图(BMP)、串口打开/读写/关闭、
+  托盘气泡通知、文件追加、按偏移增量读、读取并直接输出（给 AOT 用）。
+- 用随包 tcc 编译（`-shared -rdynamic`），自包含 Win32 声明，不依赖 windows.h；
+  comdlg32/shell32 的导入库是本目录手写的 `.def`。
+- 中文路径/中文内容全程安全；失败统一返回 0，避免 64 位 ABI 下 -1 变成 4294967295。
+
+**A 档二：`bindings/webview2/impor_webview_host.exe`（原生窗口 + HTML 界面）**
+- 用 .NET Framework 自带的 `csc.exe` 编一个 12 KB 的 WinForms 宿主，页面交给系统 WebView2 渲染；
+  Impor 侧只需一次 `ShellExecuteW` 就能拉起窗口。
+- 双向通信走「文件总线」：Impor 往 bus-in 追加一行 JS，宿主 200ms 取走执行；
+  页面 `chrome.webview.postMessage` 的 JSON 追加到 bus-out，Impor 增量读取。
+- 支持 `--shot out.png --shot-delay N`（导航完成后延时截图再自动退出，便于自动化验收）与 `--devtools`。
+- `bindings/webview2/demo/` 里有演示页面与 `demo.impor`：启动窗口 → 打印页面消息 → 注入 JS。
+
+**验证**
+- `test_native64 / test_native_gc / test_elf64 / test_vm / test_ir / test_optc` 共 107 用例
+  （2 skip）全绿；`python Impor.py release-check` 3 项通过。
+- A 档两个产物都逐项实测：对话框/剪贴板/截图/气泡/总线往返、窗口渲染中文、双向总线、截图导出。
+
+**已知限制**
+- `impor_native.dll` 只有 64 位；串口只验证了错误路径（本机无设备）。
+- native 后端对 `ShellExecuteW` 这类「多字符串参数 + 第 5 参数上栈」的 ffi 调用仍有 0xC0000005，
+  A 档二是解释器路线（`impor run`）。
+
+### 5.7.0：Native64 全能力成熟（浮点 / 容器 GC / ELF64 / 调试信息 / 单态化，无语法糖）
+
+把第五个后端 Native64 从 5.6.0 的「标量验证原型」推进到「可交付的完整原生后端」，
+语言表面零变化，不新增关键字、不新增语法糖。
+
+**新增能力（用户可感知）**
+- IEEE-754 浮点：SSE2 算术/比较/转换，自写机器码 `dtoa/atod` 完成 double↔十进制字符串，
+  无 libc；整数/浮点混合运算与浮点 print 全部正确。
+- 栈传参解除 6 参数上限：按 Win64 约定落栈，函数从 rbp 相对偏移读取。
+- 内建映射运行时：`len/int/str/ord/chr/div/range`；`div(a,b)` 整数 floor 整除、
+  `%` 修正为 floor 取模，与解释器语义一致；for-in 迭代器（ITER/ITER_NEXT）。
+- 堆容器与标记-清除 GC：list/str/迭代器，支持索引、赋值、方法调用。
+- ELF64 多目标：同一 IR 产出静态 ET_EXEC（无动态链接器/libc/PLT/GOT），CLI 加 `--elf/--linux`。
+- 运行期调试信息：当前行号全局槽，运行错误打印「运行错误（第 N 行）：消息」；
+  整数除零带行号 trap。
+
+**关键正确性修复（真实程序对拍挖出）**
+- 枚举成员跨函数访问：枚举是编译期常量，改为编译期内联为字面量，不再被当成目标函数
+  帧里未初始化的局部变量。
+- 泛型擦除静态化：按调用点实参类型单态化，特化副本参数/返回类型与调用点一致，
+  解决 int/float/str 混合调用算错。
+- dtoa 栈布局越界、`/` 浮点除法误走整数路径、STORE 目标类型错位、dtoa 覆盖
+  callee-saved 寄存器等缺陷均修复。
+
+**验证**
+- `tests/test_native64.py` 55 用例（含枚举跨函数、泛型单态化对拍），连同
+  `test_native_gc/test_elf64/test_vm/test_ir/test_optc` 共 105 测试全绿。
+- 语义一致性 222 测试全绿（2 skip）；examples 批量对拍可编译程序 19/19 与解释器
+  逐字节一致，0 mismatch、0 崩溃。设计见 `docs/rfc/0010-native64-maturation.md`。
+
 ### 5.6.0：纯自足原生 x64 AOT（自写机器码 + PE32+，零外部工具链）
 
 新增第五个执行后端，也是第一个**直接产出可双击运行原生 exe** 的真 AOT 后端：在三地址 IR

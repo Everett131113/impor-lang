@@ -1,0 +1,25 @@
+class Animal
+    var kind = "animal"
+    def __init__(name)
+        set self.name = name
+    def speak()
+        print("...")
+class Dog(Animal)
+    var kind = "dog"
+    def speak()
+        print("woof")
+        super().speak()
+var d = new Dog("wangcai")
+print(d.name)
+print(d.kind)
+d.speak()
+d.name = "dahuang"
+print(d.name)
+struct Point
+    var x = 0
+    var y = 0
+var p = new Point(3, 4)
+print(p.x)
+print(p.y)
+p.x = 7
+print(p.x)

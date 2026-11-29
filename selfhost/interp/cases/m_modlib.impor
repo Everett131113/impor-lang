@@ -1,0 +1,14 @@
+export addf, TEN, make_pair
+
+var TEN = 10
+var acc = 0
+
+def addf(a, b)
+    set acc = acc + 1
+    return a + b + TEN
+
+def make_pair(x)
+    return [x, TEN]
+
+def hidden(x)
+    return x * 2

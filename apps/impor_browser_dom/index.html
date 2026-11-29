@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Impor × DOM 读回</title>
+<style>
+  body { margin: 0; background: #0f1420; color: #e8eefc; font-family: "Segoe UI", sans-serif; padding: 28px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: #93a3c0; font-size: 12px; margin-bottom: 18px; }
+  .card { background: #151d2e; border: 1px solid #24324a; border-radius: 12px; padding: 16px; max-width: 640px; }
+  .row { display: flex; align-items: center; gap: 10px; margin: 8px 0; font-size: 13px; }
+  .badge { background: #1f2a40; border: 1px solid #2f405c; border-radius: 999px; padding: 2px 10px; color: #facc15; font-size: 12px; }
+  ul { margin: 6px 0 0 18px; padding: 0; color: #cbd5e1; font-size: 13px; }
+  #counter { font-family: Consolas, monospace; color: #86efac; font-size: 22px; }
+  button { background: #2563eb; color: #fff; border: 0; border-radius: 8px; padding: 8px 16px; font-size: 13px; cursor: pointer; }
+  #log { margin-top: 14px; font-family: Consolas, monospace; font-size: 12px; color: #94a3b8; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+  <h1 id="title">这张卡片的标题会被 Impor 读回去</h1>
+  <div class="sub">页面里没有 Impor 专用框架，只有 1 行代理脚本（std/browser.impor 注入）</div>
+  <div class="card">
+    <div class="row"><span>徽章：</span><span id="badge" class="badge" data-n="7">等级 </span></div>
+    <div class="row"><span>列表项：</span>
+      <ul>
+        <li class="item">第一项</li>
+        <li class="item">第二项</li>
+        <li class="item">第三项</li>
+      </ul>
+    </div>
+    <div class="row"><span>页内定时器（JS 自己数）：</span><span id="counter">0</span></div>
+    <div class="row"><button id="btn">点我（事件回传给 Impor）</button></div>
+    <div id="log">[页面] 等待 Impor 第一条指令…</div>
+  </div>
+</body>
+</html>

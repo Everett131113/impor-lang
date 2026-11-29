@@ -1,0 +1,10 @@
+export r, w, acc
+
+var acc = 7
+
+def r()
+    return acc
+
+def w()
+    set acc = 8
+    return acc

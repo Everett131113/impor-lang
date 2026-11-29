@@ -336,5 +336,51 @@ class TestSubprocessParity(unittest.TestCase):
             shutil.rmtree(d, ignore_errors=True)
 
 
+class TestLoopUnroll(unittest.TestCase):
+    """锁定循环完全展开：可证明安全的小计数循环回边消失、语义不变。"""
+
+    # (名称, 源码, 是否应展开)
+    CASES = [
+        ("pos", "var i=0\nvar s=0\nwhile i<5\n s=s+i\n i=i+1\nprint(s)", True),
+        ("pos_le", "var i=0\nvar s=0\nwhile i<=4\n s=s+i\n i=i+1\nprint(s)", True),
+        ("iv_right", "var i=0\nvar s=0\nwhile 5>i\n s=s+i\n i=i+1\nprint(s)", True),
+        # 负向：归纳更新在纯 body 之前，引用的是更新后的值
+        ("neg", "var i=5\nvar s=0\nwhile i>0\n i=i-1\n s=s+i\nprint(s)", True),
+        ("neg_ge", "var i=4\nvar s=0\nwhile i>=0\n i=i-1\n s=s+i\nprint(s)", True),
+        ("final_iv", "var i=0\nwhile i<3\n i=i+1\nprint(i)", True),
+        # 超上限：保留回边
+        ("big", "var i=0\nvar s=0\nwhile i<10\n s=s+i\n i=i+1\nprint(s)", False),
+        # 含 break / 嵌套控制流：不展开
+        ("brk", "var i=0\nvar s=0\nwhile true\n if i>=5\n  break\n s=s+i\n i=i+1\nprint(s)", False),
+        # 浮点归纳：不展开
+        ("flt", "var x=0.0\nwhile x<3.0\n x=x+1.0\nprint(x)", False),
+    ]
+
+    def _interp(self, source, name):
+        from impor.interpreter import Interpreter, parse_source
+        logs = []
+        Interpreter(log_cb=logs.append, filename=name).run(
+            parse_source(source, name))
+        return logs
+
+    def test_unroll_semantics_and_backedge(self):
+        from impor.ir import evaluate
+        from impor.irop import OptStats
+        for name, source, should in self.CASES:
+            module = lower_source(source, name + ".impor")
+            stats = OptStats()
+            module.main.body = __import__(
+                "impor.irop", fromlist=["optimize_body"]
+            ).optimize_body(module.main.body, stats)
+            has_back = any(x.op == "JUMP" for x in module.main.body)
+            self.assertEqual(
+                not has_back, should,
+                "%s 回边状态错误（应展开=%s）" % (name, should))
+            self.assertEqual(stats.unroll, 1 if should else 0)
+            ir_out, _ = evaluate(module)
+            self.assertEqual(ir_out, self._interp(source, name + ".impor"),
+                             "%s 展开后语义不一致" % name)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

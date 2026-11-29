@@ -1,0 +1,7 @@
+var lib = "C:/Users/41482/Desktop/总Impor文件/ImporWorkAI/Impor 5.2.0/bindings/native/impor_native.dll"
+var buf = ffi_alloc(1024)
+var ok = ffi_call(lib, "im_open_file", ["Impor 选择文件", "文本文件 (*.txt)|*.txt|所有文件 (*.*)|*.*", buf, 1024], "int", ["cstr", "cstr", "addr", "int"])
+print("im_open_file 返回 =", ok)
+var ok2 = ffi_call(lib, "im_save_file", ["Impor 保存文件", "文本文件 (*.txt)|*.txt", "untitled.txt", buf, 1024], "int", ["cstr", "cstr", "cstr", "addr", "int"])
+print("im_save_file 返回 =", ok2)
+print("两次对话框都正常关闭")

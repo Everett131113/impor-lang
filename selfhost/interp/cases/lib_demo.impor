@@ -1,0 +1,6 @@
+export LIBV, libadd
+
+var LIBV = 7
+
+def libadd(a, b)
+    return a + b

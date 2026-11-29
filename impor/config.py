@@ -141,6 +141,11 @@ def int_mode_from_config(cfg):
 
 def apply_config(interp, start_dir=None):
     """找到配置则应用到解释器（搜索路径、沙盒、包缓存），返回配置 dict 或 None。"""
+    # 脚本所在目录默认入搜索路径（等同 Python sys.path[0]），便于直接 import 同目录模块。
+    if start_dir and os.path.isdir(start_dir):
+        sd = os.path.normpath(start_dir)
+        if sd not in interp.module_search_paths:
+            interp.module_search_paths.insert(0, sd)
     found = find_config(start_dir)
     cfg = None
     if found is not None:

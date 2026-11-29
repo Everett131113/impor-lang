@@ -1,0 +1,16 @@
+exception AgeError
+def check(n)
+    if n < 0
+        raise AgeError("bad age")
+    return n
+try
+    print(check(-1))
+catch AgeError e
+    print("caught: " + e.msg)
+finally
+    print("done")
+try
+    print(check(5))
+catch err
+    print("any: " + err.msg)
+print("end")

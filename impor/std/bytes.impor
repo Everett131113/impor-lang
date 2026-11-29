@@ -1,0 +1,252 @@
+// std/bytes.impor — 字节缓冲（纯 Impor，v5.11.0）
+//
+// 为什么这么设计：
+//   Impor 的字符串装不下 NUL，也不能直接表示任意二进制。但「0..255 的字符组成的字符串」
+//   本身就是一个天然的字节缓冲 —— 每个字符就是一个字节，len() 就是字节数，
+//   切片/拼接直接复用字符串能力，不需要任何运行时改动、不需要任何 C 绑定。
+//   于是：bytes 在本模块里 = 字节串（每个字符码点 0..255）。
+//
+// 能做什么：
+//   ✔ 正确地把中文/Emoji 编成 UTF-8 字节（不是把码点直接截断成 8 位）
+//   ✔ UTF-8 解码回文本（非法序列替换成 U+FFFD，不抛异常）
+//   ✔ hex / base64 / data URI 互转（图片可以直接内联进 HTML 显示）
+//   ✔ 字节级 len / get / slice / concat / 反转
+//   ✔ 文本安全检查（有没有 NUL、是不是合法 UTF-8）
+//
+// 不能做什么（照实写）：
+//   ✘ 不能把这些字节直接丢给 std/socket 的 send —— 绑定层是 cstr（strlen 截断、UTF-8 重编码），
+//     任意二进制会在第一个 NUL 处被切断。真正的二进制上线要等绑定层扩成 bytes 类型。
+//   ✘ 不能 fileread 一个 PNG 再当字节用 —— fileread 走文本路径，NUL 之后的内容会丢。
+//
+// 所以本模块的正确定位是：**编码层**。要发二进制，现在只有一条稳的路：
+//   小文件内联（data URI / hex 放 JSON 里交给前端自己还原），大文件交给 nginx 的静态目录。
+
+import std.encoding as enc
+
+// ---------- 构造与基本操作 ----------
+
+// 整数数组 -> 字节串（每个元素取低 8 位）
+def from_ints(nums) {
+    var out = ""
+    var i = 0
+    while i < len(nums) {
+        out += chr(int(nums[i]) % 256)
+        set i = i + 1
+    }
+    return out
+}
+
+// 字节串 -> 整数数组
+def to_ints(b) {
+    var out = []
+    var i = 0
+    while i < len(b) {
+        out += [ord(b[i])]
+        set i = i + 1
+    }
+    return out
+}
+
+// 字节数（不是字符数：字节串里一个字符就是一个字节）
+def len_of(b) {
+    return len(b)
+}
+
+// 第 i 个字节（越界返回 -1，不抛异常，方便写扫描循环）
+def get(b, i) {
+    if i < 0 {
+        return - 1
+    }
+    if i >= len(b) {
+        return - 1
+    }
+    return ord(b[i])
+}
+
+// 切片：start 含、end 不含；自动夹到合法区间
+def slice(b, start, end) {
+    var s = int(start)
+    var e = int(end)
+    if s < 0 {
+        set s = 0
+    }
+    if e > len(b) {
+        set e = len(b)
+    }
+    if e <= s {
+        return ""
+    }
+    return strcut(b, s, e)
+}
+
+def concat(a, b) {
+    return a + b
+}
+
+// 反转字节序（小端/大端互转那种场景用）
+def reverse(b) {
+    var out = ""
+    var i = len(b) - 1
+    while i >= 0 {
+        out += b[i]
+        set i = i - 1
+    }
+    return out
+}
+
+// ---------- UTF-8 ----------
+
+// 文本 -> UTF-8 字节串（cp 按标准 1/2/3/4 字节规则编码）
+def utf8_encode(s) {
+    var out = ""
+    var i = 0
+    while i < len(s) {
+        var cp = ord(s[i])
+        if cp < 128 {
+            out += chr(cp)
+        } elif cp < 2048 {
+            out += chr(192 + int(cp / 64))
+            out += chr(128 + cp % 64)
+        } elif cp < 65536 {
+            out += chr(224 + int(cp / 4096))
+            out += chr(128 + int(cp / 64) % 64)
+            out += chr(128 + cp % 64)
+        } else {
+            out += chr(240 + int(cp / 262144))
+            out += chr(128 + int(cp / 4096) % 64)
+            out += chr(128 + int(cp / 64) % 64)
+            out += chr(128 + cp % 64)
+        }
+        set i = i + 1
+    }
+    return out
+}
+
+// UTF-8 字节串 -> 文本；非法序列替换成 U+FFFD，绝不抛异常（网络数据必须容错）
+def utf8_decode(b) {
+    var out = ""
+    var i = 0
+    var n = len(b)
+    while i < n {
+        var b0 = ord(b[i])
+        if b0 < 128 {
+            out += chr(b0)
+            set i = i + 1
+        } elif b0 >= 192 and b0 < 224 {
+            if i + 1 < n and ord(b[i + 1]) >= 128 and ord(b[i + 1]) < 192 {
+                var c2 =(b0 - 192) * 64 +(ord(b[i + 1]) - 128)
+                out += chr(c2)
+                set i = i + 2
+            } else {
+                out += chr(65533)
+                set i = i + 1
+            }
+        } elif b0 >= 224 and b0 < 240 {
+            if i + 2 < n and ord(b[i + 1]) >= 128 and ord(b[i + 1]) < 192 and ord(b[i + 2]) >= 128 and ord(b[i + 2]) < 192 {
+                var c3 =(b0 - 224) * 4096 +(ord(b[i + 1]) - 128) * 64 +(ord(b[i + 2]) - 128)
+                out += chr(c3)
+                set i = i + 3
+            } else {
+                out += chr(65533)
+                set i = i + 1
+            }
+        } elif b0 >= 240 and b0 < 248 {
+            if i + 3 < n and ord(b[i + 1]) >= 128 and ord(b[i + 1]) < 192 and ord(b[i + 2]) >= 128 and ord(b[i + 2]) < 192 and ord(b[i + 3]) >= 128 and ord(b[i + 3]) < 192 {
+                var c4 =(b0 - 240) * 262144 +(ord(b[i + 1]) - 128) * 4096 +(ord(b[i + 2]) - 128) * 64 +(ord(b[i + 3]) - 128)
+                out += chr(c4)
+                set i = i + 4
+            } else {
+                out += chr(65533)
+                set i = i + 1
+            }
+        } else {
+            out += chr(65533)
+            set i = i + 1
+        }
+    }
+    return out
+}
+
+def from_text(s) {
+    return utf8_encode(s)
+}
+
+def to_text(b) {
+    return utf8_decode(b)
+}
+
+// ---------- 检查 ----------
+
+// 是否含 NUL（含 NUL 就不能走 cstr 通道、也不能进 XML/JSON 的裸字符串）
+def has_nul(b) {
+    var i = 0
+    while i < len(b) {
+        if ord(b[i]) == 0 {
+            return true
+        }
+        set i = i + 1
+    }
+    return false
+}
+
+// 能不能安全当文本用：无 NUL + UTF-8 合法（解码后重新编码要逐字节一致）
+def is_text_safe(b) {
+    if has_nul(b) {
+        return false
+    }
+    return utf8_encode(utf8_decode(b)) == b
+}
+
+// ---------- hex / base64 / data URI ----------
+
+def to_hex(b) {
+    return enc.to_hex(b)
+}
+
+def from_hex(h) {
+    return enc.from_hex(h)
+}
+
+def to_base64(b) {
+    return enc.base64_encode(b)
+}
+
+def from_base64(s) {
+    return enc.base64_decode(s)
+}
+
+// 直接把字节内联成 data URI：小图片/图标可以塞进 HTML，不需要任何二进制传输通道
+//   html：<img src='" + data_uri("image/png", png_bytes) + "'>
+def data_uri(ctype, b) {
+    return "data:" + to_str(ctype) + ";base64," + to_base64(b)
+}
+
+// 字节的十六进制摘要（日志/调试用，不是哈希）
+def head_hex(b, max_bytes) {
+    var k = int(max_bytes)
+    if k > len(b) {
+        set k = len(b)
+    }
+    return to_hex(strcut(b, 0, k))
+}
+
+// ---------- 导出表 ----------
+export from_ints
+export to_ints
+export len_of
+export get
+export slice
+export concat
+export reverse
+export utf8_encode
+export utf8_decode
+export from_text
+export to_text
+export has_nul
+export is_text_safe
+export to_hex
+export from_hex
+export to_base64
+export from_base64
+export data_uri
+export head_hex

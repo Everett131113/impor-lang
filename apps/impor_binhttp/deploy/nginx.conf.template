@@ -1,0 +1,42 @@
+# nginx.conf 模板：TLS 由 nginx 负责，Impor 只监听明文回环
+# 把 __NGINX_ROOT__ 换成你的 nginx 目录（正斜杠写法，例如 C:/nginx），
+# 证书路径必须是绝对路径：nginx 会相对 conf/ 再拼一次，写相对路径会变成 conf/conf/xxx。
+
+worker_processes 1;
+error_log logs/error.log info;
+pid logs/nginx.pid;
+
+events { worker_connections 64; }
+
+http {
+    include mime.types;
+    default_type application/octet-stream;
+    access_log logs/access.log;
+
+    # 明文入口只留回环，别对外（Impor 的 netbin 不做 TLS）
+    server {
+        listen 127.0.0.1:8080;
+        server_name localhost;
+        location / { proxy_pass http://127.0.0.1:18100; }
+    }
+
+    # TLS 入口：对外就用这个
+    server {
+        listen 8443 ssl;
+        server_name localhost;
+
+        ssl_certificate     __NGINX_ROOT__/conf/impor.crt;
+        ssl_certificate_key __NGINX_ROOT__/conf/impor.key;
+        ssl_protocols TLSv1.2 TLSv1.3;
+
+        location / {
+            proxy_pass http://127.0.0.1:18100;
+            proxy_http_version 1.1;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header Connection "";
+            proxy_request_buffering off;
+            proxy_buffering off;
+        }
+    }
+}

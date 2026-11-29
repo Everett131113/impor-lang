@@ -1,0 +1,250 @@
+// apps/impor_httpbin/selftest.impor — 纯 .impor 的端到端验收（v5.13.0）
+//
+// 用 std/netbin 当客户端，对着正在运行的 httpdbin 服务打：
+//   ① 二进制（HEAD 校验 Content-Length，GET 校验实际字节数）
+//   ② keep-alive（同一条连接连打三个请求）
+//   ③ 并发（先开 8 条连接、一起发、再一起收）
+//   ④ 中间件（CORS 头、404、500 兜底后进程还活着）
+//
+// 跑之前先启动服务：python Impor.py run apps/impor_httpbin/server.impor
+// 然后：python Impor.py run apps/impor_httpbin/selftest.impor
+
+import std.netbin as nb
+import std.mem as mem
+
+var PORT = 18101
+var DUMP = "apps/impor_httpbin/_live/_st.bin"
+var BUF = mem.alloc(65536)
+
+var PASS = 0
+var FAIL = 0
+
+def ok(name, cond, info) {
+    if cond {
+        set PASS = PASS + 1
+        print("[PASS] " + name + "  " + to_str(info))
+    } else {
+        set FAIL = FAIL + 1
+        print("[FAIL] " + name + "  " + to_str(info))
+    }
+}
+
+// 发一个请求（body 为空表示没有请求体）
+def send_req(sock, method, path, body) {
+    var n = nb.u8len(body)
+    var head = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+    if n > 0 {
+        set head = head + "Content-Type: application/json\r\nContent-Length: " + to_str(n) + "\r\n"
+    }
+    set head = head + "\r\n"
+    var sent = nb.send_text_fast(sock, head + body)
+    if sent <= 0 {
+        return - 1
+    }
+    return sent
+}
+
+// 读一次（把这次的字节数返回；落盘方便后面 fileread）
+def read_once(sock, max) {
+    var n = nb.recv_some(sock, BUF, max)
+    if n > 0 {
+        mem.save_buf(DUMP, BUF, n)
+    }
+    return n
+}
+
+// 读到一个「头部完整 + 主体按 Content-Length 到位」的文本响应，返回整段文本
+// head_only=true 时（HEAD 请求）不主体，只等头
+def read_resp(sock, head_only) {
+    var tot = 0
+    var tries = 0
+    while tries < 400 {
+        var n = read_once(sock, 65535)
+        if n <= 0 {
+            set tries = tries + 1
+        } else {
+            set tries = 0
+            set tot = tot + n
+            var s = ""
+            try {
+                set s = fileread(DUMP)
+            } catch e {
+                return ""
+            }
+            var at = strfind(s, "\n\n")
+            if at >= 0 {
+                if head_only {
+                    return s
+                }
+                var clen = 0
+                var lines = _splitlines(strcut(s, 0, at))
+                var i = 0
+                while i < len(lines) {
+                    var line = lower(lines[i])
+                    if strstart(line, "content-length:") {
+                        set clen = int(trim(strcut(line, 15, len(line))))
+                    }
+                    set i = i + 1
+                }
+                // 注意：s 是字符数，Content-Length 是字节数，中文响应必须按 UTF-8 字节比
+                if nb.u8len(s) >= at + 2 + clen {
+                    return s
+                }
+            }
+        }
+    }
+    return ""
+}
+
+def _splitlines(s) {
+    var out = []
+    var start = 0
+    var i = 0
+    while i < len(s) {
+        if strcut(s, i, i + 1) == "\n" {
+            arrappend(out, strcut(s, start, i))
+            set start = i + 1
+        }
+        set i = i + 1
+    }
+    arrappend(out, strcut(s, start, len(s)))
+    return out
+}
+
+def status_of(resp) {
+    var sp = strfind(resp, " ")
+    if sp < 0 {
+        return 0
+    }
+    var rest = strcut(resp, sp + 1, len(resp))
+    var sp2 = strfind(rest, " ")
+    if sp2 < 0 {
+        return 0
+    }
+    return int(strcut(rest, 0, sp2))
+}
+
+def has_header(resp, name) {
+    return strfind(lower(resp), lower(name) + ":") >= 0
+}
+
+def header_val(resp, name) {
+    var lines = _splitlines(resp)
+    var i = 0
+    while i < len(lines) {
+        var line = lower(lines[i])
+        if strstart(line, lower(name) + ":") {
+            return trim(strcut(lines[i], len(name) + 1, len(lines[i])))
+        }
+        set i = i + 1
+    }
+    return ""
+}
+
+def main() {
+    nb.startup()
+
+    // ① 健康检查
+    var s1 = nb.connect(PORT)
+    ok("connect", s1 > 0, "sock=" + to_str(s1))
+    send_req(s1, "GET", "/healthz", "")
+    var r1 = read_resp(s1, false)
+    ok("/healthz 200", status_of(r1) == 200, r1)
+    ok("/healthz 有 ok 字段", strfind(r1, "\"ok\":true") >= 0, "")
+    ok("CORS 头", has_header(r1, "access-control-allow-origin"), header_val(r1, "access-control-allow-origin"))
+
+    // ② keep-alive：同一条连接上再打两个
+    send_req(s1, "GET", "/admin/stats", "")
+    var r2 = read_resp(s1, false)
+    ok("keep-alive 第2个", status_of(r2) == 200, status_of(r2))
+    send_req(s1, "GET", "/healthz", "")
+    var r3 = read_resp(s1, false)
+    ok("keep-alive 第3个", status_of(r3) == 200, status_of(r3))
+    nb.close_sock(s1)
+
+    // ③ 二进制：HEAD 只回头，能安全当文本读
+    var s2 = nb.connect(PORT)
+    send_req(s2, "HEAD", "/shot.png", "")
+    var rh = read_resp(s2, true)
+    ok("HEAD /shot.png", status_of(rh) == 200, status_of(rh))
+    var clen = header_val(rh, "content-length")
+    ok("PNG Content-Length=20798", clen == "20798", clen)
+    send_req(s2, "HEAD", "/bytes", "")
+    var rb = read_resp(s2, true)
+    ok("bytes Content-Length=256", header_val(rb, "content-length") == "256", header_val(rb, "content-length"))
+    nb.close_sock(s2)
+
+    // ④ 二进制 GET：只数字节，不解析内容（PNG 不是 UTF-8 文本）
+    var s3 = nb.connect(PORT)
+    send_req(s3, "GET", "/shot.png", "")
+    var got = 0
+    var idle = 0
+    while idle < 60 {
+        var n = nb.recv_some(s3, BUF, 65535)
+        if n > 0 {
+            set got = got + n
+            set idle = 0
+        } else {
+            set idle = idle + 1
+            nb.sleep_ms(2)
+        }
+    }
+    // 头 ~200 字节 + 20798 字节主体
+    ok("PNG 实际收到 >=20798", got >= 20798, "收到 " + to_str(got) + " 字节")
+    nb.close_sock(s3)
+
+    // ⑤ 404 / 500 兜底
+    var s4 = nb.connect(PORT)
+    send_req(s4, "GET", "/没有这个路径", "")
+    var r404 = read_resp(s4, false)
+    ok("未知路径 404", status_of(r404) == 404, status_of(r404))
+    send_req(s4, "GET", "/debug/boom", "")
+    var r500 = read_resp(s4, false)
+    ok("处理器抛异常 → 500", status_of(r500) == 500, status_of(r500))
+    send_req(s4, "GET", "/healthz", "")
+    var r4 = read_resp(s4, false)
+    ok("兜底之后服务还活着", status_of(r4) == 200, status_of(r4))
+    nb.close_sock(s4)
+
+    // ⑥ 并发：8 条连接一起打，再一起收
+    var socks = []
+    var i = 0
+    while i < 8 {
+        var sk = nb.connect(PORT)
+        if sk > 0 {
+            arrappend(socks, sk)
+            send_req(sk, "GET", "/healthz", "")
+        }
+        set i = i + 1
+    }
+    var good = 0
+    var j = 0
+    while j < len(socks) {
+        var sl = int(socks[j])
+        // 并发下每条连接只读一段，按是否有 "200 OK" 计数
+        var n = read_once(sl, 4096)
+        if n > 0 {
+            var t = ""
+            try {
+                set t = fileread(DUMP)
+            } catch e {
+                set t = ""
+            }
+            if strfind(t, "200 OK") >= 0 {
+                set good = good + 1
+            }
+        }
+        nb.close_sock(sl)
+        set j = j + 1
+    }
+    ok("8 条并发连接都拿到 200", good == len(socks) and good == 8, to_str(good) + "/8")
+
+    nb.cleanup()
+    print("")
+    print("== 结果：PASS " + to_str(PASS) + " / FAIL " + to_str(FAIL) + " ==")
+    if FAIL > 0 {
+        exit(1)
+    }
+}
+
+main()

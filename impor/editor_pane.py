@@ -25,6 +25,150 @@ from .lexer import HIGHLIGHT_KEYWORDS
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+# 高亮用的词法正则预编译：原来每命中一个数字/标识符/运算符都要 re.match 现查
+# 缓存，8k 行文件一次全量高亮要查上千次。match(text, pos) 直接定位，避免切片。
+_RE_NUMBER = re.compile(r"[0-9][0-9_]*(\.[0-9_]+)?([eE][+-]?[0-9]+)?")
+_RE_IDENT = re.compile(r"[A-Za-z0-9_\u4e00-\u9fff]+")
+_RE_OPER = re.compile(r"[+\-*/%<>=!?:&|^~]+")
+
+# 语法高亮涉及的全部 tag（去标时统一遍历，见 highlight）
+_HL_TAGS = ("kw", "kw2", "builtin", "string", "num", "comment", "doc", "func", "cls", "decl", "op",
+            "sem", "sem_var", "sem_param", "sem_field", "sem_module", "br0", "br1", "br2", "br3")
+
+
+def _lex_line(line, ln, state, sem_pos, sem_map, semantic_on, spans, nbr):
+    """切一行词，区间写进 spans；返回跨行状态 (括号深度, 块注释中, 三引号中)。
+
+    逐行独立成函数，是为了让 highlight 能按行缓存结果：只有内容或跨行状态
+    真的变了的行才重新切词、重新打标，打字时通常只有光标所在那 1 行。
+    """
+    bdepth, in_block_comment, in_triple = state
+
+    def _mark(tag, a, b):
+        lst = spans.get(tag)
+        if lst is None:
+            spans[tag] = [a, b]
+        else:
+            lst.append(a)
+            lst.append(b)
+
+    pfx = "%d." % ln
+    i, n = 0, len(line)
+    prev_word = ""
+    while i < n:
+        if in_block_comment:
+            j = line.find("*/", i)
+            if j < 0:
+                _mark("comment", pfx + str(i), f"{ln}.end")
+                break
+            _mark("comment", pfx + str(i), pfx + str(j + 2))
+            i, in_block_comment = j + 2, False
+            continue
+        if in_triple:
+            j = line.find(in_triple, i)
+            if j < 0:
+                _mark("string", pfx + str(i), f"{ln}.end")
+                break
+            _mark("string", pfx + str(i), pfx + str(j + 3))
+            i, in_triple = j + 3, None
+            continue
+        ch = line[i]
+        if ch == "#" or line.startswith("//", i):
+            # v3.5：整行 ## 文档注释用独立颜色（与普通注释区分）
+            if line.startswith("##", i) and not line[:i].strip():
+                _mark("doc", pfx + str(i), f"{ln}.end")
+            else:
+                _mark("comment", pfx + str(i), f"{ln}.end")
+            break
+        if line.startswith("/*", i):
+            j = line.find("*/", i + 2)
+            if j < 0:
+                _mark("comment", pfx + str(i), f"{ln}.end")
+                in_block_comment = True
+                break
+            _mark("comment", pfx + str(i), pfx + str(j + 2))
+            i = j + 2
+            continue
+        if line.startswith('"""', i) or line.startswith("'''", i):
+            q = line[i:i + 3]
+            j = line.find(q, i + 3)
+            if j < 0:
+                _mark("string", pfx + str(i), f"{ln}.end")
+                in_triple = q
+                break
+            _mark("string", pfx + str(i), pfx + str(j + 3))
+            i = j + 3
+            continue
+        if ch in ('"', "'"):
+            j = i + 1
+            while j < n:
+                if line[j] == "\\":
+                    j += 2
+                    continue
+                if line[j] == ch:
+                    j += 1
+                    break
+                j += 1
+            _mark("string", pfx + str(i), pfx + str(j))
+            i = j
+            continue
+        if ch.isdigit():
+            m = _RE_NUMBER.match(line, i)
+            j = m.end()
+            _mark("num", pfx + str(i), pfx + str(j))
+            i = j
+            continue
+        if ch.isalpha() or ch == "_" or "\u4e00" <= ch <= "\u9fff":
+            m = _RE_IDENT.match(line, i)
+            word = m.group(0)
+            j = i + len(word)
+            if word in HIGHLIGHT_KEYWORDS or word == "struct":
+                _mark("kw2" if word in FLOW_WORDS else "kw", pfx + str(i), pfx + str(j))
+            elif word in BUILTIN_NAMES:
+                _mark("builtin", pfx + str(i), pfx + str(j))
+            elif semantic_on and (ln, i) in sem_pos:
+                kind = sem_pos[(ln, i)]
+                tag = {"var": "sem_var", "param": "sem_param", "module": "sem_module",
+                       "func": "func", "class": "cls", "struct": "cls",
+                       "exception": "cls", "for": "sem_var"}.get(kind, "sem")
+                _mark(tag, pfx + str(i), pfx + str(j))
+            elif semantic_on and word in sem_map:
+                kind = sem_map[word][0]
+                tag = {"var": "sem_var", "param": "sem_param", "module": "sem_module",
+                       "func": "func", "class": "cls", "struct": "cls"}.get(kind, "sem")
+                _mark(tag, pfx + str(i), pfx + str(j))
+            elif semantic_on and word in ("true", "false", "null", "nil", "self", "this", "super"):
+                _mark("sem", pfx + str(i), pfx + str(j))
+            elif semantic_on and i > 0 and line[i - 1] == "." and line[j:j + 1] != "(":
+                _mark("sem_field", pfx + str(i), pfx + str(j))
+            elif line[j:j + 1] == "(":
+                _mark("func", pfx + str(i), pfx + str(j))
+            elif prev_word in ("class", "exception", "struct"):
+                _mark("cls", pfx + str(i), pfx + str(j))
+            elif prev_word in ("var", "set", "const", "let"):
+                _mark("decl", pfx + str(i), pfx + str(j))
+            prev_word = word
+            i = j
+            continue
+        if ch in "([{":
+            _mark("br%d" % (bdepth % nbr), pfx + str(i), pfx + str(i + 1))
+            bdepth += 1
+            i += 1
+            continue
+        if ch in ")]}":
+            bdepth = max(0, bdepth - 1)
+            _mark("br%d" % (bdepth % nbr), pfx + str(i), pfx + str(i + 1))
+            i += 1
+            continue
+        m = _RE_OPER.match(line, i)
+        if m:
+            j = m.end()          # 注意：m.end() 已是行内绝对下标，不能再加 i
+            _mark("op", pfx + str(i), pfx + str(j))
+            i = j
+            continue
+        i += 1
+    return (bdepth, in_block_comment, in_triple)
+
 class EditorPane(tk.Frame):
     def __init__(self, master, app, path=None, content=""):
         super().__init__(master, bg=THEME["editor"])
@@ -55,6 +199,9 @@ class EditorPane(tk.Frame):
         self.tab_title = os.path.basename(path) if path else "未命名"
         self._folded = set()
         self._fold_ranges = {}
+        self._folds_dirty = True
+        self._folds_job = None
+        self._fold_tags_live = False
         self._sem_map = {}
         self._bc_text = ""
         self._bc_items = []
@@ -114,6 +261,10 @@ class EditorPane(tk.Frame):
         self._sem_cache_key = None
         self._sem_map_cache = {}
         self._sem_map_key = None
+        self._sem_map = {}
+        self._sem_pos = {}
+        self._sem_ver = 0
+        self._lex_cache = {}      # 行号 → (文本, 语义版本, 起始状态, 结束状态, 区间)
         # 输入时不再自动弹补全（打 p 弹 print）；保留 Ctrl+Space 手动补全。
         self.auto_complete = False
         self._param_job = None
@@ -321,12 +472,16 @@ class EditorPane(tk.Frame):
 
     def _on_modified(self, e=None):
         if self._suspend:
+            self._folds_dirty = True
             self.text.edit_modified(False)
             return
         if self.text.edit_modified():
             was_dirty = self._dirty
             self._dirty = True
             self.text.edit_modified(False)
+            # 折叠结构只在停手后重算：打字热路径不做整篇缩进扫描
+            self._folds_dirty = True
+            self._schedule_folds()
             # 只有“未保存”状态第一次变化时才重画标签栏，后续按键不再碰 Canvas。
             if not was_dirty:
                 self.app.mark_dirty(self)
@@ -850,15 +1005,19 @@ class EditorPane(tk.Frame):
             pass
 
     # ---------- 行号 ----------
-    def _inlay_type(self, ln):
-        """行尾 inlay：调试暂停时优先显示当前行局部值，否则做字面量类型推断。"""
+    def _inlay_type(self, ln, line=None):
+        """行尾 inlay：调试暂停时优先显示当前行局部值，否则做字面量类型推断。
+
+        line 可由调用方整屏一次取回后传入（旧实现逐行 text.get，一屏 30 趟往返）。
+        """
         dbg = getattr(self, "_debug_inline", None)
         if dbg and ln in dbg:
             return dbg[ln]
-        try:
-            line = self.text.get("%d.0" % ln, "%d.end" % ln)
-        except Exception:
-            return ""
+        if line is None:
+            try:
+                line = self.text.get("%d.0" % ln, "%d.end" % ln)
+            except Exception:
+                return ""
         s = line.strip()
         m = re.match(r"(?:(?:var|let|const|set)\s+)?[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*\s*=\s*(.*)", s)
         if not m:
@@ -882,21 +1041,37 @@ class EditorPane(tk.Frame):
 
     def redraw_lineno(self):
         c = self.lineno
-        c.delete("all")
+        t = self.text
         try:
-            top = int(self.text.index("@0,0").split(".")[0])
-            bottom = int(self.text.index("@0,%d" % max(self.text.winfo_height(), 10)).split(".")[0])
+            top = int(t.index("@0,0").split(".")[0])
+            bottom = int(t.index("@0,%d" % max(t.winfo_height(), 10)).split(".")[0])
+            total = int(t.index("end-1c").split(".")[0])
         except Exception:
             return
-        total = int(self.text.index("end-1c").split(".")[0])
         bottom = min(bottom + 1, total)
         cw = max(c.winfo_width(), 92 if getattr(self.app, "inlay_hints", True) else 62)
         ch = max(c.winfo_height(), 10)
-        c.create_line(cw - 1, 0, cw - 1, ch, fill=THEME["border_soft"])
         try:
-            cur = int(self.text.index("insert").split(".")[0])
+            cur = int(t.index("insert").split(".")[0])
         except Exception:
             cur = -1
+        info0 = t.dlineinfo(f"{top}.0")
+        y0 = info0[1] if info0 else -1
+        info_b = t.dlineinfo(f"{bottom}.0")
+        yb = info_b[1] if info_b else -1
+        # 可视区一次取回：旧实现每行一次 text.get，一屏 30 行就是 30 趟 Tcl 往返
+        try:
+            rows = t.get(f"{top}.0", f"{bottom}.end").split("\n")
+        except Exception:
+            rows = []
+        want_hint = bool(getattr(self.app, "inlay_hints", True)) and not getattr(self, "_large_file", False)
+        hints = []
+        if want_hint:
+            for ln in range(top, bottom + 1):
+                k = ln - top
+                hints.append(self._inlay_type(ln, rows[k] if k < len(rows) else ""))
+        else:
+            hints = [""] * (bottom - top + 1)
         diag = {}
         for m in getattr(self, "_problem_marks", []) or []:
             try:
@@ -909,14 +1084,29 @@ class EditorPane(tk.Frame):
         cov_target = getattr(self.app, "_coverage_target", None)
         cov_ok = bool(cov and cov_target and self.path and
                       os.path.abspath(cov_target) == os.path.abspath(self.path))
+        # 内容不变就不重建 Canvas：整屏 delete+create 一屏 40 个图元约 4ms
+        sig = (top, bottom, cur, total, y0, yb, cw, ch, cov_ok, cov_offset,
+               tuple(hints), tuple(sorted(diag.items())),
+               tuple(sorted(self.breakpoints)), tuple(sorted(self._folded)),
+               tuple(sorted(getattr(self, "test_fails", ()) or ())),
+               self._exec_line,
+               id(cov) if cov_ok else 0)
+        if sig == getattr(self, "_lineno_sig", None):
+            return
+        self._lineno_sig = sig
+
+        c.delete("all")
+        c.create_line(cw - 1, 0, cw - 1, ch, fill=THEME["border_soft"])
+        mono = self.app.mono
+        fsize = self.app.font_size
         for ln in range(max(1, top), bottom + 1):
-            info = self.text.dlineinfo(f"{ln}.0")
+            info = t.dlineinfo(f"{ln}.0")
             if not info:
                 continue
             y, hh = info[1], info[3]
             if ln == self._exec_line:
                 c.create_text(21, y + hh / 2, text="▶", anchor="w", fill=THEME["green"],
-                              font=(self.app.mono, self.app.font_size - 2, "bold"))
+                              font=(mono, fsize - 2, "bold"))
             if ln in self.breakpoints:
                 cond = ln in getattr(self, "bp_conditions", {})
                 c.create_oval(7, y + hh / 2 - 4, 15, y + hh / 2 + 4,
@@ -924,12 +1114,12 @@ class EditorPane(tk.Frame):
                               width=1 if cond else 0)
             if ln in getattr(self, "test_fails", ()):
                 c.create_text(6, y + hh / 2, text="✖", anchor="w", fill=THEME["red"],
-                              font=(self.app.mono, max(7, self.app.font_size - 2), "bold"))
-            if ln in getattr(self, "_fold_ranges", {}):
+                              font=(mono, max(7, fsize - 2), "bold"))
+            if ln in self._fold_ranges:
                 c.create_text(25, y + hh / 2,
                               text="▾" if ln in self._folded else "▸",
                               anchor="w", fill=THEME["accent"],
-                              font=(self.app.mono, self.app.font_size - 2, "bold"))
+                              font=(mono, fsize - 2, "bold"))
             if ln == cur:
                 c.create_rectangle(0, y, cw - 1, y + hh, fill=THEME["hover_soft"], width=0)
                 c.create_rectangle(0, y, 2, y + hh, fill=THEME["curline_mark"], width=0)
@@ -942,33 +1132,40 @@ class EditorPane(tk.Frame):
             if ln in diag:
                 c.create_rectangle(6, y + max(1, hh - 2), cw - 14, y + max(1, hh - 1),
                                    fill=THEME["red"] if diag[ln] == "err" else THEME["yellow"], width=0)
-            if getattr(self.app, "inlay_hints", True) and not getattr(self, "_large_file", False):
-                hint = self._inlay_type(ln)
+            if want_hint:
+                hint = hints[ln - top] if ln - top < len(hints) else ""
                 if hint:
                     c.create_text(cw - 38, y + hh // 2, text=hint, anchor="e",
                                   fill=THEME["doc"],
-                                  font=(self.app.mono, max(7, self.app.font_size - 3)))
+                                  font=(mono, max(7, fsize - 3)))
             if ln == cur:
                 c.create_text(cw - 12, y + hh // 2, text=str(ln), anchor="e",
                               fill=THEME["accent"],
-                              font=(self.app.mono, self.app.font_size - 1, "bold"))
+                              font=(mono, fsize - 1, "bold"))
             else:
                 c.create_text(cw - 12, y + hh // 2, text=str(ln), anchor="e",
                               fill=THEME["muted_dim"],
-                              font=(self.app.mono, self.app.font_size - 1))
+                              font=(mono, fsize - 1))
 
     # ---------- 高亮 ----------
     def highlight(self, start_line=None, end_line=None):
-        """重绘语法高亮。
+        """重绘语法高亮（逐行增量化）。
 
-        start_line / end_line 是 1 起行号；虚拟窗口传窗口内相对行号。传入时
-        只处理该区间（当前可视区附近），避免 3000 行窗口每次滚动全量重跑。
+        start_line / end_line 是 1 起行号；虚拟窗口传窗口内相对行号。
+
+        三条等价加速：
+          1) 大文件只读取可视窗口那几十行，不再整篇 get + split；
+          2) 每行切词结果按「行号 → (文本, 语义版本, 起始状态, 结束状态, 区间)」缓存，
+             只有内容或跨行状态真的变了的行才重新切词、重新打标；
+          3) 同一 tag 的所有区间攒起来，一趟 tag_add 批量下发。
+        着色结果与旧实现逐字符一致。
         """
         self._hl_job = None
         t = self.text
-        content = t.get("1.0", "end-1c")
-        lines = content.split("\n")
-        total_lines = len(lines)
+        try:
+            total_lines = max(1, int(t.index("end-1c").split(".")[0]))
+        except Exception:
+            return
         forced = start_line is not None or end_line is not None
         if forced:
             try:
@@ -977,187 +1174,174 @@ class EditorPane(tk.Frame):
             except Exception:
                 start_line, end_line = 1, total_lines
             self._hl_range = (start_line, end_line)
-            tag_start, tag_end = f"{start_line}.0", f"{end_line}.end"
         else:
-            self._large_file = getattr(self, "_large_file", False) or len(content) > 2_000_000
+            large = total_lines > 400 or getattr(self, "_large_file", False)
             # 大文件只重绘可视窗口，避免整篇 tag 反复增删导致卡顿
-            large = total_lines > 400 or self._large_file
             if large:
                 try:
                     start_line = max(1, int(t.index("@0,0").split(".")[0]) - 60)
-                    end_line = min(total_lines, int(t.index("@0,%d" % max(1, t.winfo_height())).split(".")[0]) + 60)
+                    end_line = min(total_lines, int(
+                        t.index("@0,%d" % max(1, t.winfo_height())).split(".")[0]) + 60)
                 except Exception:
                     start_line, end_line = 1, total_lines
                 self._hl_range = (start_line, end_line)
-                tag_start, tag_end = f"{start_line}.0", f"{end_line}.end"
             else:
                 start_line, end_line = 1, total_lines
                 self._hl_range = None
-                tag_start, tag_end = "1.0", "end"
-        sem_src = content if not forced else "\n".join(lines[start_line - 1:end_line])
-        cache = getattr(self, "_virtual_sem_cache", None)
-        if cache is not None:
-            self._sem_map = cache.get(getattr(self, "_virtual_start", -1), {})
+        tag_start, tag_end = f"{start_line}.0", f"{end_line}.end"
+
+        # 语义着色需要全文；只有小文件（≤1200 行）和虚拟窗口才整篇读
+        read_full = forced or total_lines <= 1200
+        if read_full:
+            content = t.get("1.0", "end-1c")
+            lines = content.split("\n")
+            win_lines, win_off = lines, 1
         else:
-            self._sem_map = dict(getattr(self, "_sem_map_cache", {}) or {})
-            if (getattr(self.app, "semantic_highlight", True)
-                    and not getattr(self, "_sem_dirty", False)
-                    and len(content) <= 200_000 and total_lines <= 1200):
-                sem_key = (len(content), hash(content))
-                if sem_key != getattr(self, "_sem_map_key", None):
-                    self._sem_map = semantic_symbol_map(sem_src)
-                    self._sem_map_cache = dict(self._sem_map)
-                    self._sem_map_key = sem_key
-            elif not getattr(self, "_sem_dirty", False):
-                # 大文件只做词法高亮，避免打开时整份解析。
-                self._sem_map = {}
-        self._sem_pos = dict(getattr(self, "_sem_pos_cache", {}) or {})
-        if (not forced and not getattr(self, "_virtual_no_index", False)
-                and getattr(self.app, "semantic_highlight", True) and getattr(self, "path", "")
+            content = None
+            lines = None
+            win_lines = t.get(f"{start_line}.0", f"{end_line}.end").split("\n")
+            win_off = start_line
+        sem_src = content if (content is not None and not forced) else "\n".join(win_lines)
+
+        semantic_on = bool(getattr(self.app, "semantic_highlight", True))
+        virt_cache = getattr(self, "_virtual_sem_cache", None)
+        if virt_cache is not None:
+            m = virt_cache.get(getattr(self, "_virtual_start", -1), {})
+            if m is not self._sem_map:
+                self._sem_map = m
+                self._sem_ver += 1
+        elif (content is not None and semantic_on and not getattr(self, "_sem_dirty", False)
+                and len(content) <= 200_000 and total_lines <= 1200):
+            sem_key = (len(content), hash(content))
+            if sem_key != getattr(self, "_sem_map_key", None):
+                self._sem_map = semantic_symbol_map(sem_src)
+                self._sem_map_cache = self._sem_map
+                self._sem_map_key = sem_key
+                self._sem_ver += 1
+
+        if (not forced and not getattr(self, "_virtual_no_index", False) and semantic_on
+                and getattr(self, "path", "") and content is not None
                 and len(content) <= 200_000 and total_lines <= 1200
                 and not getattr(self, "_sem_dirty", False)):
             key = (self.path, len(content), hash(content))
             if key != getattr(self, "_sem_cache_key", None):
                 try:
                     self._sem_pos = self.app.index.semantic_positions(self.path, content)
-                    self._sem_pos_cache = dict(self._sem_pos)
+                    self._sem_pos_cache = self._sem_pos
                     self._sem_cache_key = key
+                    self._sem_ver += 1
                 except Exception:
-                    self._sem_pos = {}
-        elif not getattr(self, "_sem_dirty", False) and (
-                len(content) > 200_000 or total_lines > 1200):
+                    pass
+        elif not getattr(self, "_sem_dirty", False) and (self._sem_pos or self._sem_map):
             # 超阈值文件不做整份语义分析，保留词法高亮即可。
             self._sem_pos = {}
-        for tag in ("kw", "kw2", "builtin", "string", "num", "comment", "doc", "func", "cls", "decl", "op",
-                    "sem", "sem_var", "sem_param", "sem_field", "sem_module", "br0", "br1", "br2", "br3"):
-            t.tag_remove(tag, tag_start, tag_end)
-        in_block_comment = False
-        in_triple = None
-        prev_word = ""
-        self._bdepth = 0
+            self._sem_map = {}
+            self._sem_ver += 1
+
+        sem_pos = self._sem_pos
+        sem_map = self._sem_map
+        nbr = len(BRACKET_COLORS)
+
+        # —— 逐行比对：只有变了的行进 dirty，其余行连标签都不碰 ——
+        ver = (self._sem_ver, getattr(self, "_virtual_start", -1))
+        cache = self._lex_cache
+        spans = {}
+        dirty = []
+        state = (0, False, None)
         for ln in range(start_line, end_line + 1):
-            line = lines[ln - 1]
-            i, n = 0, len(line)
-            while i < n:
-                if in_block_comment:
-                    j = line.find("*/", i)
-                    if j < 0:
-                        t.tag_add("comment", f"{ln}.{i}", f"{ln}.end")
-                        break
-                    t.tag_add("comment", f"{ln}.{i}", f"{ln}.{j + 2}")
-                    i, in_block_comment = j + 2, False
-                    continue
-                if in_triple:
-                    j = line.find(in_triple, i)
-                    if j < 0:
-                        t.tag_add("string", f"{ln}.{i}", f"{ln}.end")
-                        break
-                    t.tag_add("string", f"{ln}.{i}", f"{ln}.{j + 3}")
-                    i, in_triple = j + 3, None
-                    continue
-                ch = line[i]
-                if ch == "#" or line.startswith("//", i):
-                    # v3.5：整行 ## 文档注释用独立颜色（与普通注释区分）
-                    if line.startswith("##", i) and not line[:i].strip():
-                        t.tag_add("doc", f"{ln}.{i}", f"{ln}.end")
+            k = ln - win_off
+            if k < 0 or k >= len(win_lines):
+                break
+            line = win_lines[k]
+            ent = cache.get(ln)
+            if (ent is not None and ent[0] == line and ent[1] == ver
+                    and ent[2] == state):
+                state = ent[3]
+                continue
+            dirty.append(ln)
+            state_in = state
+            line_spans = {}
+            state = _lex_line(line, ln, state, sem_pos, sem_map, semantic_on, line_spans, nbr)
+            if len(cache) > 5000:
+                cache.clear()
+            cache[ln] = (line, ver, state_in, state, line_spans)
+        self._bdepth = state[0]
+
+        if dirty and len(dirty) <= 24 and (end_line - start_line + 1) > 40:
+            # 常态：只动脏行。先按行撤掉这 21 个 tag，再批量补回
+            for ln in dirty:
+                for tag in _HL_TAGS:
+                    t.tag_remove(tag, f"{ln}.0", f"{ln}.end")
+                for tag, pairs in cache[ln][4].items():
+                    lst = spans.get(tag)
+                    if lst is None:
+                        spans[tag] = list(pairs)
                     else:
-                        t.tag_add("comment", f"{ln}.{i}", f"{ln}.end")
-                    break
-                if line.startswith("/*", i):
-                    j = line.find("*/", i + 2)
-                    if j < 0:
-                        t.tag_add("comment", f"{ln}.{i}", f"{ln}.end")
-                        in_block_comment = True
-                        break
-                    t.tag_add("comment", f"{ln}.{i}", f"{ln}.{j + 2}")
-                    i = j + 2
+                        lst.extend(pairs)
+        elif dirty:
+            # 整窗重铺：如回车导致行号整体位移
+            for tag in _HL_TAGS:
+                t.tag_remove(tag, tag_start, tag_end)
+            for ln in range(start_line, end_line + 1):
+                ent = cache.get(ln)
+                if ent is None or ent[1] != ver:
                     continue
-                if line.startswith('"""', i) or line.startswith("'''", i):
-                    q = line[i:i + 3]
-                    j = line.find(q, i + 3)
-                    if j < 0:
-                        t.tag_add("string", f"{ln}.{i}", f"{ln}.end")
-                        in_triple = q
-                        break
-                    t.tag_add("string", f"{ln}.{i}", f"{ln}.{j + 3}")
-                    i = j + 3
-                    continue
-                if ch in ('"', "'"):
-                    j = i + 1
-                    while j < n:
-                        if line[j] == "\\":
-                            j += 2
-                            continue
-                        if line[j] == ch:
-                            j += 1
-                            break
-                        j += 1
-                    t.tag_add("string", f"{ln}.{i}", f"{ln}.{j}")
-                    i = j
-                    continue
-                if ch.isdigit():
-                    m = re.match(r"[0-9][0-9_]*(\.[0-9_]+)?([eE][+-]?[0-9]+)?", line[i:])
-                    j = i + m.end()
-                    t.tag_add("num", f"{ln}.{i}", f"{ln}.{j}")
-                    i = j
-                    continue
-                if ch.isalpha() or ch == "_" or "\u4e00" <= ch <= "\u9fff":
-                    m = re.match(r"[A-Za-z0-9_\u4e00-\u9fff]+", line[i:])
-                    word = m.group(0)
-                    j = i + len(word)
-                    if word in HIGHLIGHT_KEYWORDS or word == "struct":
-                        t.tag_add("kw2" if word in FLOW_WORDS else "kw", f"{ln}.{i}", f"{ln}.{j}")
-                    elif word in BUILTIN_NAMES:
-                        t.tag_add("builtin", f"{ln}.{i}", f"{ln}.{j}")
-                    elif getattr(self.app, "semantic_highlight", True) and (ln, i) in getattr(self, "_sem_pos", {}):
-                        kind = self._sem_pos[(ln, i)]
-                        tag = {"var": "sem_var", "param": "sem_param", "module": "sem_module",
-                               "func": "func", "class": "cls", "struct": "cls",
-                               "exception": "cls", "for": "sem_var"}.get(kind, "sem")
-                        t.tag_add(tag, f"{ln}.{i}", f"{ln}.{j}")
-                    elif getattr(self.app, "semantic_highlight", True) and word in getattr(self, "_sem_map", {}):
-                        kind = self._sem_map[word][0]
-                        tag = {"var": "sem_var", "param": "sem_param", "module": "sem_module",
-                               "func": "func", "class": "cls", "struct": "cls"}.get(kind, "sem")
-                        t.tag_add(tag, f"{ln}.{i}", f"{ln}.{j}")
-                    elif getattr(self.app, "semantic_highlight", True) and word in ("true", "false", "null", "nil", "self", "this", "super"):
-                        t.tag_add("sem", f"{ln}.{i}", f"{ln}.{j}")
-                    elif getattr(self.app, "semantic_highlight", True) and i > 0 and line[i - 1] == "." and line[j:j + 1] != "(":
-                        t.tag_add("sem_field", f"{ln}.{i}", f"{ln}.{j}")
-                    elif line[j:j + 1] == "(":
-                        t.tag_add("func", f"{ln}.{i}", f"{ln}.{j}")
-                    elif prev_word in ("class", "exception", "struct"):
-                        t.tag_add("cls", f"{ln}.{i}", f"{ln}.{j}")
-                    elif prev_word in ("var", "set", "const", "let"):
-                        t.tag_add("decl", f"{ln}.{i}", f"{ln}.{j}")
-                    prev_word = word
-                    i = j
-                    continue
-                if ch in "([{":
-                    t.tag_add("br%d" % (self._bdepth % len(BRACKET_COLORS)),
-                              f"{ln}.{i}", f"{ln}.{i + 1}")
-                    self._bdepth += 1
-                    i += 1
-                    continue
-                if ch in ")]}":
-                    self._bdepth = max(0, self._bdepth - 1)
-                    t.tag_add("br%d" % (self._bdepth % len(BRACKET_COLORS)),
-                              f"{ln}.{i}", f"{ln}.{i + 1}")
-                    i += 1
-                    continue
-                m = re.match(r"[+\-*/%<>=!?:&|^~]+", line[i:])
-                if m:
-                    t.tag_add("op", f"{ln}.{i}", f"{ln}.{i + m.end()}")
-                    i += m.end()
-                    continue
-                i += 1
-            prev_word = ""
-        self._compute_folds(lines)
+                for tag, pairs in ent[4].items():
+                    lst = spans.get(tag)
+                    if lst is None:
+                        spans[tag] = list(pairs)
+                    else:
+                        lst.extend(pairs)
+
+        for tag, pairs in spans.items():
+            # 一趟 Tcl 调用带数百个索引对，比逐 token 往返少 5 倍开销
+            step = 400
+            for off in range(0, len(pairs), step):
+                t.tag_add(tag, *pairs[off:off + step])
+
+        # 折叠结构：小文件就地重算（O(n) 单趟），大文件推到停手后的空闲帧
+        if self._folds_dirty:
+            if lines is not None and total_lines <= 1500:
+                old_folds = self._fold_ranges
+                self._compute_folds(lines)
+                self._folds_dirty = False
+                if self._folds_job:
+                    try:
+                        self.after_cancel(self._folds_job)
+                    except Exception:
+                        pass
+                    self._folds_job = None
+                if old_folds != self._fold_ranges:
+                    self.redraw_lineno()
+            else:
+                self._schedule_folds()
         self._reapply_folds()
         self._update_current_line()
         self._match_bracket()
         if getattr(self, "_mm_job", None) is None:
             self._mm_job = self.after(350, self._refresh_minimap)
+
+    def _schedule_folds(self, delay=450):
+        """编辑期间只登记脏标记，停手后再整篇重算折叠。"""
+        if self._folds_job:
+            try:
+                self.after_cancel(self._folds_job)
+            except Exception:
+                pass
+        self._folds_job = self.after(delay, self._recompute_folds)
+
+    def _recompute_folds(self):
+        self._folds_job = None
+        self._folds_dirty = False
+        try:
+            lines = self.text.get("1.0", "end-1c").split("\n")
+            old_folds = self._fold_ranges
+            self._compute_folds(lines)
+            self._reapply_folds()
+            if old_folds != self._fold_ranges:
+                self.redraw_lineno()
+        except Exception:
+            pass
 
     def _refresh_semantic(self):
         """输入停止后重算一次语义着色；输入期间不阻塞 UI。"""
@@ -1220,41 +1404,59 @@ class EditorPane(tk.Frame):
         return len(line) - len(line.lstrip(" \t"))
 
     def _compute_folds(self, lines):
+        """单趟栈式折叠计算（O(n)）。
+
+        旧实现对每个块起点向后扫到缩进回落为止，嵌套深/文件大时退化成 O(n²)，
+        8k 行文件单次扫描 20ms 以上。改成「遇缩进回落即出栈」的单次线性扫描，
+        结果与旧算法逐行一致：folds[起始行(1起)] = 块末行(1起)。
+        """
         folds = {}
         n = len(lines)
         starters = ("class ", "def ", "struct ", "if ", "elif ", "else", "for ",
                     "while ", "match ", "try", "catch")
-        for i, line in enumerate(lines):
-            s = line.strip()
-            if not s or s.startswith("#") or s.startswith("//"):
+        stack = []  # 每项：[缩进, 起始行下标(0起), 是否已有更深的子行]
+        for i in range(n):
+            line = lines[i]
+            stripped = line.lstrip(" \t")
+            if not stripped:
                 continue
-            if not s.startswith(starters):
+            indent = len(line) - len(stripped)
+            # 注释行也参与「缩进回落即出栈」——旧算法把注释行当成会结束块的行
+            while stack and indent <= stack[-1][0]:
+                _, start, has_child = stack.pop()
+                if has_child:
+                    folds[start + 1] = i
+            if stack:
+                stack[-1][2] = True   # 上一层的块确认有子行
+            if stripped[0] == "#" or stripped.startswith("//"):
                 continue
-            indent = self._indent_of(line)
-            j = i + 1
-            while j < n and not lines[j].strip():
-                j += 1
-            if j >= n or self._indent_of(lines[j]) <= indent:
-                continue
-            end = j
-            for k in range(j, n):
-                if lines[k].strip() and self._indent_of(lines[k]) <= indent:
-                    break
-                end = k
-            folds[i + 1] = end + 1
+            if stripped.startswith(starters):
+                stack.append([indent, i, False])
+        for _, start, has_child in stack:
+            if has_child:
+                folds[start + 1] = n
         self._fold_ranges = folds
 
     def _reapply_folds(self):
         t = self.text
-        for tag in list(t.tag_names()):
+        self._folded = {s for s in self._folded if s in self._fold_ranges}
+        if not self._folded:
+            if not self._fold_tags_live:
+                return
+            for tag in t.tag_names():
+                if tag.startswith("fold_"):
+                    t.tag_delete(tag)
+            self._fold_tags_live = False
+            return
+        for tag in t.tag_names():
             if tag.startswith("fold_"):
                 t.tag_delete(tag)
-        self._folded = {s for s in self._folded if s in self._fold_ranges}
         for start in sorted(self._folded):
             end = self._fold_ranges[start]
             tag = "fold_%d" % start
             t.tag_config(tag, elide=True)
             t.tag_add(tag, f"{start + 1}.0", f"{end}.end")
+        self._fold_tags_live = True
 
     def _toggle_fold(self, line=None):
         if line is None:
@@ -1262,6 +1464,9 @@ class EditorPane(tk.Frame):
                 line = int(self.text.index("insert").split(".")[0])
             except Exception:
                 return
+        if getattr(self, "_folds_dirty", False):
+            # 折叠结构是 450ms 空闲后才重算的；用户此刻点箭头，先就地收敛，避免按到过期结构
+            self._recompute_folds()
         if line not in self._fold_ranges:
             self.app.toast("当前行没有可折叠块")
             return
@@ -1277,10 +1482,13 @@ class EditorPane(tk.Frame):
     def _update_breadcrumb(self):
         try:
             line = int(self.text.index("insert").split(".")[0])
-            lines = self.text.get("1.0", "end-1c").split("\n")
+            # 只往上读 300 行：面包屑最多取 3 层作用域，没必要整篇 get + split
+            first = max(1, line - 300)
+            rows = self.text.get(f"{first}.0", f"{line}.0").split("\n")
             stack = []
-            for i in range(line - 1, -1, -1):
-                s = lines[i].strip()
+            for i in range(line - 1, first - 1, -1):
+                row = rows[i - first]
+                s = row.strip()
                 if s.startswith(("class ", "def ", "struct ")):
                     name = s.split("(", 1)[0].split(":", 1)[0].strip()
                     for prefix in ("class ", "def ", "struct "):

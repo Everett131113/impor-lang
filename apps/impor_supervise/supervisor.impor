@@ -1,0 +1,190 @@
+// apps/impor_supervise/supervisor.impor — 进程守护（纯 .impor，v5.13.0）
+//
+// 做四件事：
+//   1. 起子进程（python Impor.py run <app>），子进程阻塞在 system() 里，跑在一个 Impor 线程里
+//   2. 健康检查：每秒探一次 GET /healthz，决定「活着 / 卡死 / 已退出」
+//   3. 挂了自动重拉：连续 N 次探活失败或线程结束就重启，退避从 1s 起翻倍到 15s
+//   4. 优雅停机：本进程收到 stopfile 后，先写子进程的 stopfile（让它把手上的响应写完），
+//      等 graceful_timeout_ms；还不退就用 PowerShell 按命令行精确匹配 kill，绝不误杀别的 python
+//
+// 为什么不用 CreateProcess：Impor 的 ffi 只能「把值写进内存」，读不回来，
+// 拿不到 PROCESS_INFORMATION 里的 pid/句柄，所以改走 system() + 线程存活判断。
+
+import std.netbin as nb
+import std.mem as mem
+import std.json as json
+
+var CFG_FILE = "apps/impor_supervise/supervisor.json"
+var CFG = { "app": "apps/impor_httpbin/server.impor", "python": "python", "cli": "Impor.py",
+    "port": 18101, "health_path": "/healthz", "health_every_ms": 1500, "max_restarts": 20,
+    "backoff_ms": 1000, "max_backoff_ms": 15000, "graceful_timeout_ms": 10000,
+    "hard_kill_after_ms": 12000, "child_stopfile": "apps/impor_httpbin/_live/stop.flag",
+    "logfile": "apps/impor_httpbin/_live/supervisor.log" }
+
+var STOP_FILE = "apps/impor_supervise/stop.flag"
+var BUF = mem.alloc(4096)
+var RESTARTS = 0
+var HEALTH_FAILS = 0
+
+def log(s) {
+    var line = to_str(now()) + " [supervisor] " + to_str(s)
+    print(line)
+    nb.append_text(to_str(CFG["logfile"]), line + "\n")
+}
+
+def load_cfg() {
+    try {
+        var d = json.try_parse(fileread(CFG_FILE))
+        if d != nil {
+            return json.merge(CFG, d)
+        }
+    } catch e {
+        print("没读到 " + CFG_FILE + "，用内置默认值")
+    }
+    return CFG
+}
+
+// ---------- 子进程 ----------
+
+// 这一段在 Impor 线程里跑：system() 阻塞到子进程退出，返回值就是它的退出码
+def child_body() {
+    var cmd = to_str(CFG["python"]) + " -u " + to_str(CFG["cli"]) + " run " + to_str(CFG["app"])
+    log("启动子进程：" + cmd)
+    var code = system(cmd)
+    log("子进程退出，退出码 " + to_str(code))
+    return code
+}
+
+def child_start() {
+    return thread_spawn(child_body)
+}
+
+// ---------- 探活 ----------
+
+def health_ok() {
+    var sock = nb.connect(int(CFG["port"]))
+    if sock <= 0 {
+        return false
+    }
+    var head = "GET " + to_str(CFG["health_path"]) + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    nb.send_text_fast(sock, head)
+    var got = ""
+    var tries = 0
+    var tot = 0
+    while tries < 40 {
+        var n = nb.recv_some(sock, BUF, 4095)
+        if n > 0 {
+            set tries = 0
+            set tot = tot + n
+            mem.save_buf("apps/impor_supervise/_probe.bin", BUF, n)
+            try {
+                set got = fileread("apps/impor_supervise/_probe.bin")
+            } catch e {
+                set got = ""
+            }
+            if strfind(got, "200 OK") >= 0 {
+                nb.close_sock(sock)
+                return true
+            }
+        } else {
+            set tries = tries + 1
+            nb.sleep_ms(2)
+        }
+    }
+    nb.close_sock(sock)
+    return false
+}
+
+// ---------- 收尾 ----------
+
+// 最后手段：按命令行精确匹配结束子进程（只匹配我们自己的 server.impor，不碰别的 python）
+def hard_kill() {
+    var pat = to_str(CFG["app"])
+    var ps = "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*" + pat
+        + "*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"
+    log("硬杀：只匹配命令行含 " + pat + " 的进程")
+    return system("powershell -NoProfile -Command \"" + ps + "\"")
+}
+
+def main() {
+    set CFG = load_cfg()
+    nb.startup()
+    // 上次留下的信号文件先清掉，否则一起来就以为要停机
+    try {
+        if fileexists(STOP_FILE) {
+            system("powershell -NoProfile -Command \"Remove-Item -LiteralPath '" + STOP_FILE + "' -ErrorAction SilentlyContinue\"")
+        }
+        if fileexists(to_str(CFG["child_stopfile"])) {
+            system("powershell -NoProfile -Command \"Remove-Item -LiteralPath '" + to_str(CFG["child_stopfile"]) + "' -ErrorAction SilentlyContinue\"")
+        }
+    } catch e {
+        log("清理旧信号文件失败：" + to_str(e.msg))
+    }
+
+    log("守护启动：app=" + to_str(CFG["app"]) + " port=" + to_str(CFG["port"]))
+    var th = child_start()
+    var backoff = int(CFG["backoff_ms"])
+
+    // 主循环：探活 + 看子进程线程 + 看自己的 stopfile
+    var i = 0
+    while true {
+        nb.sleep_ms(int(CFG["health_every_ms"]))
+        var alive = thread_alive(th)
+        var ok = health_ok()
+        if ok {
+            set HEALTH_FAILS = 0
+            set backoff = int(CFG["backoff_ms"])
+        } else {
+            set HEALTH_FAILS = HEALTH_FAILS + 1
+        }
+
+        // 自己的停机信号
+        if fileexists(STOP_FILE) {
+            log("收到停机信号，先把子进程劝退（写它的 stopfile）")
+            nb.append_text(to_str(CFG["child_stopfile"]), "")
+            var waited = 0
+            while thread_alive(th) and waited < int(CFG["graceful_timeout_ms"]) {
+                nb.sleep_ms(200)
+                set waited = waited + 200
+            }
+            if thread_alive(th) {
+                log("等 " + to_str(waited) + "ms 还没退，硬杀")
+                hard_kill()
+            }
+            log("守护退出")
+            nb.cleanup()
+            return 0
+        }
+
+        // 子进程没了 → 重拉
+        if !alive {
+            if int(RESTARTS) >= int(CFG["max_restarts"]) {
+                log("重启次数到上限（" + to_str(RESTARTS) + "），守护退出")
+                nb.cleanup()
+                return - 1
+            }
+            set RESTARTS = RESTARTS + 1
+            log("子进程不在了，第 " + to_str(RESTARTS) + " 次重启，等 " + to_str(backoff) + "ms")
+            nb.sleep_ms(backoff)
+            var nb2 = backoff * 2
+            if nb2 <= int(CFG["max_backoff_ms"]) {
+                set backoff = nb2
+            }
+            set th = child_start()
+            set HEALTH_FAILS = 0
+            continue
+        }
+
+        // 线程还活着但连续探活失败 → 认为卡死，硬杀后重拉
+        if int(HEALTH_FAILS) >= 6 {
+            log("连续 " + to_str(HEALTH_FAILS) + " 次探活失败，判定卡死，硬杀")
+            hard_kill()
+            set HEALTH_FAILS = 0
+        }
+        set i = i + 1
+    }
+    nb.cleanup()
+    return 0
+}
+
+main()

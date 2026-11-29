@@ -1,0 +1,12 @@
+def outer(n)
+    var k = n * 2
+    def inner(x)
+        return x + k
+    return inner(5)
+print(outer(3))
+def make(a)
+    def add(b)
+        return a + b
+    return add
+var f2 = make(10)
+print(f2(5))

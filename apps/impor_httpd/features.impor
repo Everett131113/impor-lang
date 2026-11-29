@@ -1,0 +1,100 @@
+// apps/impor_httpd/features.impor — 后端新特性被测服务（第二批）
+// 覆盖：中间件 / Cookie / 内存会话 / 表单批量 / chunked 响应 / chunked 请求体 / 薄表存储。
+// 跑法：python Impor.py run apps/impor_httpd/features.impor <port>
+
+import std.httpd as web
+import std.store as store
+import std.json as json
+
+var NOTES = "C:\\TempShots\\_feat_notes.json"
+var SESSIONS = "C:\\TempShots\\_feat_sessions.json"
+
+web.session_store(SESSIONS)
+
+def mw(req, next) {
+    req["_mw"] = "seen"
+    var resp = next(req)
+    web.header(resp, "X-Mw", "on")
+    return resp
+}
+
+def mw_probe(req) {
+    return web.json_resp(200, { "mw": req["_mw"] })
+}
+
+def login(req) {
+    var resp = web.json_resp(200, { "ok": true })
+    web.begin_session(req, resp)
+    web.session_set(req, "user", "alice")
+    return resp
+}
+
+def whoami(req) {
+    return web.json_resp(200, web.session(req))
+}
+
+def profile(req) {
+    var v = web.values(req,["name", "age"])
+    return web.json_resp(200, v)
+}
+
+def chunked(req) {
+    return web.chunked(200, "text/plain; charset=utf-8", "chunk-body-中文")
+}
+
+def echo_chunked(req) {
+    return web.json_resp(200, { "body": req["body"], "bytes": len(req["body"]) })
+}
+
+def secret(req) {
+    var s = web.session(req)
+    if !json.has(s, "user") {
+        return web.json_resp(401, { "error": "unauthorized" })
+    }
+    return web.json_resp(200, { "secret": "ok", "user": s["user"] })
+}
+
+def notes_list(req) {
+    var db = store.open(NOTES)
+    return web.json_resp(200, store.all(db))
+}
+
+def notes_add(req) {
+    var title = web.form_get(req, "title", "")
+    var db = store.open(NOTES)
+    var id = store.insert(db, { "title": title, "done": false })
+    store.save(db)
+    return web.json_resp(200, { "id": id })
+}
+
+def notes_done(req) {
+    var id = req["params"]["id"]
+    var db = store.open(NOTES)
+    var row = store.update(db, id, { "done": true })
+    store.save(db)
+    if row == nil {
+        return web.notfound()
+    }
+    return web.json_resp(200, row)
+}
+
+var r = web.router()
+web.add_middleware(r, mw)
+web.route(r, "GET", "/mw", mw_probe)
+web.route(r, "POST", "/login", login)
+web.route(r, "GET", "/whoami", whoami)
+web.route(r, "POST", "/profile", profile)
+web.route(r, "GET", "/chunked", chunked)
+web.route(r, "POST", "/echo-chunked", echo_chunked)
+web.route(r, "GET", "/secret", secret)
+web.route(r, "GET", "/notes", notes_list)
+web.route(r, "POST", "/notes", notes_add)
+web.route(r, "POST", "/notes/:id/done", notes_done)
+
+var port = 18124
+var av = args()
+if len(av) > 0 {
+    set port = int(av[0])
+}
+
+web.serve("127.0.0.1", port, 2, r)

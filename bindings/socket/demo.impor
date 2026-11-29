@@ -1,0 +1,42 @@
+# bindings/socket/demo.impor — 最小回显服务（v5.10.0）
+# 运行（在 bindings/socket 目录下）：
+#   python ..\..\Impor.py run demo.impor
+# 然后另开一个窗口：curl http://127.0.0.1:8123/hello
+#
+# 只证明「listen / accept / recv / send / close」这一圈是通的；
+# HTTP 协议本身在 impor/std/httpd.impor，示例在 apps/impor_httpd。
+
+import std.socket as sock
+
+var srv = sock.listen("127.0.0.1", 8123)
+print("ready:", sock.ready(), "srv:", srv, "port:", sock.port(srv))
+
+if srv <= 0 {
+    print("监听失败：", sock.last_error())
+    print("提示：", sock.why())
+    exit(1)
+}
+
+print("回显服务已启动：http://127.0.0.1:8123/  （Ctrl+C 结束）")
+
+var served = 0
+while served < 3 {
+    var c = sock.accept(srv, 2000)
+    if c > 0 {
+        var req = ""
+        var w = sock.wait(c, 3000)
+        if w == 1 {
+            set req = sock.recv(c, 8192)
+        }
+        print("[连接]", sock.peer(c), "收到", sock.bytelen(req), "字节")
+        var body = "Impor socket 回显：\n" + req
+        var head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
+        head += "Content-Length: " + to_str(sock.bytelen(body)) + "\r\nConnection: close\r\n\r\n"
+        sock.send(c, head + body)
+        sock.close(c)
+        served += 1
+    }
+}
+
+sock.close_server(srv)
+print("已处理", served, "个连接，退出")

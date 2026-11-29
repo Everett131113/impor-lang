@@ -1,0 +1,14 @@
+{
+  "port": 18101,
+  "max_conns": 12,
+  "cap": 16384,
+  "idle_ms": 6000,
+  "sleep_ms": 0,
+  "cors": true,
+  "origin": "*",
+  "limit_rps": 200,
+  "logfile": "apps/impor_httpbin/_live/access.log",
+  "stopfile": "apps/impor_httpbin/_live/stop.flag",
+  "static_root": "apps/impor_httpbin/public",
+  "verbose": true
+}

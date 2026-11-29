@@ -1,4 +1,6 @@
-// std/process.impor — 调外部命令（走 system()，只拿退出码，不抓输出）
+// std/process.impor — 调外部命令
+// - run/ok：走 system()，阻塞等退出，只拿退出码。
+// - spawn/wait/kill：后台拉起子进程，按句柄 id 显式等待或强杀。
 // 口径：拿不到 stdout/stderr；需要输出请让命令自己重定向到文件，再用 std.fs 读。
 
 def run(cmd) {
@@ -14,6 +16,24 @@ def run_or_fail(cmd) {
     return system(cmd)
 }
 
+// 后台拉起子进程，返回句柄 id（>0）；失败返回 -1。
+def spawn(cmd) {
+    return proc_spawn(cmd)
+}
+
+// 阻塞等待子进程退出，返回退出码。
+def wait(handle) {
+    return proc_wait(handle)
+}
+
+// 终止子进程，返回 0。
+def kill(handle) {
+    return proc_kill(handle)
+}
+
 export run
 export ok
 export run_or_fail
+export spawn
+export wait
+export kill

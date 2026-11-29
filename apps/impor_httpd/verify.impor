@@ -1,0 +1,354 @@
+// apps/impor_httpd/verify.impor — 纯 .impor 的 httpd 端到端验收（替代 verify.py）
+//
+// 做法：proc_spawn 后台拉起 server.impor，std/netbin 当客户端打全部用例，
+// 最后 proc_kill 收尾。覆盖：JSON / 路径参数 / echo / form / HEAD / 404 / 405 /
+// 静态文件 / 路径穿越 403 / 500 兜底 / 302 / keep-alive 单连接 / 8 并发 / 计数。
+//
+// 跑法（仓库根目录）：
+//   python Impor.py run apps/impor_httpd/verify.impor
+
+import std.netbin as nb
+import std.mem as mem
+import std.process as proc
+
+var PORT = 18123
+var DUMP = "C:\\TempShots\\_verify_st.bin"
+var SRV_LOG = "C:\\TempShots\\_verify_srv.log"
+var BUF = mem.alloc(65536)
+var SCR = mem.alloc(65536)
+
+var PASS = 0
+var FAIL = 0
+
+def ok(name, cond, info) {
+    if cond {
+        set PASS = PASS + 1
+        print("[PASS] " + name + "  " + to_str(info))
+    } else {
+        set FAIL = FAIL + 1
+        print("[FAIL] " + name + "  " + to_str(info))
+    }
+}
+
+def _splitlines(s) {
+    var out = []
+    var start = 0
+    var i = 0
+    while i < len(s) {
+        if strcut(s, i, i + 1) == "\n" {
+            arrappend(out, strcut(s, start, i))
+            set start = i + 1
+        }
+        set i = i + 1
+    }
+    arrappend(out, strcut(s, start, len(s)))
+    return out
+}
+
+def send(sock, method, path, ctype, body) {
+    var n = nb.u8len(body)
+    var head = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+    if len(ctype) > 0 {
+        set head = head + "Content-Type: " + ctype + "\r\n"
+    }
+    if n > 0 {
+        set head = head + "Content-Length: " + to_str(n) + "\r\n"
+    }
+    set head = head + "\r\n"
+    var sent = nb.send_text_fast(sock, head + body)
+    return sent > 0
+}
+
+def read_once(sock, max) {
+    var n = nb.recv_some(sock, SCR, max)
+    if n > 0 {
+        mem.save_buf(DUMP, SCR, n)
+    }
+    return n
+}
+
+// 读到「头部完整 + 主体按 Content-Length 到位」；head_only 时只等头。
+// 报文可能被拆成多个 TCP 段：每段先收进 SCR，再 memmove 累加到 BUF，避免头被主体覆盖。
+def read_resp(sock, head_only) {
+    var acc = 0
+    var tries = 0
+    while tries < 400 {
+        var n = nb.recv_some(sock, SCR, 65535)
+        if n <= 0 {
+            set tries = tries + 1
+            nb.sleep_ms(2)
+        } else {
+            set tries = 0
+            mem.move(BUF + acc, SCR, n)
+            set acc = acc + n
+            mem.save_buf(DUMP, BUF, acc)
+            var s = ""
+            try {
+                set s = fileread(DUMP)
+            } catch e {
+                return ""
+            }
+            set s = strreplace(s, "\r\n", "\n")
+            var at = strfind(s, "\n\n")
+            if at >= 0 {
+                if head_only {
+                    return s
+                }
+                var clen = 0
+                var lines = _splitlines(strcut(s, 0, at))
+                var i = 0
+                while i < len(lines) {
+                    var line = lower(lines[i])
+                    if strstart(line, "content-length:") {
+                        set clen = int(trim(strcut(line, 15, len(line))))
+                    }
+                    set i = i + 1
+                }
+                if nb.u8len(s) >= at + 2 + clen {
+                    return s
+                }
+            }
+        }
+    }
+    return ""
+}
+
+def status_of(resp) {
+    var sp = strfind(resp, " ")
+    if sp < 0 {
+        return 0
+    }
+    var rest = strcut(resp, sp + 1, len(resp))
+    var sp2 = strfind(rest, " ")
+    if sp2 < 0 {
+        return 0
+    }
+    return int(strcut(rest, 0, sp2))
+}
+
+def has_header(resp, name) {
+    return strfind(lower(resp), lower(name) + ":") >= 0
+}
+
+def header_val(resp, name) {
+    var lines = _splitlines(resp)
+    var i = 0
+    while i < len(lines) {
+        var line = lower(lines[i])
+        if strstart(line, lower(name) + ":") {
+            return trim(strcut(lines[i], len(name) + 1, len(lines[i])))
+        }
+        set i = i + 1
+    }
+    return ""
+}
+
+def body_of(resp) {
+    var at = strfind(resp, "\n\n")
+    if at < 0 {
+        return ""
+    }
+    return strcut(resp, at + 2, len(resp))
+}
+
+def main() {
+    nb.startup()
+
+    var child = proc.spawn("python Impor.py run apps/impor_httpd/server.impor " + to_str(PORT) + " > " + SRV_LOG + " 2>&1")
+    ok("拉起服务进程", child > 0, "child=" + to_str(child))
+
+    // 探活：轮询连得上 /health
+    var ready = 0
+    var tries = 0
+    while tries < 200 {
+        var sk = nb.connect(PORT)
+        if sk > 0 {
+            send(sk, "GET", "/health", "", "")
+            var rr = read_resp(sk, false)
+            if status_of(rr) == 200 {
+                set ready = sk
+                break
+            }
+            nb.close_sock(sk)
+        }
+        nb.sleep_ms(100)
+        set tries = tries + 1
+    }
+    ok("服务在 20s 内起来", ready > 0, "tries=" + to_str(tries))
+    if ready > 0 {
+        nb.close_sock(ready)
+    }
+
+    // ① GET /hello
+    var s1 = nb.connect(PORT)
+    send(s1, "GET", "/hello", "", "")
+    var r1 = read_resp(s1, false)
+    ok("GET /hello 200", status_of(r1) == 200, status_of(r1))
+    ok("中文不乱码", strfind(body_of(r1), "你好，Impor") >= 0, body_of(r1))
+    ok("Content-Length 按字节算", header_val(r1, "Content-Length") == to_str(nb.u8len(body_of(r1))),
+       header_val(r1, "Content-Length") + " / " + to_str(nb.u8len(body_of(r1))))
+    ok("Content-Type 正确", strfind(lower(header_val(r1, "Content-Type")), "text/plain") >= 0 and strfind(lower(header_val(r1, "Content-Type")), "utf-8") >= 0, header_val(r1, "Content-Type"))
+    nb.close_sock(s1)
+
+    // ② GET /json?name=中文
+    var s2 = nb.connect(PORT)
+    send(s2, "GET", "/json?name=中文", "", "")
+    var r2 = read_resp(s2, false)
+    ok("GET /json 200", status_of(r2) == 200, status_of(r2))
+    var j2 = json_decode(body_of(r2))
+    ok("query UTF-8 解码正确", to_str(j2["message"]) == "你好，中文", to_str(j2["message"]))
+    ok("json Content-Type", strfind(lower(header_val(r2, "Content-Type")), "application/json") >= 0, header_val(r2, "Content-Type"))
+    nb.close_sock(s2)
+
+    // ③ GET /users/42
+    var s3 = nb.connect(PORT)
+    send(s3, "GET", "/users/42", "", "")
+    var r3 = read_resp(s3, false)
+    var j3 = json_decode(body_of(r3))
+    ok("路径参数 :id", status_of(r3) == 200 and to_str(j3["id"]) == "42", to_str(j3))
+    nb.close_sock(s3)
+
+    // ④ POST /echo
+    var echo_body = "{\"名字\":\"张三\"}"
+    var s4 = nb.connect(PORT)
+    send(s4, "POST", "/echo", "application/json", echo_body)
+    var r4 = read_resp(s4, false)
+    var j4 = json_decode(body_of(r4))
+    ok("POST 原样收到 body", status_of(r4) == 200 and to_str(j4["body"]) == echo_body, to_str(j4["body"]))
+    nb.close_sock(s4)
+
+    // ⑤ POST /form
+    var form_body = "名字=李四&age=18"
+    var s5 = nb.connect(PORT)
+    send(s5, "POST", "/form", "application/x-www-form-urlencoded", form_body)
+    var r5 = read_resp(s5, false)
+    var j5 = json_decode(body_of(r5))
+    ok("form 解析（中文）", status_of(r5) == 200 and to_str(j5["form"]["名字"]) == "李四", to_str(j5["form"]))
+    nb.close_sock(s5)
+
+    // ⑥ HEAD /hello
+    var s6 = nb.connect(PORT)
+    send(s6, "HEAD", "/hello", "", "")
+    var r6 = read_resp(s6, true)
+    ok("HEAD 不发 body", status_of(r6) == 200 and len(body_of(r6)) == 0, "len=" + to_str(len(body_of(r6))))
+    ok("HEAD 仍给 Content-Length", int(header_val(r6, "Content-Length")) > 0, header_val(r6, "Content-Length"))
+    nb.close_sock(s6)
+
+    // ⑦ 404
+    var s7 = nb.connect(PORT)
+    send(s7, "GET", "/nope", "", "")
+    var r7 = read_resp(s7, false)
+    ok("未知路径 404", status_of(r7) == 404, status_of(r7))
+    nb.close_sock(s7)
+
+    // ⑧ 405 + Allow
+    var s8 = nb.connect(PORT)
+    send(s8, "PUT", "/hello", "", "")
+    var r8 = read_resp(s8, false)
+    ok("方法不允许 405", status_of(r8) == 405, status_of(r8))
+    ok("405 带 Allow", has_header(r8, "Allow") and strfind(header_val(r8, "Allow"), "GET") >= 0, header_val(r8, "Allow"))
+    nb.close_sock(s8)
+
+    // ⑨ 静态文件
+    var s9 = nb.connect(PORT)
+    send(s9, "GET", "/static/index.html", "", "")
+    var r9 = read_resp(s9, false)
+    ok("静态文件 200", status_of(r9) == 200, status_of(r9))
+    ok("静态文件 MIME", strfind(lower(header_val(r9, "Content-Type")), "text/html") >= 0, header_val(r9, "Content-Type"))
+    ok("静态文件内容正确", strfind(body_of(r9), "mount") >= 0, strcut(body_of(r9), 0, 40))
+    nb.close_sock(s9)
+
+    // ⑩ css MIME
+    var s10 = nb.connect(PORT)
+    send(s10, "GET", "/static/style.css", "", "")
+    var r10 = read_resp(s10, false)
+    ok("css MIME", strfind(lower(header_val(r10, "Content-Type")), "text/css") >= 0, header_val(r10, "Content-Type"))
+    nb.close_sock(s10)
+
+    // ⑪ 路径穿越 403
+    var s11 = nb.connect(PORT)
+    send(s11, "GET", "/static/../server.impor", "", "")
+    var r11 = read_resp(s11, false)
+    ok("路径穿越被挡 403", status_of(r11) == 403, status_of(r11))
+    nb.close_sock(s11)
+
+    // ⑫ /boom → 500
+    var s12 = nb.connect(PORT)
+    send(s12, "GET", "/boom", "", "")
+    var r12 = read_resp(s12, false)
+    ok("处理器异常兜成 500", status_of(r12) == 500, status_of(r12))
+    ok("500 不是空响应", len(body_of(r12)) > 0, strcut(body_of(r12), 0, 40))
+    nb.close_sock(s12)
+
+    // ⑬ 302
+    var s13 = nb.connect(PORT)
+    send(s13, "GET", "/move", "", "")
+    var r13 = read_resp(s13, true)
+    ok("302 带 Location", status_of(r13) == 302 and header_val(r13, "Location") == "/hello", header_val(r13, "Location"))
+    nb.close_sock(s13)
+
+    // ⑭ keep-alive：同一连接连发三个
+    var sk = nb.connect(PORT)
+    send(sk, "GET", "/hello", "", "")
+    var ka1 = read_resp(sk, false)
+    send(sk, "GET", "/json?name=a", "", "")
+    var ka2 = read_resp(sk, false)
+    send(sk, "GET", "/health", "", "")
+    var ka3 = read_resp(sk, false)
+    ok("keep-alive 单连接连发 3 个", status_of(ka1) == 200 and status_of(ka2) == 200 and status_of(ka3) == 200,
+       to_str(status_of(ka1)) + "/" + to_str(status_of(ka2)) + "/" + to_str(status_of(ka3)))
+    nb.close_sock(sk)
+
+    // ⑮ 8 并发
+    var socks = []
+    var i = 0
+    while i < 8 {
+        var sc = nb.connect(PORT)
+        if sc > 0 {
+            arrappend(socks, sc)
+            send(sc, "GET", "/health", "", "")
+        }
+        set i = i + 1
+    }
+    var good = 0
+    var j = 0
+    while j < len(socks) {
+        var sl = int(socks[j])
+        var n = read_once(sl, 4096)
+        if n > 0 {
+            var t = ""
+            try {
+                set t = fileread(DUMP)
+            } catch e {
+                set t = ""
+            }
+            if strfind(t, "200 OK") >= 0 {
+                set good = good + 1
+            }
+        }
+        nb.close_sock(sl)
+        set j = j + 1
+    }
+    ok("8 并发全部 200", good == len(socks) and good == 8, to_str(good) + "/8")
+
+    // ⑯ /health 计数在涨
+    var s16 = nb.connect(PORT)
+    send(s16, "GET", "/health", "", "")
+    var r16 = read_resp(s16, false)
+    var j16 = json_decode(body_of(r16))
+    ok("/health 计数在涨", status_of(r16) == 200 and int(j16["served"]) > 0, to_str(j16["served"]))
+    nb.close_sock(s16)
+
+    if child > 0 {
+        proc.kill(child)
+    }
+    nb.cleanup()
+
+    print("")
+    print("通过 " + to_str(PASS) + " / " + to_str(PASS + FAIL))
+    if FAIL > 0 {
+        exit(1)
+    }
+}
+
+main()

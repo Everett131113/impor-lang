@@ -1,0 +1,89 @@
+// bindings/socket/selftest.impor — std.socket 绑定回环自测（纯 .impor）
+//
+// 服务端走 std.socket（impor_bind_socket.dll），客户端用 std.netbin 当对端，
+// 验：listen / 临时端口 / accept / peer / 收发回环 / accept 超时 / 关闭。
+// 中文跨块拼接的 carry 缓冲在 C 层，由 selftest_utf8.py 单独验。
+//
+// 跑法（仓库根目录）：
+//   python Impor.py run bindings/socket/selftest.impor
+
+import std.socket as sock
+import std.netbin as nb
+import std.mem as mem
+
+var DUMP = "C:\\TempShots\\_socket_st.bin"
+var SCR = mem.alloc(65536)
+
+var PASS = 0
+var FAIL = 0
+
+def ok(name, cond, info) {
+    if cond {
+        set PASS = PASS + 1
+        print("[PASS] " + name + "  " + to_str(info))
+    } else {
+        set FAIL = FAIL + 1
+        print("[FAIL] " + name + "  " + to_str(info))
+    }
+}
+
+def main() {
+    if !sock.ready() {
+        print("加载绑定失败：", sock.why())
+        exit(1)
+    }
+    nb.startup()
+
+    var srv = sock.listen("127.0.0.1", 0)
+    ok("listen 成功", srv > 0, "srv=" + to_str(srv))
+    var port = sock.port(srv)
+    ok("拿到临时端口", port > 0, "port=" + to_str(port))
+
+    var cli = nb.connect(port)
+    ok("客户端连上", cli > 0, "cli=" + to_str(cli))
+
+    var c = sock.accept(srv, 3000)
+    ok("accept 到连接", c > 0, "conn=" + to_str(c))
+    ok("peer 非空", len(sock.peer(c)) > 0, sock.peer(c))
+
+    nb.send_text_fast(cli, "hello-impor")
+    var w = sock.wait(c, 3000)
+    var req = ""
+    if w == 1 {
+        set req = sock.recv(c, 65536)
+    }
+    ok("服务端收到客户端报文", w == 1 and req == "hello-impor", req)
+
+    var sent = sock.send(c, "pong")
+    ok("服务端回写 pong", sent > 0, "sent=" + to_str(sent))
+
+    var n = nb.recv_some(cli, SCR, 65535)
+    var back = ""
+    if n > 0 {
+        mem.save_buf(DUMP, SCR, n)
+        try {
+            set back = fileread(DUMP)
+        } catch e {
+            set back = ""
+        }
+    }
+    ok("客户端读回 pong", back == "pong", back)
+
+    sock.close(c)
+    ok("close 后标记关闭", sock.closed(c) == 1, "closed=" + to_str(sock.closed(c)))
+
+    var idle = sock.accept(srv, 500)
+    ok("空闲 accept 超时返回 0", idle == 0, "idle=" + to_str(idle))
+
+    sock.close_server(srv)
+    nb.close_sock(cli)
+    nb.cleanup()
+
+    print("")
+    print("通过 " + to_str(PASS) + " / " + to_str(PASS + FAIL))
+    if FAIL > 0 {
+        exit(1)
+    }
+}
+
+main()

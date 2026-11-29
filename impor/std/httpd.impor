@@ -1,0 +1,1144 @@
+# std/httpd.impor — 纯 Impor 的 HTTP/1.1 服务端（v5.10.0）
+#
+# 分层：
+#   bindings/socket/impor_bind_socket.c  只做 listen/accept/recv/send（C，Winsock）
+#   impor/std/socket.impor               把绑定包成 Impor 函数
+#   impor/std/httpd.impor（本文件）      纯 Impor：请求解析、路由、响应、静态文件
+#
+# 为什么协议层写在 Impor 里：socket 绑定只负责字节搬运，HTTP 的语义
+# （方法、头、Content-Length、keep-alive、路由）是语言层的活，改协议不用重编 DLL。
+#
+# 用法：
+#   import std.httpd as web
+#   var r = web.router()
+#   web.route(r, "GET", "/hello", hello)
+#   web.serve("127.0.0.1", 8080, 4, r)
+#
+#   def hello(req) { return web.html(200, "<h1>你好</h1>") }
+#
+# 处理器签名：def handler(req) → 返回 web.text/html/json_resp/redirect 的字典。
+# req = {"method","path","raw_path","query","raw_query","headers","body","form",
+#        "version","peer","params","pipelined","reject"}
+#
+# 边界（写清楚）：
+# - 只支持 HTTP/1.0、HTTP/1.1 明文请求；没有 TLS（要 https 就在前面放 nginx 反代）。
+# - 支持 keep-alive；不支持 HTTP 管道化（同一连接预塞多个请求）——遇到时按一个请求处理后关闭。
+# - 请求/响应都按 UTF-8 文本处理，二进制响应（图片/压缩包）发不出去（Impor 字符串装不下 NUL）。
+# - chunked 请求体不支持，明确返回 411，不猜。
+# - 单进程最多 8 个监听、64 条并发连接（绑定层上限）；并发靠 thread_spawn 的工作线程池。
+
+import std.socket as sock
+import std.json as json
+import std.thread as thr
+import std.random as rnd
+import std.fs as fs
+
+var VERSION = "5.10.0"
+var __stop = false
+var __verbose = false
+var __served = 0
+
+# 服务端内存会话：sid -> 数据字典。单进程内存态，进程重启即失效。
+var __sessions = { }
+var __sid_cookie = "IMPOR_SID"
+
+var STATUS_TEXT = {
+    "200": "OK", "201": "Created", "202": "Accepted", "204": "No Content",
+    "206": "Partial Content", "301": "Moved Permanently", "302": "Found",
+    "304": "Not Modified", "307": "Temporary Redirect", "308": "Permanent Redirect",
+    "400": "Bad Request", "401": "Unauthorized", "403": "Forbidden",
+    "404": "Not Found", "405": "Method Not Allowed", "408": "Request Timeout",
+    "411": "Length Required", "413": "Payload Too Large", "415": "Unsupported Media Type",
+    "429": "Too Many Requests", "500": "Internal Server Error",
+    "501": "Not Implemented", "503": "Service Unavailable"
+}
+
+var MIME = {
+    "html": "text/html; charset=utf-8", "htm": "text/html; charset=utf-8",
+    "css": "text/css; charset=utf-8", "js": "application/javascript; charset=utf-8",
+    "json": "application/json; charset=utf-8", "txt": "text/plain; charset=utf-8",
+    "md": "text/markdown; charset=utf-8", "csv": "text/csv; charset=utf-8",
+    "svg": "image/svg+xml", "xml": "application/xml; charset=utf-8",
+    "ico": "image/x-icon", "png": "image/png", "jpg": "image/jpeg",
+    "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp",
+    "woff2": "font/woff2", "pdf": "application/pdf", "zip": "application/zip"
+}
+
+# ---------- 小工具（全部纯内建实现，不调宿主字符串方法，保证 C 后端逐字节一致） ----------
+
+def _split(s, sep) {
+    var out = []
+    var m = len(sep)
+    if m == 0 {
+        return out
+    }
+    var start = 0
+    var i = 0
+    while i <= len(s) - m {
+        if strcut(s, i, i + m) == sep {
+            arrappend(out, strcut(s, start, i))
+            set start = i + m
+            set i = start
+        } else {
+            set i = i + 1
+        }
+    }
+    arrappend(out, strcut(s, start, len(s)))
+    return out
+}
+
+def _hexval(ch) {
+    var c = ord(ch)
+    if c >= 48 and c <= 57 {
+        return c - 48
+    }
+    if c >= 97 and c <= 102 {
+        return c - 87
+    }
+    if c >= 65 and c <= 70 {
+        return c - 55
+    }
+    return - 1
+}
+
+# 取 "%XX" 位置上的字节值；不是合法 %XX 返回 -1
+def _pct_byte(s, i) {
+    if i + 2 >= len(s) {
+        return - 1
+    }
+    if strcut(s, i, i + 1) != "%" {
+        return - 1
+    }
+    var h = _hexval(strcut(s, i + 1, i + 2))
+    var l = _hexval(strcut(s, i + 2, i + 3))
+    if h < 0 or l < 0 {
+        return - 1
+    }
+    return h * 16 + l
+}
+
+# percent-decode。UTF-8 的多字节序列要按字节拼回码点再 chr()：
+# 直接把 %E4 当成码点 0xE4 会得到 "ä" 而不是 "中"，这是最容易写错的地方。
+# plus=true 时把 '+' 也当空格（query / form 里是这样）。
+def _decode(s, plus) {
+    var out = ""
+    var i = 0
+    while i < len(s) {
+        var ch = strcut(s, i, i + 1)
+        if ch == "%" {
+            var b0 = _pct_byte(s, i)
+            if b0 < 0 {
+                out += ch
+                set i = i + 1
+            } else {
+                if b0 >= 240 {
+                    # 4 字节
+                    var b1 = _pct_byte(s, i + 3)
+                    var b2 = _pct_byte(s, i + 6)
+                    var b3 = _pct_byte(s, i + 9)
+                    if b1 >= 128 and b1 < 192 and b2 >= 128 and b2 < 192 and b3 >= 128 and b3 < 192 {
+                        out += chr((b0 - 240) * 262144 +(b1 - 128) * 4096 +(b2 - 128) * 64 +(b3 - 128))
+                        set i = i + 12
+                    } else {
+                        out += ch
+                        set i = i + 1
+                    }
+                } else {
+                    if b0 >= 224 {
+                        var c1 = _pct_byte(s, i + 3)
+                        var c2 = _pct_byte(s, i + 6)
+                        if c1 >= 128 and c1 < 192 and c2 >= 128 and c2 < 192 {
+                            out += chr((b0 - 224) * 4096 +(c1 - 128) * 64 +(c2 - 128))
+                            set i = i + 9
+                        } else {
+                            out += ch
+                            set i = i + 1
+                        }
+                    } else {
+                        if b0 >= 192 {
+                            var d1 = _pct_byte(s, i + 3)
+                            if d1 >= 128 and d1 < 192 {
+                                out += chr((b0 - 192) * 64 +(d1 - 128))
+                                set i = i + 6
+                            } else {
+                                out += ch
+                                set i = i + 1
+                            }
+                        } else {
+                            out += chr(b0)
+                            set i = i + 3
+                        }
+                    }
+                }
+            }
+        } else {
+            if plus and ch == "+" {
+                out += " "
+            } else {
+                out += ch
+            }
+            set i = i + 1
+        }
+    }
+    return out
+}
+
+# 按「字节」截断 UTF-8 串：只在客户端管道化时用来把请求体切干净
+def _char_width(c) {
+    if c >= 65536 {
+        return 4
+    }
+    if c >= 2048 {
+        return 3
+    }
+    if c >= 128 {
+        return 2
+    }
+    return 1
+}
+
+def _cut_bytes(s, nbytes) {
+    var i = 0
+    var acc = 0
+    while i < len(s) {
+        var c = ord(strcut(s, i, i + 1))
+        var w = _char_width(c)
+        if acc + w > nbytes {
+            return strcut(s, 0, i)
+        }
+        set acc = acc + w
+        set i = i + 1
+    }
+    return s
+}
+
+# 丢掉前 nbytes 个 UTF-8 字节，返回剩余字符串
+def _drop_bytes(s, nbytes) {
+    var i = 0
+    var acc = 0
+    var L = len(s)
+    while i < L {
+        var c = ord(strcut(s, i, i + 1))
+        var w = _char_width(c)
+        if acc + w > nbytes {
+            break
+        }
+        set acc = acc + w
+        set i = i + 1
+    }
+    return strcut(s, i, L)
+}
+
+export def escape(s) {
+    var t = strreplace(to_str(s), "&", "&amp;")
+    set t = strreplace(t, "<", "&lt;")
+    set t = strreplace(t, ">", "&gt;")
+    set t = strreplace(t, "\"", "&quot;")
+    return t
+}
+
+def _status_text(code) {
+    return to_str(json.get(STATUS_TEXT, to_str(code), "Status"))
+}
+
+def _ext_of(path) {
+    var i = len(path) - 1
+    while i >= 0 {
+        var ch = strcut(path, i, i + 1)
+        if ch == "." {
+            return lower(strcut(path, i + 1, len(path)))
+        }
+        if ch == "/" or ch == "\\" {
+            return ""
+        }
+        set i = i - 1
+    }
+    return ""
+}
+
+def _mime_of(path) {
+    return to_str(json.get(MIME, _ext_of(path), "application/octet-stream"))
+}
+
+# ---------- 响应构造 ----------
+
+export def response(status, ctype, body) {
+    return { "status": status, "headers": { "Content-Type": ctype }, "body": body }
+}
+
+export def text(status, body) {
+    return response(status, "text/plain; charset=utf-8", body)
+}
+
+export def html(status, body) {
+    return response(status, "text/html; charset=utf-8", body)
+}
+
+export def json_resp(status, value) {
+    return response(status, "application/json; charset=utf-8", json.stringify(value))
+}
+
+export def redirect(status, location) {
+    return { "status": status, "headers": { "Location": location }, "body": "" }
+}
+
+export def notfound() {
+    return text(404, "404 Not Found")
+}
+
+export def bad_request(why) {
+    return text(400, "400 Bad Request：" + to_str(why))
+}
+
+# 处理器里改响应头：web.header(resp, "X-Trace", "abc")
+export def header(resp, name, value) {
+    var h = json.get(resp, "headers", nil)
+    if h == nil {
+        set h = { }
+    }
+    h[name] = value
+    resp["headers"] = h
+    return resp
+}
+
+# ---------- Cookie ----------
+
+def _parse_cookies(raw) {
+    var out = { }
+    if len(to_str(raw)) == 0 {
+        return out
+    }
+    for pair in _split(to_str(raw), ";") {
+        var p = trim(pair)
+        if len(p) > 0 {
+            var eq = strfind(p, "=")
+            if eq < 0 {
+                out[_decode(trim(p), true)] = ""
+            } else {
+                out[_decode(trim(strcut(p, 0, eq)), true)] = _decode(trim(strcut(p, eq + 1, len(p))), true)
+            }
+        }
+    }
+    return out
+}
+
+# 读请求里的全部 Cookie（字典）
+export def cookies(req) {
+    return json.get(req, "cookies", { })
+}
+
+# 取单个 Cookie，缺省返回 dflt
+export def cookie_get(req, name, dflt) {
+    var ck = cookies(req)
+    if json.has(ck, name) {
+        return ck[name]
+    }
+    return dflt
+}
+
+# 写 Set-Cookie。opts 可含 path / max_age / http_only / same_site / secure；
+# 多条 Set-Cookie 各自成行，不靠响应头字典去重。
+export def set_cookie(resp, name, value, opts) {
+    var jar = json.get(resp, "set_cookies", nil)
+    if jar == nil {
+        set jar = []
+    }
+    var line = to_str(name) + "=" + to_str(value)
+    var path = "/"
+    if opts != nil {
+        path = to_str(json.get(opts, "path", "/"))
+        var age = json.get(opts, "max_age",-1)
+        if age !=-1 {
+            line += "; Max-Age=" + to_str(age)
+        }
+        if json.get(opts, "http_only", false) {
+            line += "; HttpOnly"
+        }
+        var ss = json.get(opts, "same_site", "")
+        if len(to_str(ss)) > 0 {
+            line += "; SameSite=" + to_str(ss)
+        }
+        if json.get(opts, "secure", false) {
+            line += "; Secure"
+        }
+    }
+    line += "; Path=" + path
+    arrappend(jar, line)
+    resp["set_cookies"] = jar
+    return resp
+}
+
+# ---------- 表单 / query 取值 ----------
+
+# 先 form，再 query，都没有返回 def
+export def form_get(req, name, dflt) {
+    var form = json.get(req, "form", { })
+    if json.has(form, name) {
+        return form[name]
+    }
+    var qry = json.get(req, "query", { })
+    if json.has(qry, name) {
+        return qry[name]
+    }
+    return dflt
+}
+
+# 批量取一组字段：web.values(req, ["name", "age"]) → {"name":.., "age":..}
+export def values(req, names) {
+    var out = { }
+    for nm in names {
+        out[nm] = form_get(req, nm, "")
+    }
+    return out
+}
+
+# ---------- 内存会话（带 TTL 过期） ----------
+
+var __session_ttl = 3600
+var __session_file = ""
+
+def _now() {
+    return floor(clock())
+}
+
+def _sid_of(req) {
+    var stash = to_str(json.get(req, "_sid", ""))
+    if len(stash) > 0 {
+        return stash
+    }
+    return to_str(cookie_get(req, __sid_cookie, ""))
+}
+
+def _load_sessions() {
+    if len(__session_file) == 0 {
+        return
+    }
+    if !fs.exists(__session_file) {
+        return
+    }
+    try {
+        var loaded = fs.read_json(__session_file)
+        if loaded != nil {
+            set __sessions = loaded
+        }
+    } catch e {
+        // 会话文件损坏就从空会话起，不把进程带走
+    }
+}
+
+def _persist() {
+    if len(__session_file) == 0 {
+        return
+    }
+    try {
+        fs.write_json(__session_file, __sessions)
+    } catch e {
+        // 落盘失败不影响内存态；玩具级存储不强行报错
+    }
+}
+
+# 取会话条目；过期即摘除并返回 nil
+def _entry(sid) {
+    if len(sid) == 0 {
+        return nil
+    }
+    var e = json.get(__sessions, sid, nil)
+    if e == nil {
+        return nil
+    }
+    var exp = int(json.get(e, "exp", 0))
+    if exp > 0 and _now() > exp {
+        __sessions[sid] = nil
+        _persist()
+        return nil
+    }
+    return e
+}
+
+# 设置会话存活秒数（默认 3600）
+export def session_ttl(sec) {
+    set __session_ttl = int(sec)
+    return __session_ttl
+}
+
+# 开启会话落盘：把 sid→条目写到 JSON 文件；启动时先读回。不传路径即纯内存态。
+export def session_store(path) {
+    set __session_file = to_str(path)
+    _load_sessions()
+    return __session_file
+}
+
+# 取当前会话数据；没有 / 已过期返回空字典（不自动发 Cookie）。
+export def session(req) {
+    var sid = _sid_of(req)
+    var e = _entry(sid)
+    if e == nil {
+        return { }
+    }
+    return e["data"]
+}
+
+# 开始一个会话：没有 sid 就新建，把 Set-Cookie 写到 resp 上，返回 sid。
+export def begin_session(req, resp) {
+    var sid = _sid_of(req)
+    if len(sid) == 0 {
+        set sid = rnd.token(24)
+        __sessions[sid] = { "exp": _now() + __session_ttl, "data": { } }
+        set_cookie(resp, __sid_cookie, sid, { "path": "/", "http_only": true, "same_site": "Lax", "max_age": __session_ttl })
+    } else {
+        var e = _entry(sid)
+        if e == nil {
+            __sessions[sid] = { "exp": _now() + __session_ttl, "data": { } }
+        } else {
+            e["exp"] = _now() + __session_ttl
+        }
+    }
+    _persist()
+    req["_sid"] = sid
+    return sid
+}
+
+# 写会话字段；会话不存在先隐式建一条（响应上的 Cookie 由 begin_session 负责）。
+export def session_set(req, key, val) {
+    var sid = _sid_of(req)
+    if len(sid) == 0 {
+        set sid = rnd.token(24)
+        req["_sid"] = sid
+    }
+    var e = json.get(__sessions, sid, nil)
+    if e == nil {
+        set e = { "exp": _now() + __session_ttl, "data": { } }
+        __sessions[sid] = e
+    }
+    e["data"][key] = val
+    _persist()
+    return e["data"]
+}
+
+# 销毁当前会话
+export def session_drop(req) {
+    var sid = _sid_of(req)
+    if len(sid) > 0 {
+        if json.get(__sessions, sid, nil) != nil {
+            __sessions[sid] = nil
+            _persist()
+        }
+    }
+    return true
+}
+
+# ---------- 中间件链 ----------
+
+def _chain(handler, mws, idx) {
+    if idx >= len(mws) {
+        return handler
+    }
+    var outer = mws[idx]
+    var inner = _chain(handler, mws, idx + 1)
+    def wrapped(req) {
+        return outer(req, inner)
+    }
+    return wrapped
+}
+
+# 注册中间件：def mw(req, next) { ...; return next(req) }
+export def add_middleware(r, mw) {
+    var list = r["middlewares"]
+    arrappend(list, mw)
+    set r["middlewares"] = list
+    return r
+}
+
+# 鉴权中间件工厂：会话里没有 key 字段就回 401，否则放行。
+# 用法：web.add_middleware(r, web.require_key("user"))
+export def require_key(key) {
+    def mw(req, nxt) {
+        var s = session(req)
+        if !json.has(s, key) {
+            return json_resp(401, { "error": "unauthorized", "need": key })
+        }
+        return nxt(req)
+    }
+    return mw
+}
+
+# 访问日志中间件：走完下一跳后打印 方法 / 路径 / 状态码。
+export def logger() {
+    def mw(req, nxt) {
+        var resp = nxt(req)
+        var code = int(json.get(resp, "status", 0))
+        print(to_str(req["method"]) + " " + to_str(req["path"]) + " → " + to_str(code))
+        return resp
+    }
+    return mw
+}
+
+# ---------- chunked 响应 ----------
+
+def _hexenc(n) {
+    var digits = "0123456789abcdef"
+    if n == 0 {
+        return "0"
+    }
+    var out = ""
+    var v = n
+    while v > 0 {
+        out = strcut(digits, v % 16, v % 16 + 1) + out
+        set v = floor(v / 16)
+    }
+    return out
+}
+
+# 分块传输响应：不知道/不写 Content-Length 时用；body 仍在处理器内一次备好。
+export def chunked(status, ctype, body) {
+    var resp = response(status, ctype, body)
+    resp["chunked"] = true
+    return resp
+}
+
+# ---------- 路由 ----------
+
+export def router() {
+    return { "routes": [], "mounts": [], "middlewares": [] }
+}
+
+export def route(r, method, pattern, handler) {
+    var list = r["routes"]
+    arrappend(list, { "method": upper(method), "pattern": pattern, "handler": handler })
+    set r["routes"] = list
+    return r
+}
+
+export def mount(r, prefix, rootdir) {
+    var list = r["mounts"]
+    arrappend(list, { "prefix": prefix, "root": rootdir })
+    set r["mounts"] = list
+    return r
+}
+
+# 匹配 /users/:id 这种模式；命中返回参数字典，不命中返回 nil
+def _match(pattern, path) {
+    var ps = _split(pattern, "/")
+    var xs = _split(path, "/")
+    if len(ps) != len(xs) {
+        return nil
+    }
+    var out = { }
+    var i = 0
+    while i < len(ps) {
+        var seg = ps[i]
+        if strstart(seg, ":") {
+            out[strcut(seg, 1, len(seg))] = xs[i]
+        } else {
+            if seg != xs[i] {
+                return nil
+            }
+        }
+        set i = i + 1
+    }
+    return out
+}
+
+def _try_static(r, path) {
+    for m in r["mounts"] {
+        var prefix = to_str(m["prefix"])
+        if strstart(path, prefix) {
+            var rel = strcut(path, len(prefix), len(path))
+            if strfind(rel, "..") >= 0 {
+                return text(403, "403 Forbidden：路径里不允许 ..")
+            }
+            var full = to_str(m["root"]) + "/" + rel
+            if !fileexists(full) {
+                return notfound()
+            }
+            return response(200, _mime_of(full), fileread(full))
+        }
+    }
+    return nil
+}
+
+def _dispatch(r, req) {
+    var path = to_str(req["path"])
+    var want = to_str(req["method"])
+    if want == "HEAD" {
+        set want = "GET"
+    }
+    var allowed = []
+    for rt in r["routes"] {
+        var pattern = to_str(rt["pattern"])
+        var params = _match(pattern, path)
+        if params != nil {
+            var m = to_str(rt["method"])
+            if m != want and m != "*" {
+                arrappend(allowed, m)
+            } else {
+                req["params"] = params
+                var h = _chain(rt["handler"], r["middlewares"], 0)
+                try {
+                    var resp = h(req)
+                    if resp == nil {
+                        return text(500, "处理器返回了 nil")
+                    }
+                    return resp
+                } catch e {
+                    return text(500, "处理器抛出异常：" + to_str(e.msg))
+                }
+            }
+        }
+    }
+    var st = _try_static(r, path)
+    if st != nil {
+        return st
+    }
+    if len(allowed) > 0 {
+        var resp405 = text(405, "405 Method Not Allowed")
+        header(resp405, "Allow", strjoin(allowed, ", "))
+        return resp405
+    }
+    return notfound()
+}
+
+# ---------- 请求解析 ----------
+
+def _parse_query(qs) {
+    var out = { }
+    if len(qs) == 0 {
+        return out
+    }
+    for pair in _split(qs, "&") {
+        if len(pair) > 0 {
+            var eq = strfind(pair, "=")
+            if eq < 0 {
+                out[_decode(pair, true)] = ""
+            } else {
+                out[_decode(strcut(pair, 0, eq), true)] = _decode(strcut(pair, eq + 1, len(pair)), true)
+            }
+        }
+    }
+    return out
+}
+
+# 读一个完整请求；nil 表示连接该关了（对端关了 / 超时 / 报文不合法）
+def _read_line(c, rest) {
+    while strfind(rest, "\r\n") < 0 {
+        if sock.wait(c, 5000) != 1 {
+            return nil
+        }
+        var ch = sock.recv(c, 2048)
+        var n = sock.last_len(c)
+        if n > 0 {
+            set rest = rest + ch
+        }
+        if sock.closed(c) {
+            return nil
+        }
+    }
+    var at = strfind(rest, "\r\n")
+    return { "line": strcut(rest, 0, at), "rest": strcut(rest, at + 2, len(rest)) }
+}
+
+def _read_n(c, rest, n) {
+    while sock.bytelen(rest) < n {
+        if sock.wait(c, 5000) != 1 {
+            return nil
+        }
+        var ch = sock.recv(c, 262144)
+        var k = sock.last_len(c)
+        if k > 0 {
+            set rest = rest + ch
+        }
+        if sock.closed(c) {
+            return nil
+        }
+    }
+    return { "data": _cut_bytes(rest, n), "rest": _drop_bytes(rest, n) }
+}
+
+def _hex_int(s) {
+    var v = 0
+    var i = 0
+    while i < len(s) {
+        var d = _hexval(strcut(s, i, i + 1))
+        if d < 0 {
+            return - 1
+        }
+        set v = v * 16 + d
+        set i = i + 1
+    }
+    return v
+}
+
+# 解码 chunked 请求体；返回聚合后的 body，协议不合法返回 nil
+def _read_chunked(c, rest) {
+    var body = ""
+    while true {
+        var lr = _read_line(c, rest)
+        if lr == nil {
+            return nil
+        }
+        var size_line = trim(lr["line"])
+        set rest = lr["rest"]
+        var semi = strfind(size_line, ";")
+        if semi >= 0 {
+            set size_line = trim(strcut(size_line, 0, semi))
+        }
+        var size = _hex_int(size_line)
+        if size < 0 {
+            return nil
+        }
+        if size == 0 {
+            var tr = _read_line(c, rest)
+            while tr != nil and len(trim(tr["line"])) > 0 {
+                set rest = tr["rest"]
+                set tr = _read_line(c, rest)
+            }
+            if tr == nil {
+                return nil
+            }
+            return body
+        }
+        var nr = _read_n(c, rest, size)
+        if nr == nil {
+            return nil
+        }
+        set body = body + nr["data"]
+        set rest = nr["rest"]
+        var cr = _read_line(c, rest)
+        if cr == nil {
+            return nil
+        }
+        set rest = cr["rest"]
+    }
+}
+
+# 读一个完整请求；nil 表示连接该关了（对端关了 / 超时 / 报文不合法）
+def _read_request(c) {
+    var buf = ""
+    var nbytes = 0
+    var head_at =-1
+    while head_at < 0 {
+        if sock.wait(c, 5000) != 1 {
+            return nil
+        }
+        var chunk = sock.recv(c, 2048)
+        var n = sock.last_len(c)
+        if n > 0 {
+            set buf = buf + chunk
+            set nbytes = nbytes + n
+        }
+        if sock.closed(c) {
+            return nil
+        }
+        set head_at = strfind(buf, "\r\n\r\n")
+        if head_at < 0 and nbytes > 16384 {
+            return nil
+        }
+    }
+
+    var header_text = strcut(buf, 0, head_at)
+    var rest = strcut(buf, head_at + 4, len(buf))
+    var lines = _split(header_text, "\r\n")
+    if len(lines) < 1 {
+        return nil
+    }
+
+    var parts = _split(lines[0], " ")
+    if len(parts) < 3 {
+        return nil
+    }
+    var method = upper(parts[0])
+    var target = parts[1]
+    var version = parts[2]
+    if version != "HTTP/1.1" and version != "HTTP/1.0" {
+        return nil
+    }
+
+    var headers = { }
+    var i = 1
+    while i < len(lines) {
+        var line = lines[i]
+        if len(line) > 0 {
+            var colon = strfind(line, ":")
+            if colon > 0 {
+                headers[lower(trim(strcut(line, 0, colon)))] = trim(strcut(line, colon + 1, len(line)))
+            }
+        }
+        set i = i + 1
+    }
+
+    # 先把「明确不支持」的两类挡掉，不猜语义
+    var cookies = _parse_cookies(json.get(headers, "cookie", ""))
+    var te = lower(to_str(json.get(headers, "transfer-encoding", "")))
+    var chunked_req = strfind(te, "chunked") >= 0
+    var body = ""
+    var pipelined = false
+    var body_bytes = 0
+    if chunked_req {
+        var cb = _read_chunked(c, rest)
+        if cb == nil {
+            return nil
+        }
+        set body = cb
+        set body_bytes = sock.bytelen(body)
+    } else {
+        if len(te) > 0 {
+            return { "method": method, "version": version, "target": target, "reject": 411 }
+        }
+        var cl = 0
+        var cl_raw = trim(to_str(json.get(headers, "content-length", "")))
+        if len(cl_raw) > 0 {
+            try {
+                set cl = int(cl_raw)
+            } catch e {
+                return nil
+            }
+            if cl < 0 {
+                return nil
+            }
+        }
+        if cl > 8388608 {
+            return { "method": method, "version": version, "target": target, "reject": 413 }
+        }
+
+        set body_bytes = sock.bytelen(rest)
+        while body_bytes < cl {
+            if sock.wait(c, 5000) != 1 {
+                return nil
+            }
+            var want = cl - body_bytes
+            if want > 262144 {
+                set want = 262144
+            }
+            var chunk = sock.recv(c, want)
+            var n = sock.last_len(c)
+            if n > 0 {
+                set rest = rest + chunk
+                set body_bytes = body_bytes + n
+            }
+            if sock.closed(c) {
+                return nil
+            }
+        }
+        set body = rest
+        if body_bytes > cl {
+            set body = _cut_bytes(rest, cl)
+            set pipelined = true
+        }
+    }
+
+    var raw_path = target
+    var query = ""
+    var qm = strfind(target, "?")
+    if qm >= 0 {
+        set raw_path = strcut(target, 0, qm)
+        set query = strcut(target, qm + 1, len(target))
+    }
+    var path = _decode(raw_path, false)
+    if len(path) == 0 {
+        set path = "/"
+    }
+
+    var form = { }
+    var ctype = lower(to_str(json.get(headers, "content-type", "")))
+    if strfind(ctype, "application/x-www-form-urlencoded") >= 0 and len(body) > 0 {
+        set form = _parse_query(body)
+    }
+
+    return {
+        "method": method,
+        "path": path,
+        "raw_path": raw_path,
+        "query": _parse_query(query),
+        "raw_query": query,
+        "headers": headers,
+        "cookies": cookies,
+        "body": body,
+        "form": form,
+        "version": version,
+        "peer": sock.peer(c),
+        "params": { },
+        "pipelined": pipelined,
+        "reject": 0
+    }
+}
+
+# ---------- 响应写出 ----------
+
+def _keep_alive(req) {
+    if req["reject"] != 0 {
+        return false
+    }
+    if req["pipelined"] {
+        return false
+    }
+    if to_str(req["method"]) == "HEAD" {
+        return false
+    }
+    var version = to_str(req["version"])
+    var conn = lower(to_str(json.get(req["headers"], "connection", "")))
+    if conn == "close" {
+        return false
+    }
+    if version == "HTTP/1.0" {
+        return conn == "keep-alive"
+    }
+    return true
+}
+
+def _write_response(c, req, resp) {
+    var body = to_str(json.get(resp, "body", ""))
+    var code = int(json.get(resp, "status", 200))
+    var extra = json.get(resp, "headers", nil)
+    var ctype = "text/plain; charset=utf-8"
+    if extra != nil {
+        set ctype = to_str(json.get(extra, "Content-Type", ctype))
+    }
+    var chunked = json.get(resp, "chunked", false)
+    var head = "HTTP/1.1 " + to_str(code) + " " + _status_text(code) + "\r\n"
+    head += "Server: Impor-httpd/" + VERSION + "\r\n"
+    head += "Content-Type: " + ctype + "\r\n"
+    if chunked {
+        head += "Transfer-Encoding: chunked\r\n"
+    } else {
+        head += "Content-Length: " + to_str(sock.bytelen(body)) + "\r\n"
+    }
+    var jar = json.get(resp, "set_cookies", nil)
+    if jar != nil {
+        for line in jar {
+            head += "Set-Cookie: " + to_str(line) + "\r\n"
+        }
+    }
+    if extra != nil {
+        for k in extra {
+            if to_str(k) != "Content-Type" and to_str(k) != "Content-Length" {
+                head += to_str(k) + ": " + to_str(extra[k]) + "\r\n"
+            }
+        }
+    }
+    var keep = _keep_alive(req)
+    if keep {
+        head += "Connection: keep-alive\r\n"
+    } else {
+        head += "Connection: close\r\n"
+    }
+    head += "\r\n"
+
+    sock.send(c, head)
+    var is_head = to_str(req["method"]) == "HEAD"
+    if len(body) > 0 and !is_head {
+        if chunked {
+            var frame = _hexenc(sock.bytelen(body)) + "\r\n" + body + "\r\n"
+            sock.send(c, frame)
+            sock.send(c, "0\r\n\r\n")
+        } else {
+            sock.send(c, body)
+        }
+    } else if chunked and !is_head {
+        sock.send(c, "0\r\n\r\n")
+    }
+    return keep
+}
+
+def _handle_conn(c, r) {
+    # 注意：循环变量不能叫 round / text / header 等内建名，否则会把内建遮住
+    var turns = 0
+    var open = true
+    while open and turns < 200 {
+        var req = _read_request(c)
+        if req == nil {
+            set open = false
+        } else {
+            if req["reject"] != 0 {
+                var code = int(req["reject"])
+                _write_response(c, req, text(code, to_str(code) + " " + _status_text(code)))
+                set open = false
+            } else {
+                var t0 = 0
+                if __verbose {
+                    set t0 = clock()
+                }
+                var resp = _dispatch(r, req)
+                var keep = _write_response(c, req, resp)
+                set __served = __served + 1
+                if __verbose {
+                    var ms = round((clock() - t0) * 1000)
+                    print(to_str(req["method"]) + " " + to_str(req["path"]) + " → "
+                          + to_str(json.get(resp, "status", 0)) + "  " + to_str(ms) + "ms  "
+                          + to_str(req["peer"]))
+                }
+                if !keep {
+                    set open = false
+                }
+            }
+        }
+        set turns = turns + 1
+    }
+    sock.close(c)
+}
+
+# ---------- 启动 ----------
+
+def _make_worker(srv, r) {
+    def worker() {
+        while !__stop {
+            var c = sock.accept(srv, 1000)
+            if c > 0 {
+                _handle_conn(c, r)
+            } else {
+                if c < 0 {
+                    # 监听套接字被关闭 / 硬错误：所有工作线程一起收手
+                    set __stop = true
+                }
+            }
+        }
+    }
+    return worker
+}
+
+export def set_verbose(on) {
+    set __verbose = on
+    return __verbose
+}
+
+export def served() {
+    return __served
+}
+
+export def stop() {
+    set __stop = true
+    return true
+}
+
+# 阻塞式启动：host / port / workers / router。返回实际端口（0 = 失败）
+export def serve(host, port, workers, r) {
+    if !sock.ready() {
+        print("socket 绑定不可用：" + sock.why())
+        return 0
+    }
+    var srv = sock.listen(host, port)
+    if srv <= 0 {
+        print("监听失败：" + sock.last_error())
+        return 0
+    }
+    var real = sock.port(srv)
+    var n = workers
+    if n < 1 {
+        set n = 1
+    }
+    if n > 8 {
+        set n = 8
+    }
+    print("Impor-httpd " + VERSION + " 已启动：http://" + to_str(host) + ":" + to_str(real)
+          + "/（" + to_str(n) + " 个工作线程，Ctrl+C 结束）")
+    set __stop = false
+    var i = 1
+    while i < n {
+        thr.spawn(_make_worker(srv, r))
+        set i = i + 1
+    }
+    var main_worker = _make_worker(srv, r)
+    main_worker()
+    sock.close_server(srv)
+    print("已处理 " + to_str(__served) + " 个请求，退出")
+    return real
+}

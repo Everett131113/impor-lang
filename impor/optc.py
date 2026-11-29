@@ -121,6 +121,25 @@ def _analyze(ins):
         dst, uses = None, [a[0]] if _var(a[0]) else []
     elif op == "PRINT":
         dst, uses = None, [x for x in a if _var(x)]
+    elif op == "LIST":
+        dst, uses = a[0], [x for x in a[1:] if _var(x)]
+    elif op == "DICT":
+        dst, uses = a[0], [x for x in a[1:] if _var(x)]
+    elif op == "INDEX":
+        dst, uses = a[0], [x for x in (a[1], a[2]) if _var(x)]
+    elif op == "SETINDEX":
+        dst, uses = None, [x for x in (a[0], a[1], a[2]) if _var(x)]
+    elif op == "TOSTR":
+        dst, uses = a[0], [a[1]] if _var(a[1]) else []
+    elif op == "CONCAT":
+        dst, uses = a[0], [x for x in a[1:] if _var(x)]
+    elif op == "CALLMETHOD":
+        dst, uses = a[0], [x for x in (a[1], *a[3:]) if _var(x)]
+    elif op == "ITER":
+        dst, uses = a[0], [a[1]] if _var(a[1]) else []
+    elif op == "ITER_NEXT":
+        # a[2] 是结束标签（非变量），仅引用迭代器 a[1]
+        dst, uses = a[0], [a[1]] if _var(a[1]) else []
     else:
         dst, uses = None, []
     return dst, uses
@@ -157,6 +176,9 @@ def build_cfg(body):
             leaders.add(labels[ins.args[1]])
             if idx + 1 < n:
                 leaders.add(idx + 1)
+        elif ins.op == "ITER_NEXT":
+            # 结束标签是迭代耗尽时的分支目标，必须独立成块
+            leaders.add(labels[ins.args[2]])
 
     leader_list = sorted(leaders)
 
@@ -202,6 +224,16 @@ def build_cfg(body):
             succ[bi] = []
         else:
             succ[bi] = [bi + 1] if bi + 1 < len(bounds) else []
+
+    # ITER_NEXT 位于块中间，带一条到结束标签的隐式边。
+    # 必须纳入后继，否则循环后才使用的值在循环期间被误判为不活跃，
+    # 寄存器分配器会复用其寄存器并在循环中覆盖该值。
+    for bi, (start, end) in enumerate(bounds):
+        for idx in range(start, end):
+            if body[idx].op == "ITER_NEXT":
+                tgt = label_block[body[idx].args[2]]
+                if tgt not in succ[bi]:
+                    succ[bi].append(tgt)
 
     return leader_list, bounds, succ, label_block
 

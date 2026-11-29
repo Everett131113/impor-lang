@@ -1,0 +1,75 @@
+// apps/impor_bench/soak.impor — 2h 长稳背景流量（纯 .impor）
+//
+// 与 bench.impor 的区别：bench 是短时长打满算 QPS/百分位；soak 是低速长跑，
+// 用来配合 RSS 采样看内存是否随请求数单调上涨（泄漏）。每 400ms 一个 /healthz，
+// 不写每请求文件，只在退出时汇总 ok/errs。出现 stop.flag 就提前收工。
+//
+// 跑法：python Impor.py run apps/impor_bench/soak.impor
+
+import std.netbin as nb
+import std.mem as mem
+
+var BUF = mem.alloc(65536)
+var PORT = 18101
+var INTERVAL_MS = 400
+var MAX_MS = 7200000
+var STOP = "apps/impor_httpbin/_live/stop.flag"
+
+def once(sock) {
+    var req = "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+    var sent = nb.send_text_fast(sock, req)
+    if sent <= 0 {
+        return - 1
+    }
+    var stop_at = nb.tick_ms() + 2000
+    var n = 0
+    while n <= 0 and nb.tick_ms() < stop_at {
+        set n = nb.recv_some(sock, BUF, 65536)
+        if n <= 0 {
+            nb.sleep_ms(0)
+        }
+    }
+    if n <= 0 {
+        return - 1
+    }
+    return 1
+}
+
+def main() {
+    nb.startup()
+    nb.hi_res(true)
+    var t0 = nb.tick_ms()
+    var ok = 0
+    var errs = 0
+    var sock = nb.connect(PORT)
+    while nb.tick_ms() - t0 < MAX_MS {
+        if fileexists(STOP) {
+            break
+        }
+        if sock <= 0 {
+            set sock = nb.connect(PORT)
+            if sock <= 0 {
+                set errs = errs + 1
+                nb.sleep_ms(200)
+                continue
+            }
+        }
+        var r = once(sock)
+        if r > 0 {
+            set ok = ok + 1
+        } else {
+            set errs = errs + 1
+            nb.close_sock(sock)
+            set sock = nb.connect(PORT)
+        }
+        nb.sleep_ms(INTERVAL_MS)
+    }
+    if sock > 0 {
+        nb.close_sock(sock)
+    }
+    nb.cleanup()
+    nb.hi_res(false)
+    print("soak 完成：ok=" + to_str(ok) + " errs=" + to_str(errs))
+}
+
+main()

@@ -1,0 +1,4 @@
+import lib_demo
+
+print(lib_demo.LIBV)
+print(lib_demo.libadd(2, 3))

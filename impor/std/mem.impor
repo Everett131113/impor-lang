@@ -1,0 +1,154 @@
+// std/mem.impor — 原始内存（纯 .impor + ffi，v5.12.0）
+//
+// 为什么需要它：
+//   要发真二进制，就必须能在内存里拼出任意字节，再把「内存地址 + 长度」交给 send/WriteFile。
+//   Impor 没有指针类型，但 ffi 的参数是整数，VirtualAlloc 返回的地址就是个小整数（实测 < 8MB），
+//   所以「地址」可以当普通整数一路传下去。
+//
+// 写字节的办法：
+//   InterlockedExchange 这台机器没导出，所以用 memset(addr, byte, 1) 一次写一个字节。
+//   任意值 0..255 都是整数参数，不会被 UTF-8 重编码 —— 这正是它比 cstr 强的地方。
+
+var K32 = "C:/Windows/System32/kernel32.dll"
+var MSV = "C:/Windows/System32/msvcrt.dll"
+
+// 申请内存：MEM_COMMIT|MEM_RESERVE = 0x3000，PAGE_READWRITE = 4
+export def alloc(n) {
+    var size = int(n)
+    if size < 4096 {
+        set size = 4096
+    }
+    return ffi_call(K32, "VirtualAlloc",[0, size, 12288, 4], "int",["int", "int", "int", "int"])
+}
+
+// 释放 alloc 申请的页：VirtualFree + MEM_RELEASE(0x8000)，dwSize 必须为 0。addr=0 直接返回。
+export def free(addr) {
+    var a = int(addr)
+    if a == 0 {
+        return - 1
+    }
+    return ffi_call(K32, "VirtualFree",[a, 0, 32768], "int",["int", "int", "int"])
+}
+
+// 读页内某地址的原始字节（0..255）；配合 get8 可按字节扫描接收缓冲（二进制分帧用）
+export def get8(addr) {
+    return mem_get8(addr)
+}
+
+// 把 src 起 n 字节搬到 dst（重叠也安全）；返回 dst，供链式。槽位保留剩余报文时用
+export def move(dst, src, n) {
+    ffi_call(MSV, "memmove",[int(dst), int(src), int(n)], "int",["int", "int", "int"])
+    return int(dst)
+}
+
+// 写一个字节（0..255），返回地址本身，便于链式
+export def put8(addr, b) {
+    ffi_call(MSV, "memset",[int(addr), int(b) % 256, 1], "int",["int", "int", "int"])
+    return int(addr)
+}
+
+// 写一串字节：nums 是 0..255 的整数数组
+export def put_bytes(addr, nums) {
+    var a = int(addr)
+    var i = 0
+    while i < len(nums) {
+        ffi_call(MSV, "memset",[a + i, int(nums[i]) % 256, 1], "int",["int", "int", "int"])
+        set i = i + 1
+    }
+    return a
+}
+
+// 把一块内存清零（memset 一次搞定，不必逐字节）
+export def zero(addr, n) {
+    ffi_call(MSV, "memset",[int(addr), 0, int(n)], "int",["int", "int", "int"])
+    return int(addr)
+}
+
+// 把整数数组按小端写成 4 字节一组（写结构体字段用）
+export def put32(addr, v) {
+    var x = int(v)
+    if x < 0 {
+        set x = x + 4294967296
+    }
+    var a = int(addr)
+    set a = put8(a, x % 256)
+    set a = put8(a, int(x / 256) % 256)
+    set a = put8(a, int(x / 65536) % 256)
+    set a = put8(a, int(x / 16777216) % 256)
+    return int(addr) + 4
+}
+
+// 把文本按 UTF-8 写进内存（复用 std.bytes 的编码），返回结束地址（不含）
+export def put_text(addr, s) {
+    var b = by_to_ints(s)
+    return put_bytes(addr, b) + len(b)
+}
+
+// 内部：避免在 std 包里互相 import 造成循环，这里只做一次最小实现
+def by_to_ints(s) {
+    var out = []
+    var i = 0
+    while i < len(s) {
+        var cp = ord(s[i])
+        if cp < 128 {
+            arrappend(out, cp)
+        } elif cp < 2048 {
+            arrappend(out, 192 + int(cp / 64))
+            arrappend(out, 128 + cp % 64)
+        } elif cp < 65536 {
+            arrappend(out, 224 + int(cp / 4096))
+            arrappend(out, 128 + int(cp / 64) % 64)
+            arrappend(out, 128 + cp % 64)
+        } else {
+            arrappend(out, 240 + int(cp / 262144))
+            arrappend(out, 128 + int(cp / 4096) % 64)
+            arrappend(out, 128 + int(cp / 64) % 64)
+            arrappend(out, 128 + cp % 64)
+        }
+        set i = i + 1
+    }
+    return out
+}
+
+// UTF-8 路径 -> UTF-16（CreateFileW 只收宽字符）
+def _wpath(wbuf, path) {
+    return ffi_call(K32, "MultiByteToWideChar",[65001, 0, to_str(path),- 1, int(wbuf), 1024], "int",["int", "int", "cstr", "int", "int", "int"])
+}
+
+// 把内存里的原始字节写成文件（GENERIC_WRITE + CREATE_ALWAYS + FILE_ATTRIBUTE_NORMAL）
+export def save_buf(path, addr, n) {
+    var wb = alloc(2048)
+    _wpath(wb, path)
+    var h = ffi_call(K32, "CreateFileW",[wb, 1073741824, 0, 0, 2, 128, 0], "int",["int", "int", "int", "int", "int", "int", "int"])
+    if h < 0 {
+        free(wb)
+        return - 1
+    }
+    var got = alloc(8)
+    ffi_call(K32, "WriteFile",[h, int(addr), int(n), got, 0], "int",["int", "int", "int", "int", "int"])
+    ffi_call(K32, "CloseHandle",[h], "int",["int"])
+    free(got)
+    free(wb)
+    return int(n)
+}
+
+// 把一串 0..255 的整数直接落盘成二进制文件（生成 .wasm 这类产物用）
+export def save_ints(path, nums) {
+    var a = alloc(len(nums) + 16)
+    put_bytes(a, nums)
+    var r = save_buf(path, a, len(nums))
+    free(a)
+    return r
+}
+
+export save_buf
+export save_ints
+export alloc
+export free
+export get8
+export move
+export put8
+export put_bytes
+export put32
+export put_text
+export zero

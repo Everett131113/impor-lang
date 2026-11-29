@@ -1,0 +1,74 @@
+# apps/impor_ui/demo.impor — 用纯 .impor 操作页面 DOM（v5.11.0）
+#
+# 跑法：
+#   python Impor.py run apps/impor_ui/demo.impor
+#
+# 它会：启动 WebView2 宿主（带 --pipe）→ 连管道 → 发一批 DOM 命令（改标题/追加日志/加样式/
+#        装 click 监听）→ 用 JS 自己点一下按钮验证事件能回到 Impor → 3.5 秒后宿主自动截图退出。
+#
+# 页面里没有任何 Impor 专用 JS：宿主把管道里的每一行直接 ExecuteScriptAsync。
+
+import std.ui as ui
+import std.json as json
+import std.ipc as ipc
+
+var root = "C:\\Users\\41482\\Desktop\\总Impor文件\\ImporWorkAI\\Impor 5.2.0"
+var host = root + "\\bindings\\webview2\\impor_webview_host.exe"
+var wdir = root + "\\bindings\\webview2"
+var bus = "impor_ui_demo"
+var shot = "C:\\TempShots\\impor_ui_dom.png" # 注意：宿主截图路径不能含中文（实测失败），ASCII 才行
+
+print("=== Impor × DOM（纯 .impor 驱动）===")
+
+# 参数：页面路径相对宿主工作目录写；路径里都别带空格
+var par = "--html ..\\..\\apps\\impor_ui\\index.html --title Impor-DOM --w 920 --h 620 --pipe " + bus + " --shot " + shot + " --shot-delay 4000"
+
+var rc = ffi_call("C:/Windows/System32/shell32.dll", "ShellExecuteW",[0, "open", host, par, wdir, 1], "int",["int", "str", "str", "str", "str", "int"])
+print("ShellExecuteW = " + to_str(rc) + "（> 32 表示已启动）")
+
+var c = ui.connect(bus, 6000)
+if !ui.valid(c) {
+    print("连不上管道，宿主没起来？")
+    exit(2)
+}
+print("管道已连接 = " + to_str(c))
+
+# ---- 一、写 DOM ----
+ui.text(c, "#title", "你好，DOM —— 这句话是 Impor 写的")
+ui.html(c, "#status", "<b style='color:#7ee787'>指令已到达</b>（共 4 条）")
+ui.add_class(c, "#btn", "flash")
+ui.css(c, "#btn", "font-size", "15px")
+ui.append_text(c, "#log", "[Impor] 第 1 行：textContent / innerHTML / classList / style 都通了")
+print("已下发 4 条写 DOM 的命令")
+
+# ---- 二、装事件监听 ----
+ui.on(c, "#btn", "click")
+print("已给 #btn 装 click 监听（事件会以 JSON 回到管道）")
+
+# ---- 三、用一次「页面自己点自己」验证事件回传 ----
+sleep(0.3)
+print("准备注入 click")
+ui.eval_js(c, "document.querySelector('#btn').click()")
+print("click 已注入，开始等事件")
+var ev = ui.poll_event(c, 3000)
+if ev == nil {
+    print("没等到 click 事件（超时）")
+} else {
+    print("收到事件 = " + json.stringify(ev))
+    ui.append_text(c, "#log", "[Impor] 第 2 行：收到页面 click 事件，sel=" + json.get(ev, "sel", "?"))
+}
+print("--- 原始行转储 ---")
+var nn = ipc.poll(c, 500)
+if nn >= 100000 {
+    set nn = 0
+}
+while nn > 0 {
+    print("LINE: " + ipc.line(c))
+    set nn = ipc.poll(c, 0)
+}
+print("等待宿主截图（3 秒）…")
+sleep(3.0)
+
+ui.close(c)
+print("演示结束；截图：" + shot)
+

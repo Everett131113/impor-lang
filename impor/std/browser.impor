@@ -1,0 +1,460 @@
+// std/browser.impor — 页面这一侧「能读 DOM + 能跑事件循环」（纯 .impor，v5.13.0）
+//
+// v5.11 的 std/ui 只能「写」：宿主把管道里的每一行 ExecuteScriptAsync 出去，返回值丢掉。
+// 要读 DOM，就得让页面自己把结果送回来。这里补上这一半：
+//
+//   1) connect() 时往页面注入一个极小的代理 __imp（一个 IIFE，一行 JS）
+//   2) read_text / read_attr / read_html / count 都编译成一次 evalQ(id, 表达式)，
+//      页面算完用 chrome.webview.postMessage 回一行 {k:'ret',id:v}
+//   3) tick()/dispatch() 是 Impor 侧的事件循环：从管道取事件，按 sel 分发到处理函数
+//   4) every() 是页面侧的循环：页内 setInterval 盯着某个节点，值变了就推一个 event 回来
+//
+// 这样「读」和「事件循环」两件事都落在纯 .impor + 页面里的一行代理上，
+// 既不用改宿主（宿主还是只认「一行 = 一段 JS」），也不用给页面装框架。
+
+import std.ui as ui
+import std.ipc as ipc
+import std.json as json
+
+var __seq = 0
+var __evq = []
+var __agent = ""
+var __dbg = false
+
+export def set_debug(v) {
+    set __dbg = v
+    return 0
+}
+// 代理脚本：读值/装监听/页内定时器都在这里。故意写得短，且只在第一次 connect 时装一次。
+// 注意：这个语言的字符串不能在行尾用 + 续到下一行（会被当成独立表达式，前面的字面量被截断），
+// 所以这里用「片段数组 + strjoin」拼，别改回跨行 +
+def _agent_js() {
+    if len(__agent) > 0 {
+        return __agent
+    }
+    var p = []
+    arrappend(p, "(function(){var w=window;if(w.__imp&&w.__imp.v>=3){return 'ok';}")
+    arrappend(p, "w.__imp={v:3,str:function(v){if(v===null||v===undefined)return '';if(typeof v==='string')return v;return String(v)},")
+    arrappend(p, "send:function(o){try{w.chrome.webview.postMessage(JSON.stringify(o))}catch(e){}},")
+    arrappend(p, "evalQ:function(id,code){try{w.__imp.send({k:'ret',id:id,v:w.__imp.str((0,eval)(code))})}")
+    arrappend(p, "catch(err){w.__imp.send({k:'ret',id:id,err:w.__imp.str(err&&err.message||err)})}},")
+    arrappend(p, "click:function(sel){var e=document.querySelector(sel);if(e){e.click();return 1}return 0},")
+    arrappend(p, "watch:function(sel,ms){var last=null;setInterval(function(){var e=document.querySelector(sel);")
+    arrappend(p, "var t=e?w.__imp.str(e.textContent):'';if(t!==last){last=t;w.__imp.send({k:'ev',sel:sel,ev:'change',v:t})}},ms);},")
+    arrappend(p, "stop:function(sel){if(w.__imp.t[sel]){clearInterval(w.__imp.t[sel])}}};")
+    arrappend(p, "w.__imp.t={};return 'ok'})()")
+    set __agent = strjoin(p, "")
+    return __agent
+}
+
+def _ok(c) {
+    return ui.valid(c)
+}
+
+// 连宿主并装代理；返回句柄（-1 表示失败）
+export def connect(pipe, timeout_ms) {
+    var c = ui.connect(to_str(pipe), int(timeout_ms))
+    if !_ok(c) {
+        return - 1
+    }
+    // 页面还在导航时注入会落到 about:blank，所以反复注入直到代理回一句 ack
+    var deadline = clock() + 6.0
+    var ready = false
+    while !ready and clock() < deadline {
+        ui.eval_js(c, _agent_js())
+        ui.eval_js(c, "try{window.chrome.webview.postMessage(JSON.stringify({k:'agent'}))}catch(e){}")
+        var m = _next_msg(c, 400)
+        if m != nil {
+            if json.get(m, "k", "") == "agent" {
+                set ready = true
+            }
+        }
+    }
+    if !ready {
+        return - 1
+    }
+    return c
+}
+
+export def close(c) {
+    ui.close(c)
+    set __evq = []
+    return 0
+}
+
+// ---------- 读 DOM ----------
+
+// 把 Impor 字符串变成 JS 字面量（含引号）
+def _jsq(s) {
+    var t = to_str(s)
+    var out = "\""
+    var i = 0
+    while i < len(t) {
+        var ch = t[i]
+        var cp = ord(ch)
+        if ch == "\\" {
+            set out = out + "\\\\"
+        } else {
+            if ch == "\"" {
+                set out = out + "\\\""
+            } else {
+                if cp == 10 {
+                    set out = out + "\\n"
+                } else {
+                    if cp == 13 {
+                        set out = out + "\\r"
+                    } else {
+                        if cp == 9 {
+                            set out = out + "\\t"
+                        } else {
+                            set out = out + ch
+                        }
+                    }
+                }
+            }
+        }
+        set i = i + 1
+    }
+    return out + "\""
+}
+
+def _q(sel) {
+    return "document.querySelector(" + _jsq(sel) + ")"
+}
+
+// 取一条消息；timeout_ms 内没有返回 nil
+def _next_msg(c, timeout_ms) {
+    if !_ok(c) {
+        return nil
+    }
+    var h = int(c)
+    var deadline = clock() + int(timeout_ms) / 1000.0
+    while clock() <= deadline {
+        var left = int((deadline - clock()) * 1000.0)
+        if left < 1 {
+            set left = 1
+        }
+        if left > 200 {
+            set left = 200
+        }
+        var n = ipc.poll(h, left)
+        if n >= 100000 {
+            set n = 0
+        }
+        var k = 0
+        while k < n {
+            var line = ipc.line(h)
+            set k = k + 1
+            if len(line) >= 4 and strcut(line, 0, 4) == "#log" {
+                continue
+            }
+            var obj = json.try_parse(line)
+            if obj != nil {
+                if type_of(obj) == "str" {
+                    set obj = json.try_parse(obj)
+                }
+            }
+            if obj != nil {
+                if type_of(obj) == "dict" {
+                    return obj
+                }
+            }
+        }
+        if ipc.closed(h) {
+            return nil
+        }
+    }
+    return nil
+}
+
+// 发一个「求值请求」，等它自己的回包；期间收到的别的消息先塞进事件队列
+def _ask(c, code, timeout_ms) {
+    if !_ok(c) {
+        return nil
+    }
+    set __seq = __seq + 1
+    var id = __seq
+    ui.eval_js(c, "window.__imp.evalQ(" + to_str(id) + "," + _jsq(code) + ")")
+    var deadline = clock() + int(timeout_ms) / 1000.0
+    while clock() < deadline {
+        var left = int((deadline - clock()) * 1000.0)
+        if left < 1 {
+            set left = 1
+        }
+        var m = _next_msg(c, left)
+        if m == nil {
+            continue
+        }
+        var mid = json.get(m, "id",- 1)
+        if json.get(m, "k", "") == "ret" and int(mid) == id {
+            if __dbg {
+                print("[browser] ret=" + json.stringify(m))
+            }
+            return m
+        }
+        arrappend(__evq, m)
+    }
+    return nil
+}
+
+export def read_text(c, sel, timeout_ms) {
+    var m = _ask(c, "(" + _q(sel) + "||{}).textContent", timeout_ms)
+    if m == nil {
+        return ""
+    }
+    return to_str(json.get(m, "v", ""))
+}
+
+export def read_attr(c, sel, name, timeout_ms) {
+    var m = _ask(c, "(" + _q(sel) + "||{}).getAttribute(" + _jsq(name) + ")", timeout_ms)
+    if m == nil {
+        return ""
+    }
+    return to_str(json.get(m, "v", ""))
+}
+
+export def read_html(c, sel, timeout_ms) {
+    var m = _ask(c, "(" + _q(sel) + "||{}).innerHTML", timeout_ms)
+    if m == nil {
+        return ""
+    }
+    return to_str(json.get(m, "v", ""))
+}
+
+export def read_value(c, sel, timeout_ms) {
+    var m = _ask(c, "(" + _q(sel) + "||{}).value", timeout_ms)
+    if m == nil {
+        return ""
+    }
+    return to_str(json.get(m, "v", ""))
+}
+
+export def count(c, sel, timeout_ms) {
+    var m = _ask(c, "document.querySelectorAll(" + _jsq(sel) + ").length", timeout_ms)
+    if m == nil {
+        return - 1
+    }
+    return int(json.get(m, "v",- 1))
+}
+
+// 读勾选态（checkbox / radio），返回布尔
+export def read_checked(c, sel, timeout_ms) {
+    var m = _ask(c, "(" + _q(sel) + "||{}).checked", timeout_ms)
+    if m == nil {
+        return false
+    }
+    return to_str(json.get(m, "v", "")) == "true"
+}
+
+// 读 data-* 数据集的某个字段
+export def read_dataset(c, sel, name, timeout_ms) {
+    var m = _ask(c, "(((" + _q(sel) + "||{}).dataset)||{})[" + _jsq(name) + "]", timeout_ms)
+    if m == nil {
+        return ""
+    }
+    return to_str(json.get(m, "v", ""))
+}
+
+// 批量读一组输入框的值：一次回包，返回 { 选择器: 值 }，对齐后端 values(req, names)
+export def values(c, sels, timeout_ms) {
+    var arr = "["
+    var i = 0
+    while i < len(sels) {
+        if i > 0 {
+            set arr = arr + ","
+        }
+        set arr = arr + _jsq(sels[i])
+        set i = i + 1
+    }
+    set arr = arr + "]"
+    var p = []
+    arrappend(p, "(function(){var o={};var ss=" + arr + ";")
+    arrappend(p, "for(var i=0;i<ss.length;i++){var e=document.querySelector(ss[i]);")
+    arrappend(p, "o[ss[i]]=e?e.value:'';}return JSON.stringify(o);})()")
+    var m = _ask(c, strjoin(p, ""), timeout_ms)
+    if m == nil {
+        return { }
+    }
+    var obj = json.try_parse(to_str(json.get(m, "v", "")))
+    if obj == nil {
+        return { }
+    }
+    return obj
+}
+
+// 从 localStorage 读回结构化状态；没有 / 损坏返回 nil。
+export def load(c, key, timeout_ms) {
+    var m = _ask(c, "localStorage.getItem(" + _jsq(key) + ")", timeout_ms)
+    if m == nil {
+        return nil
+    }
+    var raw = to_str(json.get(m, "v", ""))
+    if len(raw) == 0 {
+        return nil
+    }
+    return json.try_parse(raw)
+}
+
+// 把结构化状态写进 localStorage（内部走 JSON 序列化）。
+export def save(c, key, value) {
+    return ui.local_set(c, key, value)
+}
+
+// 页面侧事件循环：每 interval_ms 看一眼 sel 的文本，变了就推 {k:'ev',sel,ev:'change',v:新值}
+export def every(c, sel, interval_ms) {
+    ui.eval_js(c, "window.__imp.watch(" + _jsq(sel) + "," + to_str(int(interval_ms)) + ")")
+    return 0
+}
+
+// 页面侧动作：真的点一下（比在 Impor 里拼 JS 更省事）
+export def click(c, sel) {
+    return ui.eval_js(c, "window.__imp.click(" + _jsq(sel) + ")")
+}
+
+// ---------- Impor 侧事件循环 ----------
+
+// 取下一个事件（先吐缓冲里攒下的），超时返回 nil
+export def tick(c, timeout_ms) {
+    if len(__evq) > 0 {
+        var e = __evq[0]
+        var rest = []
+        var i = 1
+        while i < len(__evq) {
+            arrappend(rest, __evq[i])
+            set i = i + 1
+        }
+        set __evq = rest
+        return e
+    }
+    var deadline = clock() + int(timeout_ms) / 1000.0
+    while clock() < deadline {
+        var left = int((deadline - clock()) * 1000.0)
+        if left < 1 {
+            set left = 1
+        }
+        var m = _next_msg(c, left)
+        if m == nil {
+            continue
+        }
+        if json.get(m, "k", "") == "ev" {
+            return m
+        }
+        arrappend(__evq, m)
+    }
+    return nil
+}
+
+// 注册 DOM 事件（click/input/... 任一浏览器事件）
+export def on(c, sel, event) {
+    return ui.on(c, sel, event)
+}
+
+export def valid(c) {
+    return _ok(c)
+}
+
+// 事件循环：取事件 → 用 sel 在 routes 里查处理函数 → 调它(事件字典)；返回 {sel, ev}
+// routes 形如 { "#btn": on_click, "#list": on_change }
+export def dispatch(c, routes, timeout_ms) {
+    var e = tick(c, timeout_ms)
+    if e == nil {
+        return nil
+    }
+    var sel = to_str(json.get(e, "sel", ""))
+    var h = json.get(routes, sel, nil)
+    if h != nil {
+        h(e)
+    }
+    return e
+}
+
+// ---------- 组件化：模型 + 渲染 + 事件路由的可复用抽象 ----------
+//
+// 一个组件就是一张描述表：
+//   { "sel": 选择器, "model": 模型字典, "render": 渲染函数(c, comp),
+//     "handlers": { "click": 函数(e, comp), "input": 函数(e, comp) } }
+// 约定：
+//   - model 是字典引用，处理器直接改 comp["model"] 里的字段，渲染读它；
+//   - render(c, comp) 只负责把 model 画到 DOM（局部刷新），不处理事件；
+//   - handlers 的键是浏览器事件名，值是 (event, comp) 两参函数。
+//
+// 用法：
+//   var comp = br.make("#counter", { "n": 0 }, render_count, { "click": on_inc })
+//   br.mount(C, [ comp ])
+//   br.drain(C, [ comp ], 10, 600)
+
+export def make(sel, model, render, handlers) {
+    return { "sel": to_str(sel), "model": model, "render": render, "handlers": handlers }
+}
+
+// 给组件的每个事件装监听，并先初始渲染一次。
+export def mount(c, comps) {
+    var i = 0
+    while i < len(comps) {
+        var comp = comps[i]
+        var hs = comp["handlers"]
+        var keys = hs.keys()
+        var k = 0
+        while k < len(keys) {
+            on(c, comp["sel"], keys[k])
+            set k = k + 1
+        }
+        var r = comp["render"]
+        if r != nil {
+            r(c, comp)
+        }
+        set i = i + 1
+    }
+    return 0
+}
+
+// 手动重渲染一个组件（model 改完后调用）。
+export def update(c, comp) {
+    var r = comp["render"]
+    if r != nil {
+        r(c, comp)
+    }
+    return 0
+}
+
+// 把一个事件按 sel + 事件名路由到对应组件处理器；处理完自动重渲染该组件。
+// 返回事件字典；没有匹配到组件返回 nil。
+export def route(c, comps, e) {
+    if e == nil {
+        return nil
+    }
+    var sel = to_str(json.get(e, "sel", ""))
+    var ev = to_str(json.get(e, "ev", ""))
+    var i = 0
+    while i < len(comps) {
+        var comp = comps[i]
+        if to_str(comp["sel"]) == sel {
+            var h = json.get(comp["handlers"], ev, nil)
+            if h != nil {
+                h(e, comp)
+                var r = comp["render"]
+                if r != nil {
+                    r(c, comp)
+                }
+                return e
+            }
+        }
+        set i = i + 1
+    }
+    return nil
+}
+
+// 组件事件循环：最多取 rounds 个事件并路由；超时（nil）即提前结束。
+export def drain(c, comps, rounds, timeout_ms) {
+    var j = 0
+    while j < int(rounds) {
+        var e = tick(c, int(timeout_ms))
+        if e == nil {
+            set j = int(rounds)
+        } else {
+            route(c, comps, e)
+            set j = j + 1
+        }
+    }
+    return 0
+}

@@ -1,0 +1,249 @@
+// std/nstr.impor — native64 可用的纯 Impor 字符串库
+// 仅使用 native64 支持的特性：len、字符下标、拼接、ord/chr、循环、条件。
+// 不使用切片、字符串方法、strcut 等 native64 不支持的能力，因此可被纯机器码后端编译。
+
+// 取子串 [start, start+length)，逐字符拼接（不依赖切片）
+def n_substring(s, start, length) {
+    var out = ""
+    var i = 0
+    while i < length {
+        out += s[start + i]
+        i += 1
+    }
+    return out
+}
+
+// 子串定位：返回 sub 首次出现的起始索引，找不到返回 -1
+def n_index_of(s, sub) {
+    var n = len(s)
+    var m = len(sub)
+    if m == 0 {
+        return 0
+    }
+    if m > n {
+        return - 1
+    }
+    var i = 0
+    while i <= n - m {
+        var j = 0
+        var match = true
+        while j < m {
+            if s[i + j] != sub[j] {
+                set match = false
+                set j = m
+            } else {
+                j += 1
+            }
+        }
+        if match {
+            return i
+        }
+        i += 1
+    }
+    return - 1
+}
+
+// 是否包含子串
+def n_contains(s, sub) {
+    return n_index_of(s, sub) >= 0
+}
+
+// 前缀判断
+def n_starts_with(s, pre) {
+    if len(pre) == 0 {
+        return true
+    }
+    if len(pre) > len(s) {
+        return false
+    }
+    var i = 0
+    while i < len(pre) {
+        if s[i] != pre[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// 后缀判断
+def n_ends_with(s, suf) {
+    var n = len(s)
+    var m = len(suf)
+    if m == 0 {
+        return true
+    }
+    if m > n {
+        return false
+    }
+    var i = 0
+    while i < m {
+        if s[n - m + i] != suf[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// 重复 n 次
+def n_repeat(s, n) {
+    var out = ""
+    var i = 0
+    while i < n {
+        out += s
+        i += 1
+    }
+    return out
+}
+
+// 反转
+def n_reverse(s) {
+    var out = ""
+    var i = len(s) - 1
+    while i >= 0 {
+        out += s[i]
+        i -= 1
+    }
+    return out
+}
+
+// 判断是否为 ASCII 空白
+def n_is_space(ch) {
+    var c = ord(ch)
+    if c == 32 {
+        return true
+    }
+    if c == 9 {
+        return true
+    }
+    if c == 10 {
+        return true
+    }
+    if c == 13 {
+        return true
+    }
+    return false
+}
+
+// 去除首尾空白
+def n_trim(s) {
+    var n = len(s)
+    var left = 0
+    while left < n {
+        if n_is_space(s[left]) {
+            left += 1
+        } else {
+            set left = n
+        }
+    }
+    var right = n - 1
+    while right >= left {
+        if n_is_space(s[right]) {
+            right -= 1
+        } else {
+            set right = left - 1
+        }
+    }
+    if left > right {
+        return ""
+    }
+    return n_substring(s, left, right - left + 1)
+}
+
+// ASCII 大写转换（Unicode 完整大小写折叠复杂，本种子覆盖 ASCII）
+def n_to_upper(s) {
+    var out = ""
+    var i = 0
+    while i < len(s) {
+        var ch = s[i]
+        var c = ord(ch)
+        if c >= 97 {
+            if c <= 122 {
+                set ch = chr(c - 32)
+            }
+        }
+        out += ch
+        i += 1
+    }
+    return out
+}
+
+// ASCII 小写转换
+def n_to_lower(s) {
+    var out = ""
+    var i = 0
+    while i < len(s) {
+        var ch = s[i]
+        var c = ord(ch)
+        if c >= 65 {
+            if c <= 90 {
+                set ch = chr(c + 32)
+            }
+        }
+        out += ch
+        i += 1
+    }
+    return out
+}
+
+// 按分隔符切分，返回字符串列表
+def n_split(s, sep) {
+    var out = []
+    var m = len(sep)
+    var n = len(s)
+    if m == 0 {
+        out.append(s)
+        return out
+    }
+    var start = 0
+    var i = 0
+    while i <= n - m {
+        var j = 0
+        var match = true
+        while j < m {
+            if s[i + j] != sep[j] {
+                set match = false
+                set j = m
+            } else {
+                j += 1
+            }
+        }
+        if match {
+            out.append(n_substring(s, start, i - start))
+            set start = i + m
+            set i = start
+        } else {
+            i += 1
+        }
+    }
+    out.append(n_substring(s, start, n - start))
+    return out
+}
+
+// 用 sep 连接字符串列表
+def n_join(parts, sep) {
+    var out = ""
+    var first = true
+    for p in parts {
+        if not first {
+            out += sep
+        }
+        out += p
+        set first = false
+    }
+    return out
+}
+
+export n_substring
+export n_index_of
+export n_contains
+export n_starts_with
+export n_ends_with
+export n_repeat
+export n_reverse
+export n_trim
+export n_to_upper
+export n_to_lower
+export n_split
+export n_join

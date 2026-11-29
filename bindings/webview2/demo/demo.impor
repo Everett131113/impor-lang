@@ -1,0 +1,74 @@
+# A 档二演示（v5.10.0）：Impor 启动原生窗口，窗口里渲染 HTML（系统自带 WebView2）
+#
+# 跑法（只支持解释器；AOT 那条路见 bindings/webview2/README.md 的说明）：
+#   python Impor.py run bindings/webview2/demo/demo.impor
+#
+# 通信方式：**命名管道**，一行一条，UTF-8。
+#   Impor -> 页面：管道里写一行 JS，宿主收到立刻 ExecuteScriptAsync（不用再等 200ms）
+#   页面 -> Impor：chrome.webview.postMessage(obj)，宿主立刻把 JSON 写回管道
+# 旧的文件总线（--bus-in / --bus-out）仍然支持，作为兼容退路。
+#
+# 需要的东西（bindings/webview2 目录里已就位）：
+#   impor_webview_host.exe + WebView2Loader.dll + 两个托管 dll
+#   bindings/ipc/impor_bind_ipc.dll（管道客户端）
+#   系统里装有 Microsoft Edge WebView2 Runtime（Win10/11 一般自带）
+#
+# 说明：native 后端（AOT）要求 ffi_call 的库名/函数名/返回类型/类型表都是字面量常量，
+# 所以下面 ShellExecuteW 那行把 dll 路径直接写进去、没有先存成变量。
+
+import std.ipc as ipc
+
+var host = "C:\\Users\\41482\\Desktop\\总Impor文件\\ImporWorkAI\\Impor 5.2.0\\bindings\\webview2\\impor_webview_host.exe"
+var wdir = "C:\\Users\\41482\\Desktop\\总Impor文件\\ImporWorkAI\\Impor 5.2.0\\bindings\\webview2"
+var bus  = "impor_webview_demo"
+
+print("=== Impor x WebView2（命名管道版）===")
+if !ipc.ready() {
+    print("ipc 绑定不可用：" + ipc.why())
+    exit(1)
+}
+
+# 参数里不用引号：路径都不带空格
+var par = "--html demo/index.html --title Impor-WebView2 --w 960 --h 680 --pipe " + bus
+
+# ShellExecuteW(父窗口, 动作, 程序, 参数, 工作目录, 显示方式)
+# 完整路径必须写反斜杠；lpFile / lpDirectory 不认正斜杠
+var rc = ffi_call("C:/Windows/System32/shell32.dll", "ShellExecuteW", [0, "open", host, par, wdir, 1], "int", ["int", "str", "str", "str", "str", "int"])
+print("ShellExecuteW = " + to_str(rc) + "（大于 32 表示启动成功）")
+
+# 连管道：宿主可能还没把服务端建好，open 内部会重试到超时
+var h = ipc.open(bus, 8000)
+if h <= 0 {
+    print("连不上宿主管道：" + ipc.last_error())
+    exit(2)
+}
+print("管道已连接，句柄 = " + to_str(h))
+
+var injected = false
+var rounds = 0
+var total = 0
+while rounds < 300 {
+    var n = ipc.poll(h, 100)
+    while n > 0 {
+        var line = ipc.line(h)
+        set total = total + 1
+        if strstart(line, "#log") {
+            print("宿主日志 " + line)
+        } else {
+            print("页面消息 " + line)
+            if !injected {
+                ipc.write_line(h, "imporLog('来自 Impor 的问候（管道）')")
+                set injected = true
+            }
+        }
+        set n = ipc.poll(h, 0)
+    }
+    if ipc.closed(h) {
+        print("宿主已关闭连接")
+        break
+    }
+    set rounds = rounds + 1
+}
+
+print("共收到 " + to_str(total) + " 行；窗口若还开着可以直接点按钮")
+ipc.close(h)

@@ -39,7 +39,7 @@ python Impor.py build apps/impor_sqlite_report/report.impor -o apps/impor_sqlite
 
 - `data/sales_100k.csv`：100,000 行，2,145,496 字节，UTF-8 中文；列 `region,category,amount`
 - `data/sales_1000.csv`：前 1,000 行，用于快速抽检
-- `gen_csv.py`：用固定 seed 20261119 重新生成数据
+- `gen_csv.impor`：用固定 seed 20261119 重新生成数据（`python Impor.py run apps/impor_sqlite_report/gen_csv.impor`）
 
 ## 实测（本机 Windows 11，单线程）
 

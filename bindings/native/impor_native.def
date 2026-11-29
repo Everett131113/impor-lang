@@ -1,0 +1,24 @@
+LIBRARY impor_native.dll
+
+EXPORTS
+DllMain
+__chkstk
+_dllstart
+_edata
+_end
+_etext
+im_clip_get
+im_clip_set
+im_file_append
+im_file_read_from
+im_file_read_print
+im_open_file
+im_save_file
+im_screenshot
+im_serial_close
+im_serial_open
+im_serial_read
+im_serial_write
+im_toast
+im_version
+tinyc_getbp

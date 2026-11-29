@@ -1,0 +1,128 @@
+// apps/impor_httpbin/server.impor — 二进制 + keep-alive + 并发 + 中间件 + 可运维（v5.13.0）
+//
+// 与 5.12 的 apps/impor_binhttp 的区别：
+//   5.12：阻塞单线程 accept，一个连接处理完才接下一个（够发二进制，但并发差）
+//   这里：非阻塞 + 多槽位事件循环 + keep-alive + 二进制，一套栈同时满足三件事
+//
+// 配置全部外置在 config.json：端口、槽位数、限流、CORS、日志文件、停机信号文件都在里面。
+// 运维入口：GET /healthz（探活）、GET /admin/stats（指标）、POST /admin/stop（优雅停机）
+
+import std.httpd as hd
+import std.httpdbin as hb
+import std.json as json
+import std.netbin as nb
+
+var CFG_FILE = "apps/impor_httpbin/config.json"
+
+var DEFAULTS = { "port": 18101, "max_conns": 12, "cap": 16384, "idle_ms": 6000, "sleep_ms": 1,
+    "cors": true, "origin": "*", "limit_rps": 200,
+    "logfile": "apps/impor_httpbin/_live/access.log",
+    "stopfile": "apps/impor_httpbin/_live/stop.flag",
+    "static_root": "apps/impor_httpbin/public", "verbose": true }
+
+var CFG = DEFAULTS
+
+def load_cfg() {
+    try {
+        var text = fileread(CFG_FILE)
+        var d = json.try_parse(text)
+        if d != nil {
+            return json.merge(DEFAULTS, d)
+        }
+    } catch e {
+        print("没读到 " + CFG_FILE + "，用内置默认值（" + to_str(e.msg) + "）")
+    }
+    return DEFAULTS
+}
+
+def index(req) {
+    return hd.html(200, "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'><title>Impor httpdbin</title>"
+        + "<style>body{margin:0;background:#0f1420;color:#e8eefc;font-family:'Segoe UI',sans-serif;padding:32px}"
+        + "h1{font-size:22px;margin:0 0 6px}p{color:#93a3c0;font-size:13px}"
+        + "img{max-width:560px;border-radius:12px;border:1px solid #2a3a54;margin-top:12px}"
+        + ".ok{color:#86efac;font-family:Consolas,monospace;font-size:12px}</style></head><body>"
+        + "<h1>httpdbin：二进制 + keep-alive + 并发</h1>"
+        + "<p>这张图是 <code>send_file_all</code> 发的原始 PNG 字节，不是 base64。</p>"
+        + "<img src='/shot.png' alt='png'>"
+        + "<p class='ok'>同一套 netbin 传输层：图片走原字节，普通响应走文本，连接不断开。</p>"
+        + "<p class='ok'>中间件：日志 / 错误兜底 / 限流 / CORS 全在 std/httpdbin 里，应用只写路由。</p>"
+        + "</body></html>")
+}
+
+def health(req) {
+    var st = hb.stats()
+    return hd.json_resp(200, { "ok": true, "served": st["served"], "errors": st["errors"],
+        "active": st["active"], "rejected": st["rejected"], "uptime_ms": st["uptime_ms"] })
+}
+
+def admin_stats(req) {
+    var st = hb.stats()
+    return hd.json_resp(200, { "stats": st, "config": { "port": CFG["port"], "max_conns": CFG["max_conns"],
+        "limit_rps": CFG["limit_rps"], "cors": CFG["cors"], "cap": CFG["cap"] } })
+}
+
+def admin_stop(req) {
+    hb.stop()
+    return hd.json_resp(200, { "ok": true, "stopping": true })
+}
+
+def admin_mem(req) {
+    return hd.json_resp(200, { "mem": mem() })
+}
+
+// 故意炸一个，用来验证「错误兜底」：返回 500 JSON，进程不倒
+def boom(req) {
+    var d = { "a": 1 }
+    return to_str(d["不存在"])
+}
+
+def bytes_bin(req) {
+    return hb.file_resp(200, to_str(CFG["static_root"]) + "/bytes.bin", "application/octet-stream")
+}
+
+def shot(req) {
+    return hb.file_resp(200, to_str(CFG["static_root"]) + "/shot.png", "image/png")
+}
+
+def echo(req) {
+    return hd.json_resp(200, { "method": req["method"], "path": req["path"], "body": req["body"],
+        "chars": len(to_str(req["body"])) })
+}
+
+// 二进制上传验收：非文本正文被 httpdbin 按原始字节落到 req["body_file"]，这里回传文件大小。
+// 大小等于上传字节数（含 0x00 / 0xFF）即说明 NUL 没有被字符串路径截断。
+def upload(req) {
+    var fp = to_str(json.get(req, "body_file", ""))
+    if len(fp) == 0 {
+        return hd.json_resp(400, { "ok": false, "error": "no body_file" })
+    }
+    var sz = filesize(fp)
+    return hd.json_resp(200, { "ok": true, "size": sz, "path": fp })
+}
+
+def main() {
+    set CFG = load_cfg()
+    var r = hd.router()
+    hd.route(r, "GET", "/", index)
+    hd.route(r, "GET", "/healthz", health)
+    hd.route(r, "GET", "/bytes", bytes_bin)
+    hd.route(r, "GET", "/shot.png", shot)
+    hd.route(r, "POST", "/echo", echo)
+    hd.route(r, "POST", "/upload", upload)
+    hd.route(r, "GET", "/admin/stats", admin_stats)
+    hd.route(r, "POST", "/admin/stop", admin_stop)
+    hd.route(r, "GET", "/admin/mem", admin_mem)
+    hd.route(r, "GET", "/debug/boom", boom)
+    hd.mount(r, "/static", to_str(CFG["static_root"]))
+    hb.configure({ "max_conns": CFG["max_conns"], "cap": CFG["cap"], "dumpdir": "apps/impor_httpbin/_live",
+        "idle_ms": CFG["idle_ms"], "sleep_ms": CFG["sleep_ms"] })
+    hb.middleware({ "cors": CFG["cors"], "origin": CFG["origin"], "limit_rps": CFG["limit_rps"],
+        "logfile": CFG["logfile"], "stopfile": CFG["stopfile"] })
+    hb.set_verbose(CFG["verbose"])
+    nb.debug(CFG["verbose"])
+    print("启动 httpdbin，端口 " + to_str(CFG["port"]) + "（配置 " + CFG_FILE + "）")
+    hb.serve(int(CFG["port"]), r)
+    print("已退出，共 " + to_str(hb.served()) + " 个请求 / " + to_str(hb.errors()) + " 次错误")
+}
+
+main()

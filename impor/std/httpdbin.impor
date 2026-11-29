@@ -1,0 +1,993 @@
+// std/httpdbin.impor — 纯 .impor 的 HTTP/1.1 服务：二进制 + keep-alive + 并发（v5.14.0）
+//
+// 为什么单独开一个而不改 std/httpd：
+//   std/httpd 走 bindings/socket，send 是 cstr —— 发不了图片；accept 是阻塞 + 每连接一个线程。
+//   这个版本把传输层换成 std/netbin（send(fd, addr, len)），于是：
+//     ① 二进制：静态资源直接 send_file_all，Content-Length 用真实字节数
+//     ② keep-alive：一条连接上连续处理多个请求，不再每请求重连
+//     ③ 并发：非阻塞 accept + 非阻塞 recv 的轮询事件循环，一条线程管 N 条连接，谁慢都拖不住别人
+//
+// 能力与限制（诚实写在这里）：
+//   - 头部仍落盘再 fileread 解析（FFI 取字段图省事）；但头部边界用原始字节扫描，不再依赖文本偏移
+//   - 管道化：keep-alive 上当前请求消费完，剩余报文搬回缓冲开头，下一轮接着解析（不再丢弃）
+//   - 二进制上传：非文本 Content-Type 的正文按原始字节直接落盘到 req["body_file"]，不过字符串往返
+//   - 限制：二进制正文只给到临时文件路径，运行时还不能把任意字节读成 Impor 数值数组
+
+import std.httpd as hd
+import std.netbin as nb
+import std.bytes as by
+import std.json as json
+import std.mem as mem
+
+var __fds = []
+var __tot = []
+var __buf = []
+var __file = []
+var __idle = []
+var __slots = 0
+var __listen_fd = 0
+var __served = 0
+var __errors = 0
+var __active = 0
+var __closing = false
+var __verbose = true
+var __drop = 0
+var __VER = "5.14.0"
+var __cfg = { "max_conns": 12, "cap": 16384, "dumpdir": "apps/impor_httpbin/_live", "idle_ms": 8000, "sleep_ms": 1 }
+var __mw = { "cors": false, "origin": "*", "limit_rps": 0, "logfile": "", "stopfile": "", "server": "Impor-httpdbin" }
+var __rejected = 0
+var __rps_sec = 0
+var __rps_cnt = 0
+var __t0 = 0
+var __req_no = 0
+var __last_stop_check = 0
+var __router = nil
+var __gc_last = 0
+
+var __CODE_TEXT = { "200": "OK", "201": "Created", "204": "No Content", "301": "Moved Permanently",
+    "302": "Found", "304": "Not Modified", "400": "Bad Request", "401": "Unauthorized",
+    "403": "Forbidden", "404": "Not Found", "405": "Method Not Allowed", "408": "Request Timeout",
+    "413": "Payload Too Large", "415": "Unsupported Media Type", "429": "Too Many Requests",
+    "500": "Internal Server Error", "502": "Bad Gateway", "503": "Service Unavailable" }
+
+var __MIME = { "html": "text/html; charset=utf-8", "htm": "text/html; charset=utf-8",
+    "css": "text/css; charset=utf-8", "js": "application/javascript; charset=utf-8",
+    "json": "application/json; charset=utf-8", "txt": "text/plain; charset=utf-8",
+    "svg": "image/svg+xml", "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
+    "gif": "image/gif", "webp": "image/webp", "ico": "image/x-icon", "wasm": "application/wasm",
+    "pdf": "application/pdf", "woff2": "font/woff2" }
+
+// ---------- 配置与统计 ----------
+
+export def configure(d) {
+    for k in d {
+        __cfg[to_str(k)] = d[k]
+    }
+    return __cfg
+}
+
+// 薄中间件：一次声明，之后每个请求都过这四件事
+//   cors       : 允许跨域（预检 OPTIONS 直接 204，所有响应补 Access-Control-*）
+//   limit_rps  : 每秒请求上限（0 = 不限），超了回 429 + Retry-After
+//   logfile    : 访问日志落盘（"-" 或空 = 只打屏）
+//   stopfile   : 出现这个文件就优雅停机（等当前响应写完再退）
+//   server     : Server 响应头的名字
+export def middleware(d) {
+    for k in d {
+        __mw[to_str(k)] = d[k]
+    }
+    return __mw
+}
+
+export def set_verbose(on) {
+    set __verbose = on
+    return __verbose
+}
+
+export def stats() {
+    return { "served": __served, "errors": __errors, "active": __active, "slots": __slots,
+        "closed": __closing, "rejected": __rejected, "uptime_ms": _ms() - __t0, "rps": __rps_cnt }
+}
+
+export def served() {
+    return __served
+}
+
+export def errors() {
+    return __errors
+}
+
+export def active() {
+    return __active
+}
+
+export def stop() {
+    set __closing = true
+    return 0
+}
+
+// ---------- 小工具 ----------
+
+def _ms() {
+    return nb.tick_ms()
+}
+
+// ---------- 中间件本体 ----------
+
+// 一行日志：打屏 + 可选落盘。单行格式固定，方便 awk/grep
+export def note(s) {
+    var line = to_str(now()) + " " + to_str(s)
+    if __verbose {
+        print(line)
+    }
+    var lf = to_str(__mw["logfile"])
+    if len(lf) > 0 {
+        nb.append_text(lf, line + "\n")
+    }
+    return 0
+}
+
+// 每秒窗口限流：同一次开始里的第 N 个请求，超过 limit_rps 就 429
+def _rate_ok() {
+    var lim = int(__mw["limit_rps"])
+    if lim <= 0 {
+        return true
+    }
+    var sec = int(_ms() / 1000)
+    if sec != __rps_sec {
+        set __rps_sec = sec
+        set __rps_cnt = 0
+    }
+    set __rps_cnt = __rps_cnt + 1
+    return __rps_cnt <= lim
+}
+
+// 给所有响应补 CORS 头（预检也走这里）
+def _cors(resp, req) {
+    if !__mw["cors"] {
+        return resp
+    }
+    var origin = to_str(__mw["origin"])
+    if len(origin) == 0 {
+        set origin = "*"
+    }
+    var out = hd.header(resp, "Access-Control-Allow-Origin", origin)
+    set out = hd.header(out, "Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+    var reqh = trim(to_str(json.get(req["headers"], "access-control-request-headers", "")))
+    if len(reqh) == 0 {
+        set reqh = "Content-Type, Authorization"
+    }
+    set out = hd.header(out, "Access-Control-Allow-Headers", reqh)
+    set out = hd.header(out, "Access-Control-Max-Age", "600")
+    set out = hd.header(out, "Vary", "Origin")
+    return out
+}
+
+// 预检请求不进路由，直接 204
+def _preflight(req) {
+    if !__mw["cors"] {
+        return nil
+    }
+    if to_str(req["method"]) != "OPTIONS" {
+        return nil
+    }
+    var resp = hd.text(204, "")
+    return _cors(resp, req)
+}
+
+def _split(s, sep) {
+    var out = []
+    var m = len(sep)
+    if m == 0 {
+        return out
+    }
+    var start = 0
+    var i = 0
+    while i <= len(s) - m {
+        if strcut(s, i, i + m) == sep {
+            arrappend(out, strcut(s, start, i))
+            set start = i + m
+            set i = start
+        } else {
+            set i = i + 1
+        }
+    }
+    arrappend(out, strcut(s, start, len(s)))
+    return out
+}
+
+def _hexval(ch) {
+    var c = ord(ch)
+    if c >= 48 and c <= 57 {
+        return c - 48
+    }
+    if c >= 97 and c <= 102 {
+        return c - 87
+    }
+    if c >= 65 and c <= 70 {
+        return c - 55
+    }
+    return - 1
+}
+
+def _pct_byte(s, i) {
+    if i + 2 >= len(s) {
+        return - 1
+    }
+    if strcut(s, i, i + 1) != "%" {
+        return - 1
+    }
+    var h = _hexval(strcut(s, i + 1, i + 2))
+    var l = _hexval(strcut(s, i + 2, i + 3))
+    if h < 0 or l < 0 {
+        return - 1
+    }
+    return h * 16 + l
+}
+
+def _decode(s, plus) {
+    var out = ""
+    var i = 0
+    while i < len(s) {
+        var ch = strcut(s, i, i + 1)
+        if ch == "%" {
+            var b0 = _pct_byte(s, i)
+            if b0 < 0 {
+                set out = out + ch
+                set i = i + 1
+            } else {
+                if b0 >= 128 {
+                    var b1 = _pct_byte(s, i + 3)
+                    if b0 >= 240 and b1 >= 128 {
+                        var b2 = _pct_byte(s, i + 6)
+                        var b3 = _pct_byte(s, i + 9)
+                        set out = out + chr((b0 - 240) * 262144 +(b1 - 128) * 4096 +(b2 - 128) * 64 +(b3 - 128))
+                        set i = i + 12
+                    } elif b0 >= 224 and b1 >= 128 {
+                        var c2 = _pct_byte(s, i + 6)
+                        set out = out + chr((b0 - 224) * 4096 +(b1 - 128) * 64 +(c2 - 128))
+                        set i = i + 9
+                    } elif b0 >= 192 and b1 >= 128 {
+                        set out = out + chr((b0 - 192) * 64 +(b1 - 128))
+                        set i = i + 6
+                    } else {
+                        set out = out + ch
+                        set i = i + 1
+                    }
+                } else {
+                    set out = out + chr(b0)
+                    set i = i + 3
+                }
+            }
+        } else {
+            if plus and ch == "+" {
+                set out = out + " "
+            } else {
+                set out = out + ch
+            }
+            set i = i + 1
+        }
+    }
+    return out
+}
+
+def _parse_qs(qs) {
+    var out = { }
+    if len(qs) == 0 {
+        return out
+    }
+    for pair in _split(qs, "&") {
+        if len(pair) > 0 {
+            var eq = strfind(pair, "=")
+            if eq < 0 {
+                out[_decode(pair, true)] = ""
+            } else {
+                out[_decode(strcut(pair, 0, eq), true)] = _decode(strcut(pair, eq + 1, len(pair)), true)
+            }
+        }
+    }
+    return out
+}
+
+def _ext_of(path) {
+    var i = len(path) - 1
+    while i >= 0 {
+        var ch = strcut(path, i, i + 1)
+        if ch == "." {
+            return lower(strcut(path, i + 1, len(path)))
+        }
+        if ch == "/" or ch == "\\" {
+            return ""
+        }
+        set i = i - 1
+    }
+    return ""
+}
+
+def _mime_of(path) {
+    return to_str(json.get(__MIME, _ext_of(path), "application/octet-stream"))
+}
+
+def _code_text(code) {
+    return to_str(json.get(__CODE_TEXT, to_str(code), "Status"))
+}
+
+// 发一段文本（走 send_all，长头部也不会半截）
+def _send_text_all(fd, s) {
+    // 直发（cstr 一次性编码）：别用 mem.put_text，逐字节 memset 在解释器下是 1ms/字节。
+    // send 可能只收一部分（缓冲满），这里按 UTF-8 字节偏移切出剩余再发。
+    var total = nb.u8len(s)
+    if total == 0 {
+        return 0
+    }
+    var sent = 0
+    var tries = 0
+    while sent < total and tries < 200 {
+        var rest = s
+        if sent > 0 {
+            set rest = _u8_from(s, sent)
+        }
+        var rc = nb.send_text_fast(fd, rest)
+        if rc <= 0 {
+            nb.sleep_ms(1)
+            set tries = tries + 1
+        } else {
+            set sent = sent + rc
+            set tries = 0
+        }
+    }
+    return sent
+}
+
+// 从 UTF-8 字节偏移 byte_off 处切出后缀（按码点累加，不依赖逐字节写内存）
+def _u8_from(s, byte_off) {
+    if int(byte_off) <= 0 {
+        return s
+    }
+    var n = len(s)
+    var acc = 0
+    var i = 0
+    while i < n {
+        if acc >= int(byte_off) {
+            return strcut(s, i, n)
+        }
+        var cp = ord(s[i])
+        if cp < 128 {
+            set acc = acc + 1
+        } else {
+            if cp < 2048 {
+                set acc = acc + 2
+            } else {
+                if cp < 65536 {
+                    set acc = acc + 3
+                } else {
+                    set acc = acc + 4
+                }
+            }
+        }
+        set i = i + 1
+    }
+    return ""
+}
+
+// ---------- 请求解析 ----------
+
+// 落盘后再读回来的文本会被 Python 的文本模式消掉 \r（universal newline），
+// 所以入口先统一成纯 \n，后面一律按 \n 解析。真正发出去的响应仍然用 \r\n。
+def _tonl(s) {
+    var n = len(s)
+    var out = ""
+    var i = 0
+    while i < n {
+        var ch = strcut(s, i, i + 1)
+        if ch != "\r" {
+            set out = out + ch
+        }
+        set i = i + 1
+    }
+    return out
+}
+
+// 在原始接收缓冲里定位头部结束边界：返回「头部之后第一个字节」的偏移；-1 表示头部还没到齐。
+// 同时兼容 CRLF（\r\n\r\n）与 LF（\n\n）。请求行与头部是 ASCII，按字节扫即可，不必走文本往返。
+def _raw_head_off(buf, tot) {
+    var b = int(buf)
+    var n = int(tot)
+    var i = 0
+    while i + 3 < n {
+        var c0 = mem.get8(b + i)
+        var c1 = mem.get8(b + i + 1)
+        if c0 == 13 and c1 == 10 and mem.get8(b + i + 2) == 13 and mem.get8(b + i + 3) == 10 {
+            return i + 4
+        }
+        if c0 == 10 and c1 == 10 {
+            return i + 2
+        }
+        set i = i + 1
+    }
+    return - 1
+}
+
+// 从原始接收缓冲的头部区间拼出 ASCII 文本：逐字节 get8 + chr，跳过 \r；
+// 头部是 ASCII，这样头部不再经过 fileread 文本往返（避免 \r 归一 / NUL 截断影响解析）。
+def _head_str(buf, n) {
+    var b = int(buf)
+    var out = ""
+    var i = 0
+    while i < n {
+        var c = mem.get8(b + i)
+        if c != 13 {
+            set out = out + chr(c)
+        }
+        set i = i + 1
+    }
+    return out
+}
+
+// 只解析请求头（ASCII 文本）；正文是否到齐由调用方按字节数判断，这里不读正文、不做文本往返。
+// 返回 nil 表示报文不合法；reject 非 0 表示需要直接拒绝。
+def _parse(head) {
+    var at = strfind(head, "\n\n")
+    if at < 0 {
+        return nil
+    }
+    var lines = _split(strcut(head, 0, at), "\n")
+    if len(lines) < 1 {
+        return nil
+    }
+    var parts = _split(lines[0], " ")
+    if len(parts) < 3 {
+        return nil
+    }
+    var method = upper(parts[0])
+    var target = parts[1]
+    var version = parts[2]
+    if version != "HTTP/1.1" and version != "HTTP/1.0" {
+        return nil
+    }
+    var headers = { }
+    var i = 1
+    while i < len(lines) {
+        var line = lines[i]
+        if len(line) > 0 {
+            var colon = strfind(line, ":")
+            if colon > 0 {
+                headers[lower(trim(strcut(line, 0, colon)))] = trim(strcut(line, colon + 1, len(line)))
+            }
+        }
+        set i = i + 1
+    }
+
+    var cl = 0
+    var cl_raw = trim(to_str(json.get(headers, "content-length", "")))
+    if len(cl_raw) > 0 {
+        try {
+            set cl = int(cl_raw)
+        } catch e {
+            return nil
+        }
+        if cl < 0 or cl > 1048576 {
+            return { "method": method, "version": version, "target": target, "headers": headers, "cl": cl, "reject": 413 }
+        }
+    }
+    if len(to_str(json.get(headers, "transfer-encoding", ""))) > 0 {
+        return { "method": method, "version": version, "target": target, "headers": headers, "cl": cl, "reject": 411 }
+    }
+
+    var raw_path = target
+    var query = ""
+    var qm = strfind(target, "?")
+    if qm >= 0 {
+        set raw_path = strcut(target, 0, qm)
+        set query = strcut(target, qm + 1, len(target))
+    }
+    var path = _decode(raw_path, false)
+    if len(path) == 0 {
+        set path = "/"
+    }
+    return { "method": method, "path": path, "raw_path": raw_path, "query": _parse_qs(query),
+        "raw_query": query, "headers": headers, "body": "", "form": { }, "body_file": "",
+        "version": version, "peer": "127.0.0.1", "params": { }, "pipelined": false,
+        "reject": 0, "partial": false, "cl": cl }
+}
+
+// ---------- 路由与派发 ----------
+
+def _match(pattern, path) {
+    var ps = _split(pattern, "/")
+    var xs = _split(path, "/")
+    if len(ps) != len(xs) {
+        return nil
+    }
+    var out = { }
+    var i = 0
+    while i < len(ps) {
+        var seg = ps[i]
+        if strstart(seg, ":") {
+            out[strcut(seg, 1, len(seg))] = xs[i]
+        } else {
+            if seg != xs[i] {
+                return nil
+            }
+        }
+        set i = i + 1
+    }
+    return out
+}
+
+// 静态挂载：命中就返回「带 file 字段」的响应，由写出层用 send_file_all 发原始字节
+def _static(r, path) {
+    for m in r["mounts"] {
+        var prefix = to_str(m["prefix"])
+        if strstart(path, prefix) {
+            var rel = strcut(path, len(prefix), len(path))
+            if strfind(rel, "..") >= 0 {
+                return hd.text(403, "403 Forbidden：路径里不允许 ..")
+            }
+            var full = to_str(m["root"]) + "/" + rel
+            if !fileexists(full) {
+                return nil
+            }
+            return { "status": 200, "headers": { "Content-Type": _mime_of(full) }, "body": "", "file": full }
+        }
+    }
+    return nil
+}
+
+export def file_resp(status, path, ctype) {
+    return { "status": status, "headers": { "Content-Type": ctype }, "body": "", "file": path }
+}
+
+def _dispatch(r, req) {
+    var path = to_str(req["path"])
+    var want = to_str(req["method"])
+    if want == "HEAD" {
+        set want = "GET"
+    }
+    var allowed = []
+    for rt in r["routes"] {
+        var params = _match(to_str(rt["pattern"]), path)
+        if params != nil {
+            var m = to_str(rt["method"])
+            if m != want and m != "*" {
+                arrappend(allowed, m)
+            } else {
+                req["params"] = params
+                var h = rt["handler"]
+                try {
+                    var resp = h(req)
+                    if resp == nil {
+                        return hd.text(500, "处理器返回了 nil")
+                    }
+                    return resp
+                } catch e {
+                    set __errors = __errors + 1
+                    return hd.text(500, "处理器抛出异常：" + to_str(e.msg))
+                }
+            }
+        }
+    }
+    var st = _static(r, path)
+    if st != nil {
+        return st
+    }
+    if len(allowed) > 0 {
+        var resp405 = hd.header(hd.text(405, "405 Method Not Allowed"), "Allow", strjoin(allowed, ", "))
+        return resp405
+    }
+    return hd.notfound()
+}
+
+// ---------- 响应写出 ----------
+
+def _keep_alive(req) {
+    if req["reject"] != 0 {
+        return false
+    }
+    var version = to_str(req["version"])
+    var conn = lower(to_str(json.get(req["headers"], "connection", "")))
+    if conn == "close" {
+        return false
+    }
+    if version == "HTTP/1.0" {
+        return conn == "keep-alive"
+    }
+    return true
+}
+
+def _write(fd, req, resp) {
+    var code = int(json.get(resp, "status", 200))
+    var extra = json.get(resp, "headers", nil)
+    var ctype = "text/plain; charset=utf-8"
+    if extra != nil {
+        set ctype = to_str(json.get(extra, "Content-Type", ctype))
+    }
+    var body = to_str(json.get(resp, "body", ""))
+    var body_len = by.len_of(by.from_text(body))
+    var fpath = to_str(json.get(resp, "file", ""))
+    if len(fpath) > 0 {
+        var fs = nb.file_size(fpath)
+        if fs >= 0 {
+            set body_len = fs
+        }
+    }
+    var keep = _keep_alive(req)
+    var head = "HTTP/1.1 " + to_str(code) + " " + _code_text(code) + "\r\n"
+    set head = head + "Server: Impor-httpdbin/" + __VER + "\r\n"
+    set head = head + "Content-Type: " + ctype + "\r\n"
+    set head = head + "Content-Length: " + to_str(body_len) + "\r\n"
+    if keep {
+        set head = head + "Connection: keep-alive\r\n"
+    } else {
+        set head = head + "Connection: close\r\n"
+    }
+    if extra != nil {
+        for k in extra {
+            var kk = to_str(k)
+            if kk != "Content-Type" and kk != "Content-Length" {
+                set head = head + kk + ": " + to_str(extra[k]) + "\r\n"
+            }
+        }
+    }
+    set head = head + "\r\n"
+
+    if len(fpath) == 0 and to_str(req["method"]) != "HEAD" and body_len > 0 and body_len <= 8192 {
+        // 头和体合成一次 send：小响应少一次写入
+        _send_text_all(fd, head + body)
+        set body = ""
+    } else {
+        _send_text_all(fd, head)
+    }
+    if to_str(req["method"]) != "HEAD" {
+        if len(fpath) > 0 {
+            nb.send_file_all(fd, fpath)
+        } else {
+            if len(body) > 0 {
+                _send_text_all(fd, body)
+            }
+        }
+    }
+    return keep
+}
+
+// ---------- 连接槽 ----------
+
+def _open_slot(i, fd) {
+    __fds[i] = fd
+    __tot[i] = 0
+    __idle[i] = _ms()
+}
+
+def _close_slot(i) {
+    var fd = int(__fds[i])
+    if fd > 0 {
+        nb.disarm(fd)
+        nb.close_sock(fd)
+    }
+    __fds[i] = 0
+    __tot[i] = 0
+}
+
+def _reset_slot(i) {
+    __tot[i] = 0
+    __idle[i] = _ms()
+}
+
+// 管道化：一条 keep-alive 连接上，当前请求已消费 consumed 字节，把剩余字节搬回缓冲开头，
+// 下一轮直接接着解析；没有剩余就清空。不再丢弃同一连接上后续请求的报文。
+def _retain_slot(i, consumed) {
+    var tot = int(__tot[i])
+    var left = tot - int(consumed)
+    if left < 0 {
+        set left = 0
+    }
+    if left > 0 {
+        mem.move(int(__buf[i]), int(__buf[i]) + int(consumed), left)
+    }
+    set __tot[i] = left
+    __idle[i] = _ms()
+}
+
+// 一条连接上的一次读取尝试：返回 1=有进展，0=没数据，-1=连接已关
+// 内部按请求循环：缓冲里已经凑齐的下一段报文，本轮直接接着解析（HTTP 管道化），不等内核新数据。
+def _pump_slot(i, r) {
+    var fd = int(__fds[i])
+    var cap = int(__cfg["cap"])
+    var dispatched = 0
+    var guard = 0
+    while guard < 8 {
+        set guard = guard + 1
+        var tot = int(__tot[i])
+        if tot >= cap {
+            _write(fd, { "method": "GET", "version": "HTTP/1.1", "headers": { }, "reject": 413 }, hd.text(413, "413 Payload Too Large"))
+            set __errors = __errors + 1
+            _close_slot(i)
+            return - 1
+        }
+
+        // 先在已有缓冲上按原始字节定位头部边界；定位不到说明头部还没到齐，去收新数据
+        var raw_off = _raw_head_off(__buf[i], tot)
+        var need_recv = false
+        var req = nil
+        var cl = 0
+        if raw_off < 0 {
+            set need_recv = true
+        } else {
+            var head = _head_str(__buf[i], raw_off)
+            req = _parse(head)
+            if req == nil {
+                _write(fd, { "method": "GET", "version": "HTTP/1.1", "headers": { }, "reject": 400 }, hd.text(400, "400 报文不合法"))
+                set __errors = __errors + 1
+                _close_slot(i)
+                return - 1
+            }
+            if int(req["reject"]) != 0 {
+                var code = int(req["reject"])
+                _write(fd, req, hd.text(code, to_str(code) + " " + _code_text(code)))
+                set __errors = __errors + 1
+                _close_slot(i)
+                return - 1
+            }
+            set cl = int(req["cl"])
+            if tot - raw_off < cl {
+                // 头部完整但正文还没到齐：去收新数据，下一轮再判
+                set need_recv = true
+            }
+        }
+
+        if need_recv {
+            var n = nb.recv_some(fd, int(__buf[i]) + tot, cap - tot)
+            if n == 0 {
+                _close_slot(i)
+                return - 1
+            }
+            if n < 0 {
+                var idle = _ms() - int(__idle[i])
+                if idle > int(__cfg["idle_ms"]) {
+                    _close_slot(i)
+                    return - 1
+                }
+                if dispatched > 0 {
+                    return 1
+                }
+                return 0
+            }
+            set tot = tot + n
+            __tot[i] = tot
+            continue
+        }
+
+        // 二进制上传：非文本 Content-Type 且带正文时，把原始字节直接落盘，正文不经过字符串往返；
+        // 处理器从 req["body_file"] 读这个临时文件，避免 NUL / 0xFF 字节被文本模式破坏。
+        var ctype = lower(to_str(json.get(req["headers"], "content-type", "")))
+        var textish = strfind(ctype, "text/") >= 0 or strfind(ctype, "x-www-form-urlencoded") >= 0 or strfind(ctype, "json") >= 0 or len(ctype) == 0
+        if !textish and cl > 0 {
+            var upath = to_str(__cfg["dumpdir"]) + "/u" + to_str(i) + ".bin"
+            mem.save_buf(upath, int(__buf[i]) + raw_off, cl)
+            req["body_file"] = upath
+            req["body"] = ""
+        } else if cl > 0 {
+            // 文本类正文（表单/JSON/纯文本）：临时落盘再以文本读回；这类正文不含 NUL，文本往返安全。
+            mem.save_buf(__file[i], int(__buf[i]) + raw_off, cl)
+            var bd = ""
+            try {
+                set bd = _tonl(fileread(__file[i]))
+            } catch e {
+                set bd = ""
+            }
+            req["body"] = bd
+            if strfind(ctype, "x-www-form-urlencoded") >= 0 {
+                req["form"] = _parse_qs(bd)
+            }
+        }
+        req["head_off"] = raw_off
+        req["cl"] = cl
+
+        set __req_no = __req_no + 1
+
+        // 限流：超了就 429，带 Retry-After，并且不浪费一个槽位继续陪它
+        if !_rate_ok() {
+            set __rejected = __rejected + 1
+            set __errors = __errors + 1
+            var r429 = hd.header(hd.text(429, "429 Too Many Requests"), "Retry-After", "1")
+            set r429 = _cors(r429, req)
+            _write(fd, req, r429)
+            note("限流 429 " + to_str(req["method"]) + " " + to_str(req["path"]))
+            _close_slot(i)
+            return - 1
+        }
+
+        // 预检直接回，不进路由
+        var pre = _preflight(req)
+        if pre != nil {
+            var kept = _write(fd, req, pre)
+            note("OPTIONS " + to_str(req["path"]) + " → 204（预检）")
+            if kept {
+                _retain_slot(i, raw_off + cl)
+                return 1
+            }
+            _close_slot(i)
+            return - 1
+        }
+
+        var t0 = _ms()
+        var resp = nil
+        try {
+            set resp = _dispatch(r, req)
+        } catch e {
+            // 兜底：任何没被处理器自己接住的异常都变成 500，进程不倒
+            set __errors = __errors + 1
+            set resp = hd.json_resp(500, { "ok": false, "error": to_str(e.msg), "path": to_str(req["path"]) })
+            note("未捕获异常 " + to_str(req["path"]) + "：" + to_str(e.msg))
+        }
+        if resp == nil {
+            set __errors = __errors + 1
+            set resp = hd.json_resp(500, { "ok": false, "error": "处理器没有返回响应" })
+        }
+        set resp = _cors(resp, req)
+        if to_str(json.get(resp, "status", 200)) != "204" {
+            set resp = hd.header(resp, "X-Request-No", to_str(__req_no))
+        }
+        var keep = _write(fd, req, resp)
+        set __served = __served + 1
+        set dispatched = dispatched + 1
+        note(to_str(req["method"]) + " " + to_str(req["path"]) + " → "
+             + to_str(json.get(resp, "status", 0)) + " " + to_str(_ms() - t0) + "ms")
+        if !keep {
+            _close_slot(i)
+            return - 1
+        }
+        // 管道化：保留同一连接上还没消费的下一段报文；缓冲空了就结束本轮，还有就继续循环解析
+        _retain_slot(i, raw_off + cl)
+        if int(__tot[i]) == 0 {
+            return 1
+        }
+    }
+    return 1
+}
+
+// ---------- 主循环 ----------
+
+def _accept_some() {
+    var got = 0
+    while got < 64 {
+        var i = 0
+        var free =- 1
+        while i < __slots {
+            if int(__fds[i]) == 0 {
+                set free = i
+                set i = __slots
+            } else {
+                set i = i + 1
+            }
+        }
+        if free < 0 {
+            return got
+        }
+        var fd = nb.accept_nb(__listen_fd)
+        if fd == 0 {
+            return got
+        }
+        _open_slot(free, fd)
+        set got = got + 1
+    }
+    return got
+}
+
+export def serve(port, r) {
+    set __router = r
+    set __closing = false
+    set __served = 0
+    set __errors = 0
+    set __active = 0
+    set __t0 = _ms()
+    set __req_no = 0
+    set __rejected = 0
+    set __rps_sec = 0
+    set __rps_cnt = 0
+    var rc = nb.startup()
+    if rc != 0 {
+        print("WSAStartup 失败 rc=" + to_str(rc))
+        return - 1
+    }
+    var dir = to_str(__cfg["dumpdir"])
+    filemkdir(dir)
+    set __slots = int(__cfg["max_conns"])
+    if __slots < 1 {
+        set __slots = 1
+    }
+    set __fds = []
+    set __tot = []
+    set __buf = []
+    set __file = []
+    set __idle = []
+    var i = 0
+    while i < __slots {
+        arrappend(__fds, 0)
+        arrappend(__tot, 0)
+        arrappend(__buf, mem.alloc(int(__cfg["cap"]) + 16))
+        arrappend(__file, dir + "/c" + to_str(i) + ".req")
+        arrappend(__idle, 0)
+        set i = i + 1
+    }
+
+    nb.hi_res(true)
+    set __listen_fd = nb.bind_nb(port, 64)
+    if __listen_fd < 0 {
+        print("bind 失败：" + to_str(__listen_fd))
+        return - 2
+    }
+    if __verbose {
+        print("httpdbin 监听 http://127.0.0.1:" + to_str(port) + "/（槽位 " + to_str(__slots) + "）")
+    }
+
+    while !__closing {
+        var got = _accept_some()
+        var acts = 0
+        var i = 0
+        while i < __slots {
+            if int(__fds[i]) > 0 {
+                var rr = 0
+                try {
+                    set rr = _pump_slot(i, r)
+                } catch e {
+                    // 兜底二号：连「槽位内部」出的事也不能带走整个进程
+                    set __errors = __errors + 1
+                    note("槽位异常 slot=" + to_str(i) + "：" + to_str(e.msg))
+                    _close_slot(i)
+                    set rr =- 1
+                }
+                if rr != 0 {
+                    set acts = acts + 1
+                }
+            }
+            set i = i + 1
+        }
+        var act = 0
+        var j = 0
+        while j < __slots {
+            if int(__fds[j]) > 0 {
+                set act = act + 1
+            }
+            set j = j + 1
+        }
+        set __active = act
+
+        // 安全点回收：本轮所有槽位处理器已返回，栈上无存活局部；每 250ms 跑一次标记-清扫
+        var gc_now = _ms()
+        if gc_now - int(__gc_last) > 250 {
+            set __gc_last = gc_now
+            gc()
+        }
+
+        // 优雅停机：每 200ms 看一眼 stopfile，有就开始收尾（当前响应已经写完才会走到这里）
+        var sf = to_str(__mw["stopfile"])
+        if len(sf) > 0 {
+            var nowms = _ms()
+            if nowms - int(__last_stop_check) > 200 {
+                set __last_stop_check = nowms
+                if fileexists(sf) {
+                    note("检测到 stopfile，开始优雅停机")
+                    set __closing = true
+                }
+            }
+        }
+        if acts == 0 {
+            nb.sleep_ms(int(__cfg["sleep_ms"]))
+        }
+    }
+
+    var k = 0
+    while k < __slots {
+        _close_slot(k)
+        set k = k + 1
+    }
+    nb.close_sock(__listen_fd)
+    set __listen_fd = 0
+    nb.cleanup()
+    nb.hi_res(false)
+    if __verbose {
+        print("httpdbin 已停机：共处理 " + to_str(__served) + " 个请求，错误 " + to_str(__errors) + " 次")
+    }
+    return __served
+}

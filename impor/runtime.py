@@ -22,6 +22,7 @@ import importlib
 import re
 import ctypes
 import struct
+import subprocess
 import builtins as _b
 
 from .builtin_manifest import RUNTIME_BUILTINS, check_runtime_namespace
@@ -607,6 +608,40 @@ def pause():
         pass
 
 
+# ---------------- 子进程句柄（v5.15：spawn 不阻塞，wait/kill 显式接管） ----------------
+_RT_PROCS = {}
+
+
+def proc_spawn(cmd):
+    p = subprocess.Popen(str(cmd), shell=True)
+    _RT_PROCS[len(_RT_PROCS) + 1] = p
+    return len(_RT_PROCS)
+
+
+def proc_wait(handle):
+    p = _RT_PROCS.get(int(handle))
+    if p is None:
+        return -1
+    return p.wait()
+
+
+def proc_kill(handle):
+    p = _RT_PROCS.get(int(handle))
+    if p is None:
+        return -1
+    try:
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/PID", str(p.pid), "/T", "/F"],
+                capture_output=True, timeout=5,
+            )
+        p.kill()
+        p.wait()
+    except Exception:
+        pass
+    return 0
+
+
 # ---------------- 监视与调试（编译后为空操作） ----------------
 def watch(*vars):
     return True
@@ -808,7 +843,15 @@ def star_import(mod, ns):
     return mod
 
 
+_runtime_ffi_allow_cache = None
+
+
 def _runtime_ffi_allow():
+    # 5.14.0：结果缓存。原来每次 ffi_call 都向上找 6 层目录 + 读一次 JSON，
+    # 实测单次 ffi_call 因此要 1.7ms，服务端一秒钟只能处理个位数请求。
+    global _runtime_ffi_allow_cache
+    if _runtime_ffi_allow_cache is not None:
+        return _runtime_ffi_allow_cache
     allow = set()
     env = os.environ.get("IMPOR_FFI_ALLOW", "")
     for item in re.split(r"[,;]", env):
@@ -831,6 +874,7 @@ def _runtime_ffi_allow():
         if parent == base:
             break
         base = parent
+    _runtime_ffi_allow_cache = allow
     return allow
 
 
@@ -844,8 +888,20 @@ _PE_MACHINES = {
 }
 
 
+_pe_machine_cache = {}
+
+
 def _pe_machine(path):
     """读 Windows PE/COFF 的 Machine 字段；非 PE 或读失败返回 None。"""
+    key = os.path.abspath(str(path))
+    if key in _pe_machine_cache:
+        return _pe_machine_cache[key]
+    val = _pe_machine_uncached(key)
+    _pe_machine_cache[key] = val
+    return val
+
+
+def _pe_machine_uncached(path):
     try:
         with _b.open(path, "rb") as f:
             if f.read(2) != b"MZ":

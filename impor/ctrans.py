@@ -60,6 +60,9 @@ BUILTINS = {
     "clock": "rt_clock",
     "randstr": "rt_randstr",
     "abs": "rt_abs",
+    "round": "rt_round",
+    "floor": "rt_floor",
+    "ceil": "rt_ceil",
     "div": "rt_idiv",
     "arrfill": "rt_arrfill",
     "arrpop": "rt_arrpop",
@@ -73,6 +76,8 @@ BUILTINS = {
     "sum_arr": "rt_sumarr",
     "strpad": "rt_strpad",
     "strcut": "rt_strcut",
+    "strstart": "rt_strstart",
+    "strend": "rt_strend",
     "strjoin": "rt_strjoin",
     "strlines": "rt_strlines",
     "strreplace": "rt_strreplace",
@@ -86,6 +91,9 @@ BUILTINS = {
     "filesize": "rt_filesize",
     "filemv": "rt_filemv",
     "system": "rt_system",
+    "proc_spawn": "rt_proc_spawn",
+    "proc_wait": "rt_proc_wait",
+    "proc_kill": "rt_proc_kill",
     "exit": "rt_exit",
     "mem": "rt_mem",
     "gc": "rt_gc",
@@ -104,6 +112,7 @@ BUILTINS = {
     "ffi_alloc": "rt_ffi_alloc",
     "ffi_read_i64": "rt_ffi_read_i64",
     "ffi_read_str_at": "rt_ffi_read_str_at",
+    "mem_get8": "rt_mem_get8",
     "__module__": "rt_module_new",
     # 4.2：并发（实现在 c_runtime.c 末尾；Python 侧见 impor/rt_concurrency.py）
     "thread_spawn": "rt_thread_spawn",
@@ -137,7 +146,7 @@ UNSUPPORTED_BUILTINS_HINT = (
     "breakpoint", "import_path", "reload", "open", "readln", "writeln",
     "filecat",
     # 5.2 新增内建暂不支持 C 后端
-    "strsplit", "strcount", "strstart", "strend",
+    "strsplit", "strcount",
     "arrinsert", "arrremove", "arrsort", "arrcount",
     "round", "floor", "ceil",
     "any", "all", "map", "filter", "zip", "enumerate",
@@ -712,6 +721,19 @@ static Val rt_strpad(Val v, Val w, Val ch) {
     buf[width] = '\0';
     return v_str(buf);
 }
+static Val rt_strstart(Val v, Val pre) {
+    const char *s = rt_str_of(v);
+    const char *p = rt_str_of(pre);
+    size_t n = strlen(p);
+    return v_bool(strncmp(s, p, n) == 0);
+}
+static Val rt_strend(Val v, Val suf) {
+    const char *s = rt_str_of(v);
+    const char *p = rt_str_of(suf);
+    size_t n = strlen(p), m = strlen(s);
+    if (n > m) return v_bool(0);
+    return v_bool(strcmp(s + m - n, p) == 0);
+}
 static Val rt_strcut(Val v, Val st, Val ed) {
     const char *s = rt_str_of(v);
     size_t n = strlen(s);
@@ -734,6 +756,21 @@ static Val rt_clamp(Val v, Val lo, Val hi) {
     /* 对齐解释器：全整数输入保持整数结果；有浮点参与才返回浮点 */
     if (v.t != V_FLOAT && lo.t != V_FLOAT && hi.t != V_FLOAT) return v_int((long long)x);
     return v_float(x);
+}
+static Val rt_round(Val v) {
+    double x = rt_num(v);
+    if (v.t != V_FLOAT) return v_int((long long)rt_num(v));
+    return v_int((long long)(x < 0 ? -floor(-x + 0.5) : floor(x + 0.5)));
+}
+static Val rt_floor(Val v) {
+    double x = rt_num(v);
+    if (v.t != V_FLOAT) return v_int((long long)x);
+    return v_int((long long)floor(x));
+}
+static Val rt_ceil(Val v) {
+    double x = rt_num(v);
+    if (v.t != V_FLOAT) return v_int((long long)x);
+    return v_int((long long)ceil(x));
 }
 static Val rt_sign(Val v) {
     double x = rt_num(v);
@@ -1368,6 +1405,11 @@ class CGen:
             out.append("/* 函数原型 */")
             for name, cname, params, body in self.funcs:
                 out.append("static Val %s(%s);" % (cname, self._c_params(params)))
+            # 5.14.0：函数值包装的前置声明。`fob_*` 定义在函数值包装块里，
+            # 但某条顶层函数体（包括 entry 的 main）可能先引用 `&fob_*`，
+            # 不前置就会 gcc 报 "fob_fnN undeclared"。
+            for name, cname, params, body in self.funcs:
+                out.append("static Fn fob_%s;" % cname)
         if self.closures:
             out.append("")
             out.append("/* 闭包原型 */")
@@ -1389,6 +1431,11 @@ class CGen:
             out.append("/* 全局变量 */")
             for orig, cname in sorted(self.globals_map.items(), key=lambda kv: kv[1]):
                 out.append("static Val %s;" % cname)
+            # GC 根表：所有全局 Val 的地址，供标记-清扫枚举根集合
+            slots = ", ".join("&%s" % c for _, c in sorted(self.globals_map.items(), key=lambda kv: kv[1]))
+            out.append("static Val *g_rt_gc_root_slots[] = { %s };" % slots)
+            out.append("static Val **g_rt_gc_roots = g_rt_gc_root_slots;")
+            out.append("static int g_rt_gc_roots_n = %d;" % len(self.globals_map))
         # 函数定义
         for name, cname, params, body in self.funcs:
             out.append("")
@@ -2181,8 +2228,10 @@ class CGen:
                                          n.lineno, n.col)
 
         if ret in ("int", "int64"):
-            rtyp = "int"
-            rexpr = "v_int((long long)r)"
+            # 64 位平台上句柄/指针也走 int 通道，返回值必须按 long long 接收，
+            # 否则 64 位地址被截断成 32 位、符号扩展成坏指针（长稳 WriteFile 崩溃根因）。
+            rtyp = "long long"
+            rexpr = "v_int(r)"
         elif ret in ("float", "double", "f64"):
             rtyp = "double"
             rexpr = "v_float(r)"

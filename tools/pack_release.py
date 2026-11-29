@@ -11,18 +11,22 @@ dist-cross/.impor-cache，以及工作树根下构建测试残留的 demo_*.exe�
 import hashlib
 import json
 import os
+import shutil
 import zipfile
 
-VER = "5.6.0"
+VER = "5.14.0"
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ROOT = os.environ.get("IMPOR_ROOT", REPO_ROOT)
 OUT = os.environ.get("IMPOR_OUT", r"C:\Users\41482\Desktop\总Impor文件\关于Impor")
 
 SKIP_DIRS = {"__pycache__", ".git", ".pytest_cache", ".vs", ".idea", "node_modules",
-             "dist-cross", ".impor-cache", ".impor_recovery"}
-SKIP_EXT = {".pyc", ".pyo"}
+             "dist-cross", "dist", "build", ".impor-cache", ".impor_recovery", "_live"}
+# WebView2 宿主运行时用户数据缓存（Login Data / Cookies / GPUCache / History 等），
+# 首次运行自动重建，不进发布包。
+SKIP_DIR_SUFFIX = (".WebView2",)
+SKIP_EXT = {".pyc", ".pyo", ".out", ".err"}
 # 工作树根的构建测试残留（不属于发布内容）
-SKIP_ROOT_FILES = {"demo_03_strings.exe", "demo_15_array_stats.exe"}
+SKIP_ROOT_FILES = {"demo_03_strings.exe", "demo_15_array_stats.exe", "_life.exe"}
 # 4.8.0：性能基准集的原生产物缓存（bench_gate 会重建，不进发布包）
 SKIP_REL_PREFIX = ("bench/suite/bin",)
 
@@ -37,7 +41,8 @@ def sha256(path):
 
 def iter_files(root):
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        dirnames[:] = [d for d in dirnames
+                       if d not in SKIP_DIRS and not d.endswith(SKIP_DIR_SUFFIX)]
         for name in filenames:
             if os.path.splitext(name)[1].lower() in SKIP_EXT:
                 continue
@@ -145,6 +150,13 @@ def main():
         with open(upd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
     print("update.json:", text)
+
+    # 同时在发布目录放一份根级 update.json（更新通道清单），
+    # 否则 OUT 里只剩历史手工复制的旧版本，容易与本次版本脱节。
+    out_update = os.path.join(OUT, "update.json")
+    os.makedirs(OUT, exist_ok=True)
+    shutil.copyfile(upd, out_update)
+    print("update.json ->", out_update)
 
     files = list(iter_files(ROOT))
     zip_name = f"Impor-{VER}-Windows-x64.zip"

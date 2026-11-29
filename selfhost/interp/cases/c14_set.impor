@@ -1,0 +1,5 @@
+import m_state
+
+print(m_state.r())
+print(m_state.w())
+print(m_state.r())

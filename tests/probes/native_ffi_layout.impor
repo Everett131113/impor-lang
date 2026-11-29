@@ -1,0 +1,17 @@
+# native64 ffi 探针 3：宽字符参数是不是踩坏了栈槽
+# 编译：python Impor.py native build tests/probes/native_ffi_layout.impor -o native_ffi_layout.exe
+#
+# 思路：ffi 的宽字符缓冲按 rsp 正偏移寻址 -> 实际落进栈槽/字符串缓冲那片内存。
+# 每次调用后都读一遍变量（i / total / marks），槽被写坏就会打印出乱码或直接崩。
+
+var total = 0
+var i = 0
+var marks = "ABCDEFGH"
+while i < 12 {
+    var rc = ffi_call("C:/Windows/System32/shell32.dll", "ShellExecuteW",[0, "open", "C:\\Windows\\System32\\notepad.exe", "", "C:\\Windows", 1], "int",["int", "str", "str", "str", "str", "int"])
+    set total = total + rc
+    print("第 " + to_str(i) + " 轮 rc=" + to_str(rc) + " marks=" + marks + " total=" + to_str(total))
+    set i = i + 1
+}
+print("total 期望 504，实际 " + to_str(total))
+print("end")

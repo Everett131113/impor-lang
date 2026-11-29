@@ -1,0 +1,141 @@
+# apps/impor_browser_dom/read_dom.impor — 前端「能读 DOM + 能跑事件循环」（纯 .impor，v5.13.0）
+#
+# 跑法：
+#   python Impor.py run apps/impor_browser_dom/read_dom.impor
+#
+# 它验证的四件事：
+#   1. 读文本：把 #title 的 textContent 读回 Impor
+#   2. 读属性 / 读子节点数：data-n、li.item 的个数
+#   3. 页面侧事件循环：页里 setInterval 数数，值一变就推事件，Impor 这边 tick() 收到
+#   4. Impor 侧分发：click 事件 → routes 里按 sel 找到处理函数 → 真的执行
+# 最后宿主自己截图，方便贴到文档里。
+
+import std.browser as br
+import std.ui as ui
+import std.json as json
+
+var ROOT = "C:\\Users\\41482\\Desktop\\总Impor文件\\ImporWorkAI\\Impor 5.2.0"
+var HOST = ROOT + "\\bindings\\webview2\\impor_webview_host.exe"
+var HDIR = ROOT + "\\bindings\\webview2"
+var PIPE = "impor_browser_dom"
+var SHOT = "C:\\TempShots\\impor_browser_dom.png"
+
+var PASS = 0
+var FAIL = 0
+var CHANGES = []
+
+def ok(name, cond, info) {
+    if cond {
+        set PASS = PASS + 1
+        print("[PASS] " + name + "  " + to_str(info))
+    } else {
+        set FAIL = FAIL + 1
+        print("[FAIL] " + name + "  " + to_str(info))
+    }
+}
+
+def start_host() {
+    var par = "--html ..\\..\\apps\\impor_browser_dom\\index.html --title Impor-DOM --w 900 --h 620 --pipe " + PIPE + " --shot " + SHOT + " --shot-delay 10000"
+    var rc = ffi_call("C:/Windows/System32/shell32.dll", "ShellExecuteW",[0, "open", HOST, par, HDIR, 1], "int",["int", "str", "str", "str", "str", "int"])
+    print("宿主启动 rc=" + to_str(rc) + "（> 32 表示成功）")
+    print("  参数 = " + par)
+    return rc
+}
+
+def on_click(e) {
+    print("  → 分发到 on_click：sel=" + to_str(json.get(e, "sel", "")) + " ev=" + to_str(json.get(e, "ev", "")))
+    arrappend(CHANGES, "click")
+}
+
+def on_change(e) {
+    var v = to_str(json.get(e, "v", ""))
+    print("  → 分发到 on_change：#counter 变成 " + v)
+    arrappend(CHANGES, "change:" + v)
+}
+
+def main() {
+    print("=== Impor × DOM：读 + 事件循环 ===")
+    start_host()
+    var c =- 1
+    var tries = 0
+    while tries < 12 {
+        set c = br.connect(PIPE, 2000)
+        if br.valid(c) {
+            set tries = 12
+        } else {
+            print("等宿主管道… 第 " + to_str(tries + 1) + " 次")
+        }
+        set tries = tries + 1
+    }
+    if !br.valid(c) {
+        print("连不上宿主管道")
+        exit(2)
+    }
+    print("管道已连接 = " + to_str(c))
+    sleep(0.6)
+
+    // 1. 读文本
+    var t = br.read_text(c, "#title", 1200)
+    ok("读 #title 文本", strfind(t, "Impor 读回去") >= 0, t)
+
+    // 2. 读属性与子节点数
+    var n = br.read_attr(c, "#badge", "data-n", 1000)
+    ok("读 #badge data-n", n == "7", n)
+    var cnt = br.count(c, "li.item", 1000)
+    ok("数 li.item", cnt == 3, to_str(cnt))
+    var inner = br.read_html(c, "#badge", 1000)
+    ok("读 #badge innerHTML", len(inner) > 0, inner)
+
+    // 3. 页面侧事件循环：页内 setInterval 数数，值变就推事件
+    br.every(c, "#counter", 120)
+    ui.eval_js(c, "var __t=0;window.__imp_int=setInterval(function(){__t++;document.querySelector('#counter').textContent=String(__t)},300);")
+    var got = []
+    var i = 0
+    while i < 6 {
+        var e = br.tick(c, 1200)
+        if e != nil {
+            var sel = to_str(json.get(e, "sel", ""))
+            if sel == "#counter" {
+                arrappend(got, to_str(json.get(e, "v", "")))
+            }
+        }
+        set i = i + 1
+    }
+    ok("页内定时器的值推回 Impor", len(got) >= 2, strjoin(got, "→"))
+    ui.eval_js(c, "clearInterval(window.__imp_int)")
+
+    // 4. Impor 侧事件分发：click → routes → on_click
+    br.on(c, "#btn", "click")
+    var routes = { "#btn": on_click, "#counter": on_change }
+    br.click(c, "#btn")
+    var seen = 0
+    var j = 0
+    while j < 8 {
+        var d = br.dispatch(c, routes, 900)
+        if d != nil {
+            set seen = seen + 1
+            if strfind(strjoin(CHANGES, ","), "click") >= 0 {
+                set j = 8
+            }
+        }
+        set j = j + 1
+    }
+    ok("click 事件被分发到处理函数", seen >= 1, "收到 " + to_str(seen) + " 个事件")
+
+    // 顺手把结果写回页面上，截图里能看见
+    var line1 = "\n[Impor] 读回 #title 长度=" + to_str(len(t)) + "，li.item=" + to_str(cnt) + "，data-n=" + to_str(n) + "，收到页内变化 " + to_str(len(got)) + " 次"
+    var line2 = "\n[Impor] 事件循环：click 分发 " + to_str(seen) + " 次，截图即将生成"
+    ui.append_text(c, "#log", line1)
+    ui.append_text(c, "#log", line2)
+
+    print("")
+    print("== 结果：PASS " + to_str(PASS) + " / FAIL " + to_str(FAIL) + " ==")
+    print("截图：" + SHOT + "（宿主 10 秒后自己截）")
+    sleep(11.0)
+    br.close(c)
+    if FAIL > 0 {
+        exit(1)
+    }
+}
+
+main()

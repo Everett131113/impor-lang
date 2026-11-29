@@ -1,0 +1,74 @@
+// std/nfs.impor — native64 可用的纯 Impor 文件 IO 库
+// 仅使用 native64 支持的特性：ffi_call（Win32）、cstr_to_str、len、条件与循环。
+// 不依赖 CPython，也不依赖外部 C 工具链；产物是单文件机器码 exe。
+//
+// 种子范围：read_text / write_text / file_exists。
+// 约定：读缓冲上限 1 MiB；写长度按字符数（ASCII 与字节数一致，UTF-8 多字节
+// 字符的精确字节长度待后端暴露字节长度内建后再收紧）。
+
+// 读取整个文本文件；无法打开时返回空字符串
+def n_read_text(path) {
+    // CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING,
+    //             FILE_ATTRIBUTE_NORMAL, 0)
+    var h = ffi_call("C:/Windows/System32/kernel32.dll", "CreateFileA",
+        [path,-2147483648, 1, 0, 3, 128, 0],
+        "int",["str", "int", "int", "int", "int", "int", "int"])
+    if h ==-1 {
+        return ""
+    }
+    // VirtualAlloc(0, 1MiB, MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE)
+    // 新提交页全为 0，读入后缓冲天然以 NUL 结尾，可直接 cstr_to_str。
+    var buf = ffi_call("C:/Windows/System32/kernel32.dll", "VirtualAlloc",
+        [0, 1048576, 12288, 4],
+        "int",["int", "int", "int", "int"])
+    // ReadFile(handle, buf, 1MiB-1, 0, 0)
+    ffi_call("C:/Windows/System32/kernel32.dll", "ReadFile",
+        [h, buf, 1048575, 0, 0],
+        "bool",["int", "int", "int", "int", "int"])
+    ffi_call("C:/Windows/System32/kernel32.dll", "CloseHandle",
+        [h], "bool",["int"])
+    var text = cstr_to_str(buf)
+    ffi_call("C:/Windows/System32/kernel32.dll", "VirtualFree",
+        [buf, 0, 32768], "bool",["int", "int", "int"])
+    return text
+}
+
+// 覆盖写整个文本文件；成功返回 true，无法创建返回 false
+def n_write_text(path, content) {
+    // CreateFileW(path, GENERIC_WRITE, 0, 0, CREATE_ALWAYS,
+    //             FILE_ATTRIBUTE_NORMAL, 0)
+    var h = ffi_call("C:/Windows/System32/kernel32.dll", "CreateFileA",
+        [path, 1073741824, 0, 0, 2, 128, 0],
+        "int",["str", "int", "int", "int", "int", "int", "int"])
+    if h ==-1 {
+        return false
+    }
+    var n = len(content)
+    // WriteFile 不以 A/W 结尾，cstr 直接传托管串的 UTF-8 缓冲，不做宽字符转换
+    var ok = ffi_call("C:/Windows/System32/kernel32.dll", "WriteFile",
+        [h, content, n, 0, 0],
+        "bool",["int", "cstr", "int", "int", "int"])
+    ffi_call("C:/Windows/System32/kernel32.dll", "CloseHandle",
+        [h], "bool",["int"])
+    return ok
+}
+
+// 文件或目录是否存在
+def n_file_exists(path) {
+    // GetFileAttributesW：返回 INVALID_FILE_ATTRIBUTES 表示不存在。
+    // 该函数返回 32 位 DWORD，在 64 位 RAX 中可能是 4294967295（零扩展）
+    // 或 -1（符号扩展），两种都要识别。
+    var attr = ffi_call("C:/Windows/System32/kernel32.dll", "GetFileAttributesA",
+        [path], "int",["str"])
+    if attr ==-1 {
+        return false
+    }
+    if attr == 4294967295 {
+        return false
+    }
+    return true
+}
+
+export n_read_text
+export n_write_text
+export n_file_exists

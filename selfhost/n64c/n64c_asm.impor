@@ -1,0 +1,688 @@
+// n64c_asm.impor — Impor 版 x86-64 指令编码器（对照 x64asm.py 逐函数移植）
+// 用模块全局 g_code（int list）累积机器码字节，最后经 filewritebytes 输出。
+// 本子集前端不支持按位 & | ^ ~ 与移位 << >>，// 被注释占用，且只支持十进制数字；
+// 一律改用纯算术：div 内建做整数除法、% 取模（floor，非负）、* 乘、+ 合。
+// div 与 % 均为 floor 语义，故小端追加/回填天然支持负数补码。
+
+// ---------- 全局状态 ----------
+var g_code = []
+var g_labels = {}
+var g_fix_start = []
+var g_fix_at = []
+var g_fix_target = []
+var g_fix_len = []
+var g_fix_ex = []
+var g_extern = []
+var g_label_names = []
+
+// ---------- 基础 ----------
+def e1(b) {
+    g_code.append(b)
+}
+
+def here() {
+    return len(g_code)
+}
+
+def asm_reset() {
+    set g_code = []
+    set g_labels = {}
+    set g_fix_start = []
+    set g_fix_at = []
+    set g_fix_target = []
+    set g_fix_len = []
+    set g_fix_ex = []
+    set g_extern = []
+    set g_label_names = []
+}
+
+// 低 3 位（替代 x & 7）
+def low3(x) {
+    return x % 8
+}
+
+// REX 前缀（对照 x64asm _emit_rex / _rex）
+def emit_rex(w, r, x, b) {
+    var hr = r >= 8
+    var hx = x >= 8
+    var hb = b >= 8
+    var need = w
+    if hr { set need = true }
+    if hx { set need = true }
+    if hb { set need = true }
+    if need {
+        var v = 64
+        if w { set v = v + 8 }
+        if hr { set v = v + 4 }
+        if hx { set v = v + 2 }
+        if hb { set v = v + 1 }
+        g_code.append(v)
+    }
+}
+
+// ModR/M 寄存器-寄存器（对照 _modrm_rr）
+def modrm_rr(reg, rm) {
+    return 192 + low3(reg) * 8 + low3(rm)
+}
+
+// ALU /digit 编号（对照 _ALU_DIGIT）
+def alu_digit(op) {
+    if op == "add" { return 0 }
+    if op == "or" { return 1 }
+    if op == "adc" { return 2 }
+    if op == "sbb" { return 3 }
+    if op == "and" { return 4 }
+    if op == "sub" { return 5 }
+    if op == "xor" { return 6 }
+    return 7
+}
+
+// 条件码编号（对照 CC）
+def cc_bits(cond) {
+    if cond == "jo" { return 0 }
+    if cond == "jno" { return 1 }
+    if cond == "jb" { return 2 }
+    if cond == "jae" { return 3 }
+    if cond == "je" { return 4 }
+    if cond == "jne" { return 5 }
+    if cond == "jbe" { return 6 }
+    if cond == "ja" { return 7 }
+    if cond == "js" { return 8 }
+    if cond == "jns" { return 9 }
+    if cond == "jp" { return 10 }
+    if cond == "jnp" { return 11 }
+    if cond == "jl" { return 12 }
+    if cond == "jge" { return 13 }
+    if cond == "jle" { return 14 }
+    return 15
+}
+
+// scale 编码（对照 _SCALE_BITS）
+def scale_bits(scale) {
+    if scale == 1 { return 0 }
+    if scale == 2 { return 1 }
+    if scale == 4 { return 2 }
+    return 3
+}
+
+// ---------- 寄存器-寄存器 ----------
+def alu_rr(op, dst, src) {
+    var digit = alu_digit(op)
+    emit_rex(true, src, 0, dst)
+    g_code.append(1 + digit * 8)
+    g_code.append(modrm_rr(src, dst))
+}
+
+def mov_rr(dst, src) {
+    emit_rex(true, src, 0, dst)
+    g_code.append(137)
+    g_code.append(modrm_rr(src, dst))
+}
+
+def xor_rr(dst, src) {
+    alu_rr("xor", dst, src)
+}
+
+// ---------- 小端字节追加（纯算术，支持负数补码） ----------
+def append_le32(v) {
+    var q0 = v
+    g_code.append(q0 % 256)
+    var q1 = div(q0, 256)
+    g_code.append(q1 % 256)
+    var q2 = div(q1, 256)
+    g_code.append(q2 % 256)
+    var q3 = div(q2, 256)
+    g_code.append(q3 % 256)
+}
+
+def append_le64(v) {
+    var lo = v % 4294967296
+    var hi = div(v, 4294967296)
+    append_le32(lo)
+    append_le32(hi)
+}
+
+// ---------- 立即数 ----------
+def mov_imm64(dst, value) {
+    emit_rex(true, 0, 0, dst)
+    g_code.append(184 + low3(dst))
+    append_le64(value)
+}
+
+def mov_imm32(dst, value) {
+    emit_rex(false, 0, 0, dst)
+    g_code.append(184 + low3(dst))
+    append_le32(value)
+}
+
+def is_i8(v) {
+    if v >= -128 {
+        if v <= 127 { return true }
+    }
+    return false
+}
+
+def alu_ri(op, dst, value) {
+    var digit = alu_digit(op)
+    if is_i8(value) {
+        emit_rex(true, 0, 0, dst)
+        g_code.append(131)
+        g_code.append(192 + digit * 8 + low3(dst))
+        g_code.append(value % 256)
+    } else {
+        emit_rex(true, 0, 0, dst)
+        g_code.append(129)
+        g_code.append(192 + digit * 8 + low3(dst))
+        append_le32(value)
+    }
+}
+
+// ---------- 内存 ModR/M（对照 _mem_modrm） ----------
+def mem_modrm(reg, base, disp) {
+    var b = low3(base)
+    var use_sib = b == 4
+    var mod = 0
+    if disp == 0 && b != 5 {
+        set mod = 0
+    } else {
+        if disp >= -128 && disp <= 127 {
+            set mod = 1
+        } else {
+            set mod = 2
+        }
+    }
+    var rmfield = b
+    if use_sib { set rmfield = 4 }
+    g_code.append(mod * 64 + low3(reg) * 8 + rmfield)
+    if use_sib {
+        g_code.append(32 + b)
+    }
+    if mod == 1 {
+        g_code.append(disp % 256)
+    }
+    if mod == 2 {
+        append_le32(disp)
+    }
+}
+
+def load(dst, base, disp) {
+    emit_rex(true, dst, 0, base)
+    g_code.append(139)
+    mem_modrm(dst, base, disp)
+}
+
+def store(src, base, disp) {
+    emit_rex(true, src, 0, base)
+    g_code.append(137)
+    mem_modrm(src, base, disp)
+}
+
+def alu_mem(op, src, base, disp) {
+    var digit = alu_digit(op)
+    emit_rex(true, src, 0, base)
+    g_code.append(1 + digit * 8)
+    mem_modrm(src, base, disp)
+}
+
+def store_imm32(base, disp, value) {
+    emit_rex(false, 0, 0, base)
+    g_code.append(199)
+    mem_modrm(0, base, disp)
+    append_le32(value)
+}
+
+def load_byte(dst, base, disp) {
+    emit_rex(true, dst, 0, base)
+    g_code.append(15)
+    g_code.append(182)
+    mem_modrm(dst, base, disp)
+}
+
+def store_byte(src, base, disp) {
+    emit_rex(false, src, 0, base)
+    g_code.append(136)
+    mem_modrm(src, base, disp)
+}
+
+def load_word16(dst, base, disp) {
+    emit_rex(true, dst, 0, base)
+    g_code.append(15)
+    g_code.append(183)
+    mem_modrm(dst, base, disp)
+}
+
+def store_word16(src, base, disp) {
+    g_code.append(102)
+    emit_rex(false, src, 0, base)
+    g_code.append(137)
+    mem_modrm(src, base, disp)
+}
+
+def lea_mem(dst, base, disp) {
+    emit_rex(true, dst, 0, base)
+    g_code.append(141)
+    mem_modrm(dst, base, disp)
+}
+
+// ---------- SIB 索引寻址（对照 _sib_modrm） ----------
+def sib_modrm(reg, base, index, scale, disp) {
+    var b = low3(base)
+    var mod = 0
+    if disp == 0 && b != 5 {
+        set mod = 0
+    } else {
+        if disp >= -128 && disp <= 127 {
+            set mod = 1
+        } else {
+            set mod = 2
+        }
+    }
+    g_code.append(mod * 64 + low3(reg) * 8 + 4)
+    g_code.append(scale_bits(scale) * 64 + low3(index) * 8 + b)
+    if mod == 1 {
+        g_code.append(disp % 256)
+    }
+    if mod == 2 {
+        append_le32(disp)
+    }
+}
+
+def load_idx(dst, base, index, scale, disp) {
+    emit_rex(true, dst, index, base)
+    g_code.append(139)
+    sib_modrm(dst, base, index, scale, disp)
+}
+
+def store_idx(src, base, index, scale, disp) {
+    emit_rex(true, src, index, base)
+    g_code.append(137)
+    sib_modrm(src, base, index, scale, disp)
+}
+
+def load_byte_idx(dst, base, index, scale, disp) {
+    emit_rex(true, dst, index, base)
+    g_code.append(15)
+    g_code.append(182)
+    sib_modrm(dst, base, index, scale, disp)
+}
+
+def store_byte_idx(src, base, index, scale, disp) {
+    emit_rex(false, src, index, base)
+    g_code.append(136)
+    sib_modrm(src, base, index, scale, disp)
+}
+
+// ---------- 标签 / 外部符号 ----------
+def label(name) {
+    set g_labels[name] = here()
+    g_label_names.append(name)
+}
+
+def add_extern(name) {
+    var found = false
+    for s in g_extern {
+        if s == name { set found = true }
+    }
+    if !found {
+        g_extern.append(name)
+    }
+}
+
+// ---------- 相对偏移控制流（对照 rel32 / call / jmp / jcc） ----------
+def rel32(opcode, target) {
+    var start = here()
+    for ob in opcode {
+        g_code.append(ob)
+    }
+    g_fix_start.append(start)
+    g_fix_at.append(here())
+    g_fix_target.append(target)
+    g_fix_len.append(4)
+    g_fix_ex.append(false)
+    g_code.append(0)
+    g_code.append(0)
+    g_code.append(0)
+    g_code.append(0)
+}
+
+def call(target) {
+    rel32([232], target)
+}
+
+def jmp(target) {
+    rel32([233], target)
+}
+
+def jcc(cond, target) {
+    rel32([15, 128 + cc_bits(cond)], target)
+}
+
+def loop_rel8(target) {
+    var start = here()
+    g_code.append(226)
+    g_fix_start.append(start)
+    g_fix_at.append(here())
+    g_fix_target.append(target)
+    g_fix_len.append(1)
+    g_fix_ex.append(false)
+    g_code.append(0)
+}
+
+// ---------- rip 相对（外部 IAT / 数据符号） ----------
+def rip_fixup(op0, op1, target) {
+    var start = here()
+    g_code.append(op0)
+    g_code.append(op1)
+    g_fix_start.append(start)
+    g_fix_at.append(here())
+    g_fix_target.append(target)
+    g_fix_len.append(4)
+    g_fix_ex.append(true)
+    add_extern(target)
+    g_code.append(0)
+    g_code.append(0)
+    g_code.append(0)
+    g_code.append(0)
+}
+
+def call_rip(target) {
+    rip_fixup(255, 21, target)
+}
+
+def jmp_rip(target) {
+    rip_fixup(255, 37, target)
+}
+
+def lea_rip(dst, target) {
+    var start = here()
+    emit_rex(true, dst, 0, 5)
+    g_code.append(141)
+    g_code.append(low3(dst) * 8 + 5)
+    g_fix_start.append(start)
+    g_fix_at.append(here())
+    g_fix_target.append(target)
+    g_fix_len.append(4)
+    g_fix_ex.append(true)
+    add_extern(target)
+    g_code.append(0)
+    g_code.append(0)
+    g_code.append(0)
+    g_code.append(0)
+}
+
+// ---------- 回填（对照 finish） ----------
+def patch32(at, disp) {
+    set g_code[at] = disp % 256
+    var q1 = div(disp, 256)
+    set g_code[at + 1] = q1 % 256
+    var q2 = div(q1, 256)
+    set g_code[at + 2] = q2 % 256
+    var q3 = div(q2, 256)
+    set g_code[at + 3] = q3 % 256
+}
+
+def contains_name(lst, v) {
+    var j = 0
+    var tot = len(lst)
+    while j < tot {
+        if lst[j] == v { return true }
+        set j = j + 1
+    }
+    return false
+}
+
+def finish() {
+    var n = len(g_fix_at)
+    var i = 0
+    while i < n {
+        var is_ex = g_fix_ex[i]
+        if !is_ex {
+            var target = g_fix_target[i]
+            var at = g_fix_at[i]
+            var length = g_fix_len[i]
+            if !contains_name(g_label_names, target) {
+                exit(7)
+            }
+            var k = 0
+            var foundkey = target
+            while k < len(g_label_names) {
+                if g_label_names[k] == target {
+                    set foundkey = g_label_names[k]
+                }
+                set k = k + 1
+            }
+            var lab = g_labels[foundkey]
+            var disp = lab - (at + length)
+            if length == 1 {
+                if disp < -128 { exit(1) }
+                if disp > 127 { exit(1) }
+                set g_code[at] = disp % 256
+            } else {
+                patch32(at, disp)
+            }
+        }
+        set i = i + 1
+    }
+    return g_code
+}
+
+// ---------- 一元 / 乘除（对照 _one_rm / neg / idiv / mul 等） ----------
+def one_rm(digit, dst) {
+    emit_rex(true, 0, 0, dst)
+    g_code.append(247)
+    g_code.append(192 + digit * 8 + low3(dst))
+}
+
+def neg(dst) {
+    one_rm(3, dst)
+}
+
+def idiv(src) {
+    one_rm(7, src)
+}
+
+def udiv(src) {
+    one_rm(6, src)
+}
+
+def mul_rr(src) {
+    one_rm(4, src)
+}
+
+def imul_rr(dst, src) {
+    emit_rex(true, dst, 0, src)
+    g_code.append(15)
+    g_code.append(175)
+    g_code.append(modrm_rr(dst, src))
+}
+
+def bsr_rr(dst, src) {
+    emit_rex(true, dst, 0, src)
+    g_code.append(15)
+    g_code.append(189)
+    g_code.append(modrm_rr(dst, src))
+}
+
+def cqo() {
+    emit_rex(true, 0, 0, 0)
+    g_code.append(153)
+}
+
+// 移位 /digit（对照 _SHIFT_DIGIT）
+def shift_digit(op) {
+    if op == "shl" { return 4 }
+    if op == "shr" { return 5 }
+    return 7
+}
+
+def shift_cl(op, dst) {
+    var digit = shift_digit(op)
+    emit_rex(true, 0, 0, dst)
+    g_code.append(211)
+    g_code.append(192 + digit * 8 + low3(dst))
+}
+
+def shift_imm(op, dst, imm) {
+    var digit = shift_digit(op)
+    emit_rex(true, 0, 0, dst)
+    g_code.append(193)
+    g_code.append(192 + digit * 8 + low3(dst))
+    g_code.append(imm % 256)
+}
+
+def test_rr(dst, src) {
+    emit_rex(true, src, 0, dst)
+    g_code.append(133)
+    g_code.append(modrm_rr(src, dst))
+}
+
+def setcc(cond, dst) {
+    emit_rex(false, 0, 0, dst)
+    g_code.append(15)
+    g_code.append(144 + cc_bits(cond))
+    g_code.append(192 + low3(dst))
+}
+
+def movzx8(dst, src) {
+    emit_rex(true, dst, 0, src)
+    g_code.append(15)
+    g_code.append(182)
+    g_code.append(modrm_rr(dst, src))
+}
+
+// ---------- rep 串操作 ----------
+def rep_stosq() {
+    g_code.append(243)
+    g_code.append(72)
+    g_code.append(171)
+}
+
+def rep_movsq() {
+    g_code.append(243)
+    g_code.append(72)
+    g_code.append(165)
+}
+
+def rep_movsb() {
+    g_code.append(243)
+    g_code.append(164)
+}
+
+// ---------- SSE2 标量双精度（对照 _sse_rr / _sse_mem） ----------
+def sse_rr(prefix, opcode, dst, src, w) {
+    g_code.append(prefix)
+    emit_rex(w, dst, 0, src)
+    g_code.append(15)
+    g_code.append(opcode)
+    g_code.append(modrm_rr(dst, src))
+}
+
+def sse_mem(prefix, opcode, reg, base, disp, w) {
+    g_code.append(prefix)
+    emit_rex(w, reg, 0, base)
+    g_code.append(15)
+    g_code.append(opcode)
+    mem_modrm(reg, base, disp)
+}
+
+def movsd_rr(dst, src) {
+    sse_rr(242, 16, dst, src, false)
+}
+
+def movsd_load(dst, base, disp) {
+    sse_mem(242, 16, dst, base, disp, false)
+}
+
+def movsd_store(src, base, disp) {
+    sse_mem(242, 17, src, base, disp, false)
+}
+
+def addsd(dst, src) {
+    sse_rr(242, 88, dst, src, false)
+}
+
+def subsd(dst, src) {
+    sse_rr(242, 92, dst, src, false)
+}
+
+def mulsd(dst, src) {
+    sse_rr(242, 89, dst, src, false)
+}
+
+def divsd(dst, src) {
+    sse_rr(242, 94, dst, src, false)
+}
+
+def sqrtsd(dst, src) {
+    sse_rr(242, 81, dst, src, false)
+}
+
+def xorpd(dst, src) {
+    sse_rr(102, 87, dst, src, false)
+}
+
+def comisd(dst, src) {
+    sse_rr(102, 47, dst, src, false)
+}
+
+def cvtsi2sd(xmm, gpr) {
+    sse_rr(242, 42, xmm, gpr, true)
+}
+
+def cvttsd2si(gpr, xmm) {
+    sse_rr(242, 44, gpr, xmm, true)
+}
+
+def movsd_load_rip(xmm, target) {
+    var start = here()
+    g_code.append(242)
+    emit_rex(false, xmm, 0, 5)
+    g_code.append(15)
+    g_code.append(16)
+    g_code.append(low3(xmm) * 8 + 5)
+    g_fix_start.append(start)
+    g_fix_at.append(here())
+    g_fix_target.append(target)
+    g_fix_len.append(4)
+    g_fix_ex.append(true)
+    add_extern(target)
+    g_code.append(0)
+    g_code.append(0)
+    g_code.append(0)
+    g_code.append(0)
+}
+
+def movq_xmm_rr(xmm, gpr) {
+    sse_rr(102, 110, xmm, gpr, true)
+}
+
+def movq_rr_xmm(gpr, xmm) {
+    sse_rr(102, 126, xmm, gpr, true)
+}
+
+// ---------- 栈 / 控制 ----------
+def push(r) {
+    emit_rex(false, 0, 0, r)
+    g_code.append(80 + low3(r))
+}
+
+def pop(r) {
+    emit_rex(false, 0, 0, r)
+    g_code.append(88 + low3(r))
+}
+
+def sub_rsp(n) {
+    alu_ri("sub", 4, n)
+}
+
+def add_rsp(n) {
+    alu_ri("add", 4, n)
+}
+
+def nop() {
+    g_code.append(144)
+}
+
+def ret() {
+    g_code.append(195)
+}

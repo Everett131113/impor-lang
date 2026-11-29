@@ -1,0 +1,6 @@
+export twice, NAME
+
+var NAME = "pkg"
+
+def twice(x)
+    return x * 2

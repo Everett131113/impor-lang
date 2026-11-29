@@ -1,0 +1,9 @@
+var lib = "C:/Users/41482/Desktop/总Impor文件/ImporWorkAI/Impor 5.2.0/bindings/native/impor_native.dll"
+var k = "C:/Windows/System32/kernel32.dll"
+var t = ffi_call(k, "GetTickCount64", [], "int", [])
+var ok = ffi_call(lib, "im_toast", ["Impor", "A 档托盘气泡测试", 3], "int", ["cstr", "cstr", "int"])
+print("im_toast =", ok, " 耗时毫秒 =", ffi_call(k, "GetTickCount64", [], "int", []) - t)
+var h = ffi_call(lib, "im_serial_open", ["COM9", 115200], "int", ["cstr", "int"])
+print("im_serial_open(不存在的 COM9) =", h, "（0 = 打不开，符合预期）")
+var w = ffi_call(lib, "im_serial_write", [12345, "x", 1], "int", ["int", "cstr", "int"])
+print("im_serial_write(无效句柄) =", w, "（-1 = 写失败，符合预期）")

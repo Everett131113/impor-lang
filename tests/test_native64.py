@@ -13,7 +13,6 @@
 """
 import os
 import struct
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -22,9 +21,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from impor.x64asm import Asm, REG  # noqa: E402
-from impor import pe64  # noqa: E402
+from impor import pe64, memloader  # noqa: E402
 from impor.native64 import (  # noqa: E402
-    build_exe_from_source, infer_types, T_INT, T_BOOL, T_STR)
+    build_exe_from_source, run_source_in_memory, infer_types,
+    T_INT, T_BOOL, T_STR)
 from impor.interpreter import (  # noqa: E402
     Interpreter, ImporException, strip_header, parse_source)
 from impor.ir_lower import lower_source  # noqa: E402
@@ -222,10 +222,7 @@ class TestEndToEndRun(unittest.TestCase):
             lambda: __import__("shutil").rmtree(self.dir, ignore_errors=True))
 
     def run_exe(self, source):
-        exe = os.path.join(self.dir, "t.exe")
-        with open(exe, "wb") as f:
-            f.write(build_exe_from_source(source, "t.impor"))
-        return subprocess.run([exe], capture_output=True, timeout=60)
+        return run_source_in_memory(source, "t.impor")
 
     def _check(self, source, expected):
         r = self.run_exe(source)
@@ -269,6 +266,31 @@ class TestEndToEndRun(unittest.TestCase):
         self._check('print(true)\nprint(false)', b"True\nFalse\n")
         self._check('print("hello world")', b"hello world\n")
 
+    def test_dict_str_key(self):
+        self._check(
+            'var d = {"a": 1, "b": 2, "c": 3}\n'
+            'print(d["a"])\nprint(d["c"])',
+            b"1\n3\n")
+
+    def test_dict_update_and_add(self):
+        self._check(
+            'var d = {"a": 1}\n'
+            'd["a"] = 20\nd["x"] = 99\n'
+            'print(d["a"])\nprint(d["x"])\nprint(len(d))',
+            b"20\n99\n2\n")
+
+    def test_dict_int_key(self):
+        self._check(
+            'var d = {}\nd[5] = 50\nprint(d[5])',
+            b"50\n")
+
+    def test_dict_grow_rehash(self):
+        self._check(
+            'var d = {}\nvar i = 0\n'
+            'while i < 30 {\n d[i] = i * 10\n i = i + 1\n}\n'
+            'print(len(d))\nprint(d[0])\nprint(d[25])\nprint(d[29])',
+            b"30\n0\n250\n290\n")
+
 
 class TestByteParityWithInterpreter(unittest.TestCase):
     def setUp(self):
@@ -277,10 +299,7 @@ class TestByteParityWithInterpreter(unittest.TestCase):
             lambda: __import__("shutil").rmtree(self.dir, ignore_errors=True))
 
     def _parity(self, source):
-        exe = os.path.join(self.dir, "t.exe")
-        with open(exe, "wb") as f:
-            f.write(build_exe_from_source(source, "t.impor"))
-        r = subprocess.run([exe], capture_output=True, timeout=60)
+        r = run_source_in_memory(source, "t.impor")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout, interp_bytes(source))
 
@@ -297,6 +316,37 @@ class TestByteParityWithInterpreter(unittest.TestCase):
     def test_deep_spill_parity(self):
         self._parity(DEEP_SRC)
 
+    def test_enum_cross_function(self):
+        # 枚举成员是编译期常量，独立函数内引用必须内联为字面量，
+        # 而不是被当成该函数帧里未初始化的局部变量。
+        self._parity(
+            "enum Color { RED, GREEN, BLUE }\n"
+            "def name_of(c)\n"
+            "    if c == Color.RED\n"
+            "        return \"红\"\n"
+            "    if c == Color.GREEN\n"
+            "        return \"绿\"\n"
+            "    return \"蓝\"\n"
+            "print(name_of(Color.GREEN))\n"
+            "print(name_of(Color.RED))\n"
+            "print(name_of(Color.BLUE))\n"
+            "print(Color.RED, Color.GREEN, Color.BLUE)")
+
+    def test_generic_monomorphization(self):
+        # 一份泛型函数被 int/float/str 混合调用：单态化后每个特化的
+        # 参数/返回类型与调用点一致，输出与解释器逐字节相同。
+        self._parity(
+            "def max2 < T >(a : T, b : T) -> T\n"
+            "    if a > b\n"
+            "        return a\n"
+            "    return b\n"
+            "def ident < T >(x : T) -> T\n"
+            "    return x\n"
+            "print(max2(9, 2))\n"
+            "print(max2(2.5, 3.5))\n"
+            "print(ident(\"hi\"))\n"
+            "print(ident(7))")
+
 
 # ============================================================
 # 6. 能力边界：干净拒绝，不写 crash.log
@@ -307,32 +357,79 @@ class TestRejections(unittest.TestCase):
             build_exe_from_source(source, "t.impor")
         self.assertEqual(cm.exception.name, "BackendError")
 
-    def test_float_rejected(self):
-        self._assert_backend_error("print(1.5)")
+    def _run_stdout(self, source):
+        return run_source_in_memory(source, "t.impor")
 
-    def test_float_division_rejected(self):
-        self._assert_backend_error("print(3 / 2)")
+    def test_float_print(self):
+        r = self._run_stdout("print(1.5)")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, b"1.5\n")
+
+    def test_float_division(self):
+        r = self._run_stdout("print(3 / 2)")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, b"1.5\n")
 
     def test_list_rejected(self):
         self._assert_backend_error("var a=[1,2,3]\nprint(a)")
 
-    def test_index_rejected(self):
-        self._assert_backend_error('var s="abc"\nprint(s[0])')
+    def test_str_index_supported(self):
+        # 字符串下标已由 __rt_str_char 支持（返回单字符堆字符串），不再报错
+        r = self._run_stdout('var s="abc"\nprint(s[0])')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, b"a\n")
 
     def test_builtin_rejected(self):
-        self._assert_backend_error('print(len("abc"))')
+        # abs 等未映射到原生后端的内建仍应在编译期干净拒绝
+        self._assert_backend_error('print(abs(-5))')
 
-    def test_too_many_params_rejected(self):
-        params = ", ".join("p%d" % i for i in range(7))
-        args = ", ".join("0" for _ in range(7))
-        self._assert_backend_error(
-            "def f(%s){ return p0 }\nprint(f(%s))" % (params, args))
+    def test_many_params_stack_passed(self):
+        # 10 个参数（前 4 寄存器，后 6 走栈），求和验证
+        params = ", ".join("p%d" % i for i in range(10))
+        args = ", ".join(str(i + 1) for i in range(10))
+        body = " + ".join("p%d" % i for i in range(10))
+        src = "def f(%s){ return %s }\nprint(f(%s))" % (params, body, args)
+        r = self._run_stdout(src)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, b"55\n")
+
+    def test_many_params_mixed_float(self):
+        # 整数/浮点混合，含未使用参数，与解释器对拍
+        src = ("def g(a, b, c, d, e, f, g2, h){ return a + c + e + g2 + h }\n"
+               "print(g(1, 2.5, 3, 4.0, 5, 6, 7, 8))")
+        r = self._run_stdout(src)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, b"24\n")
+
+    def test_nested_call_many_args(self):
+        # 嵌套调用：b 内调用 6 参数 a，a 内整数 BINOP（回归 #30 类型推断 bug）
+        src = ("def a(x1,x2,x3,x4,x5,x6){ return x1+x2+x3+x4+x5+x6 }\n"
+               "def b(){ return a(1,2,3,4,5,6) }\nprint(b())")
+        r = self._run_stdout(src)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, b"21\n")
+
+    def test_nested_call_float_mix(self):
+        # 嵌套调用且参数含浮点，验证整数/浮点寄存器与栈帧不串扰
+        src = ("def a(x1,x2,x3,x4,x5,x6){ return x1+x2+x3+x4+x5+x6 }\n"
+               "def b(){ return a(1.0,2,3.0,4,5,6.0) }\nprint(b())")
+        r = self._run_stdout(src)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, b"21.0\n")
+
+    def test_recursive_stack_frames(self):
+        # 深度递归：每帧参数经寄存器/栈传递，验证嵌套帧互不串扰
+        src = ("def sumto(n, acc){ if(n==0){ return acc } "
+               "return sumto(n-1, acc+n) }\nprint(sumto(100, 0))")
+        r = self._run_stdout(src)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, b"5050\n")
 
     def test_no_crash_log_written(self):
         from impor.stability import crash_log_path
         cp = crash_log_path()
         before = os.path.getmtime(cp) if os.path.exists(cp) else None
-        for src in ("print(1.5)", "var a=[1]\nprint(a)",
+        for src in ("var a=[1]\nprint(a)", 'var s="a"\nprint(s[0])',
                     'print(len("x"))'):
             try:
                 build_exe_from_source(src, "t.impor")
@@ -340,6 +437,142 @@ class TestRejections(unittest.TestCase):
                 pass
         after = os.path.getmtime(cp) if os.path.exists(cp) else None
         self.assertEqual(before, after)
+
+
+# ============================================================
+# 7. 原生浮点（SSE2 + dtoa）端到端
+# ============================================================
+class TestNativeFloat(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="native64flt_")
+        self.addCleanup(
+            lambda: __import__("shutil").rmtree(self.dir, ignore_errors=True))
+
+    def _check(self, source, expected):
+        r = run_source_in_memory(source, "t.impor")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, expected)
+
+    def test_float_constant_and_print(self):
+        self._check("print(0.1)", b"0.1\n")
+        self._check("print(1.0)", b"1.0\n")
+        self._check("print(0.5)", b"0.5\n")
+        self._check("print(-0.1)", b"-0.1\n")
+
+    def test_float_arithmetic(self):
+        self._check("print(0.1 + 0.2)", b"0.30000000000000004\n")
+        self._check("print(1.5 - 0.5)", b"1.0\n")
+        self._check("print(2.5 * 2)", b"5.0\n")
+        self._check("print(10 / 4)", b"2.5\n")
+
+    def test_float_compare(self):
+        self._check("print(0.1 < 0.2)", b"True\n")
+        self._check("print(0.2 < 0.1)", b"False\n")
+        self._check("print(2.0 <= 2.0)", b"True\n")
+        self._check("print(3.0 >= 4.0)", b"False\n")
+        self._check("print(1.5 == 1.5)", b"True\n")
+        self._check("print(1.5 != 1.5)", b"False\n")
+
+    def test_float_function_args_and_return(self):
+        src = ("def add(x, y) { return x + y }\n"
+               "def sq(x) { return x * x }\n"
+               "print(add(1.1, 2.2))\nprint(sq(3.0))")
+        self._check(src, b"3.3000000000000003\n9.0\n")
+
+    def test_float_mixed_and_loop(self):
+        src = ("var x = 0.0\nvar i = 1\nwhile i <= 5 {"
+               " x = x + 0.1\n i = i + 1 }\nprint(x)\n"
+               "print(3 + 1.5)")
+        self._check(src, b"0.5\n4.5\n")
+
+    def test_float_parity_with_interpreter(self):
+        src = ("var a = 1.25\nvar b = 2.5\nprint(a + b)\nprint(a * b)\n"
+               "print(b / a)\nprint(a < b)\nprint(-a)")
+        r = run_source_in_memory(src, "t.impor")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, interp_bytes(src))
+
+
+class TestAtodRuntime(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="atodrt_")
+        self.addCleanup(
+            lambda: __import__("shutil").rmtree(self.dir, ignore_errors=True))
+
+    def _build_and_run(self, strings):
+        import random as _random
+        from impor.atod_rt import AtodRt, LBL_ATOD
+        from impor.dtoa_rt import DtoaRt, RDATA_STRINGS
+        RBP = REG["rbp"]; RCX = REG["rcx"]; RDX = REG["rdx"]; RAX = REG["rax"]
+        a = Asm()
+        a.label("__rt_write")
+        a.push(RBP); a.mov_rr(RBP, REG["rsp"]); a.sub_rsp(48)
+        a.store(RCX, RBP, -8); a.store(RDX, RBP, -16)
+        a.mov_imm64(RCX, -11); a.call_rip("GetStdHandle")
+        a.mov_rr(RCX, RAX); a.load(RDX, RBP, -8)
+        a.load(REG["r8"], RBP, -16); a.lea_mem(REG["r9"], RBP, -24)
+        a.xor_rr(REG["r10"], REG["r10"])
+        a.store(REG["r10"], REG["rsp"], 32)
+        a.call_rip("WriteFile"); a.raw(b"\xC9"); a.ret()
+        DtoaRt(a).emit(); AtodRt(a).emit()
+        rdata = {}
+        for i, s in enumerate(strings):
+            rdata["S%d" % i] = s.encode() + b"\0"
+        rdata.update(RDATA_STRINGS)
+        n = len(strings); buf = 8 * n
+        frame = (buf + 16 + 15) & ~15
+        a.label("__atod_body")
+        a.push(RBP); a.mov_rr(RBP, REG["rsp"]); a.sub_rsp(frame)
+        base = -buf
+        for i in range(n):
+            a.lea_rip(RCX, "S%d" % i); a.call(LBL_ATOD)
+            a.store(RAX, RBP, base + 8 * i)
+        a.lea_mem(RCX, RBP, base); a.mov_imm32(RDX, buf)
+        a.call("__rt_write")
+        a.raw(b"\xC9")                         # leave
+        a.ret()
+        a.label("__start")
+        a.call("__atod_body")
+        a.xor_rr(RCX, RCX); a.call_rip("ExitProcess")
+        pe = pe64.link_exe(
+            a, rdata, {"kernel32.dll": [
+                "GetStdHandle", "WriteFile", "ExitProcess"]}, "__start")
+        bbase, _ = memloader.load_pe(pe)
+        rva = pe64.TEXT_RVA + a.labels["__atod_body"]
+        rc, out = memloader.capture_run(bbase, rva)
+        return struct.unpack("<%dQ" % n, out[:buf])
+
+    def _assert_parity(self, strings):
+        got = self._build_and_run(strings)
+        expect = [struct.unpack("<Q", struct.pack("<d", float(s)))[0]
+                  for s in strings]
+        for s, g, e in zip(strings, got, expect):
+            self.assertEqual(g, e, "atod mismatch %r" % s)
+
+    def test_boundary_and_special(self):
+        self._assert_parity([
+            "0", "-0", "0.0", "1", "-1", "0.5", "1.5", "2.5", "0.125",
+            "0.1", "0.2", "3.141592653589793", "2.2250738585072014e-308",
+            "1.7976931348623157e308", "5e-324", "1e308", "1e309",
+            "9007199254740992", "9007199254740993", "4503599627370496",
+            "123456789012345678901234567890", "1.0000000000000002",
+            "1e-323", "1e-324", "9999999999999999.0"])
+
+    def test_random_batch(self):
+        import random
+        rng = random.Random(49)
+        strings = []
+        for _ in range(220):
+            s = rng.choice(["", "-"])
+            ni = rng.randint(1, 12)
+            s += "".join(rng.choice("0123456789") for _ in range(ni))
+            if rng.random() < 0.75:
+                s += "." + "".join(
+                    rng.choice("0123456789") for _ in range(rng.randint(1, 16)))
+            if rng.random() < 0.55:
+                s += rng.choice(["e", "E"]) + str(rng.randint(-320, 308))
+            strings.append(s)
+        self._assert_parity(strings)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,8 @@
+var s = "Hello Impor"
+print(strcut(s, 0, 5), strcut(s, 6, 11))
+print("find", strfind(s, "Imp"))
+print("trim", "[" + trim("  pad  ") + "]")
+print("split", strsplit("a,b,c", ","))
+print("upper?" , "x" + "y")
+var 中文 = "中文标识符"
+print(中文, len(中文))

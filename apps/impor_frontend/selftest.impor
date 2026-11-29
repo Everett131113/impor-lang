@@ -1,0 +1,76 @@
+// apps/impor_frontend/selftest.impor — 前端纯逻辑无头验收（不需要 WebView2 宿主）
+//
+// 覆盖：虚拟列表窗口切片 / 分页 / 页码夹取，以及状态 JSON 序列化回环。
+// 桥接 DOM / localStorage 的部分需要真宿主，见 app.impor（GUI 演示）。
+//
+// 跑法（仓库根）：python Impor.py run apps/impor_frontend/selftest.impor
+
+import std.vlist as vl
+import std.json as json
+
+var PASS = 0
+var FAIL = 0
+
+def ok(name, cond, info) {
+    if cond {
+        set PASS = PASS + 1
+        print("[PASS] " + name + "  " + to_str(info))
+    } else {
+        set FAIL = FAIL + 1
+        print("[FAIL] " + name + "  " + to_str(info))
+    }
+}
+
+def join(arr) {
+    var parts = []
+    var i = 0
+    while i < len(arr) {
+        arrappend(parts, to_str(arr[i]))
+        set i = i + 1
+    }
+    return strjoin(parts, ",")
+}
+
+def main() {
+    var items = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+
+    var w1 = vl.window(items, 2, 3)
+    ok("窗口切片中段", join(w1) == "2,3,4", join(w1))
+
+    var w2 = vl.window(items, 8, 5)
+    ok("窗口尾部自动收拢", join(w2) == "8,9", join(w2))
+
+    var w3 = vl.window(items, 20, 3)
+    ok("越界偏移返回空", len(w3) == 0, "len=" + to_str(len(w3)))
+
+    var w4 = vl.window(items,-2, 3)
+    ok("负偏移夹到 0", join(w4) == "0,1,2", join(w4))
+
+    ok("分页数量整除", vl.page_count(9, 3) == 3, to_str(vl.page_count(9, 3)))
+    ok("分页数量有余数", vl.page_count(10, 3) == 4, to_str(vl.page_count(10, 3)))
+    ok("空列表页数为 0", vl.page_count(0, 3) == 0, to_str(vl.page_count(0, 3)))
+
+    ok("页码负数夹到 0", vl.clamp_page(-1, 10, 3) == 0, to_str(vl.clamp_page(-1, 10, 3)))
+    ok("页码超界夹到末页", vl.clamp_page(9, 10, 3) == 3, to_str(vl.clamp_page(9, 10, 3)))
+    ok("合法页码不变", vl.clamp_page(2, 10, 3) == 2, to_str(vl.clamp_page(2, 10, 3)))
+
+    ok("页起始下标", vl.page_offset(2, 3) == 6, to_str(vl.page_offset(2, 3)))
+
+    // 状态回环：存进 localStorage 的结构化数据，序列化后还能还原
+    var state = { "items": ["买牛奶", "还书"], "page": 1, "done": false }
+    var text = json.stringify(state)
+    var back = json.try_parse(text)
+    var items_back = []
+    if back != nil {
+        items_back = json.get(back, "items",[])
+    }
+    ok("状态 JSON 回环", back != nil and len(items_back) == 2 and to_str(json.get(back, "page", 0)) == "1", text)
+
+    print("")
+    print("通过 " + to_str(PASS) + " / " + to_str(PASS + FAIL))
+    if FAIL > 0 {
+        exit(1)
+    }
+}
+
+main()

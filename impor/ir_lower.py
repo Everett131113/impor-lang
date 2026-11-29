@@ -465,7 +465,8 @@ def lower_function(node, filename=None, cls=None):
         params = ["self"] + params
     body = list(node.body or [])
     lw._stmts(body, implicit_return=True)
-    lw.emit("RETURN", Lit(None), lineno=getattr(node, "lineno", 0))
+    _syn = lw.emit("RETURN", Lit(None), lineno=getattr(node, "lineno", 0))
+    _syn.synthetic = True
     return IRFunction(node.name, params, lw.instrs,
                       getattr(node, "lineno", 0), is_method=bool(cls))
 
@@ -539,7 +540,8 @@ def lower_ast(ast, filename=None):
     lw = Lowerer(filename)
     main_body = [s for s in stmts if not isinstance(s, (A.Def, A.ClassDef))]
     lw._stmts(main_body)
-    lw.emit("RETURN", Lit(None), lineno=0)
+    _msyn = lw.emit("RETURN", Lit(None), lineno=0)
+    _msyn.synthetic = True
     module.main = IRFunction("__main__", [], lw.instrs, 0, is_main=True)
     return module
 

@@ -1,0 +1,8 @@
+export outer_sum
+
+import m_modlib
+
+var base = 100
+
+def outer_sum(n)
+    return m_modlib.addf(n, base)
