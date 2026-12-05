@@ -27,7 +27,7 @@ from .ast_nodes import (
     ListLit, DictLit, IndexGet, IndexSet, Slice, ImportNode, FromImportNode,
     ExportNode, Block, Defer, TryCatch,
     ClassDef, ExceptionDef, Raise, AssertNode, MatchNode, BindingPattern, AdtPattern, Lambda,
-    Await, TypeTest,
+    Await, TypeTest, WithNode, YieldNode,
 )
 from .lexer import tokenize
 from .parser import Parser
@@ -56,7 +56,8 @@ class ReturnExc(Exception):
 # ---------------- 运行时对象 ----------------
 class Closure:
     __slots__ = ("params", "body", "outer_env", "bound_self", "bound_cls",
-                 "is_method", "is_async", "interp", "name", "tail_expr", "head_len")
+                 "is_method", "is_async", "interp", "name", "tail_expr", "head_len",
+                 "is_generator")
 
     # 4.2：解释器本身不是重入的（cur_env / call_stack 是实例属性），
     # 所以 thread_spawn 会给每个线程准备一份执行副本放进这个线程局部槽；
@@ -70,6 +71,7 @@ class Closure:
         self.bound_cls = None
         self.is_method = False
         self.is_async = False
+        self.is_generator = False
         self.interp = interp
         self.name = name
         # v6.2 性能：函数每次调用都要判断隐式返回并切 body 列表，改为创建时算好
@@ -118,6 +120,39 @@ class Task:
 
     def __repr__(self):
         return "<Task %s%s>" % (getattr(self.closure, "name", ""), " done" if self.done else "")
+
+
+class ImporGenerator:
+    """6.0：yield 的产物——一个可遍历的取值序列。
+
+    语义说明（写在代码里，也写在报错里）：Impor 的解释器是树遍历式的，
+    真要做出惰性流，得把"执行到一半"的整条调用栈冻起来再解冻。
+    这里选择即时收集：调用函数时把函数体跑完，按顺序收下每个 yield 的值。
+    所以：能 for 遍历、能 list() 展开；不是惰性流，也不能 send。
+    """
+
+    MAX_ITEMS = 100000
+
+    def __init__(self, values, name="<generator>"):
+        self.values = list(values)
+        self.name = name
+        self._i = 0
+
+    def __iter__(self):
+        return iter(self.values)
+
+    def next(self):
+        if self._i >= len(self.values):
+            raise StopIteration
+        v = self.values[self._i]
+        self._i += 1
+        return v
+
+    def __len__(self):
+        return len(self.values)
+
+    def __str__(self):
+        return "<取值序列 %s：%d 项>" % (self.name, len(self.values))
 
 
 class ImporException(Exception):
@@ -541,6 +576,8 @@ class Interpreter:
             AdtPattern: self.visit_AdtPattern,
             Lambda: self.visit_Lambda, Await: self.visit_Await,
             TypeTest: self.visit_TypeTest,
+            WithNode: self.visit_With,
+            YieldNode: self.visit_Yield,
         }
 
     # ---------- 运行入口 ----------
@@ -900,6 +937,7 @@ class Interpreter:
                 clo.bound_self = inst
                 clo.bound_cls = cur
                 clo.is_method = True
+                clo.is_generator = bool(getattr(mc, "is_generator", False))
                 return clo
             cur = cur.base
         return None
@@ -1385,6 +1423,7 @@ class Interpreter:
     def visit_Def(self, n):
         clo = Closure(n.params, n.body, self.cur_env, interp=self, name=n.name)
         clo.is_async = bool(getattr(n, "is_async", False))
+        clo.is_generator = bool(getattr(n, "has_yield", False))
         self.cur_env.set_local(n.name, clo)
         self.memory.alloc("func", 96)
 
@@ -1396,6 +1435,17 @@ class Interpreter:
 
     def visit_Return(self, n):
         raise ReturnExc(self.visit(n.expr) if n.expr is not None else None)
+
+    def _run_generator(self, f, args, n):
+        """6.0：带 yield 的函数被调用时，跑一遍函数体，收下交出来的值。"""
+        sink = []
+        old = getattr(self, "_yield_sink", None)
+        self._yield_sink = sink
+        try:
+            self._call_closure(f, args, n)
+        finally:
+            self._yield_sink = old
+        return ImporGenerator(sink, f.name or "<generator>")
 
     def _call_closure(self, f, args, n, kwargs=None):
         if self._call_depth >= self.max_depth:
@@ -1462,6 +1512,8 @@ class Interpreter:
                 task = Task(f, args)
                 task.run()
                 return task
+            if getattr(f, "is_generator", False):
+                return self._run_generator(f, args, n)
             return self._call_closure(f, args, n)
 
         if callable(f):
@@ -1876,6 +1928,76 @@ class Interpreter:
             lv = self._exec_stmt(s)
         return lv
 
+    def visit_Yield(self, n):
+        """6.0：yield 把值交进当前函数的取值序列。"""
+        value = self.visit(n.expr) if n.expr is not None else None
+        sink = getattr(self, "_yield_sink", None)
+        if sink is None:
+            raise ImporException(
+                "YieldError",
+                "yield 只能写在函数体里；顶层 yield 没有接收者",
+                n.lineno, col=n.col)
+        if len(sink) >= ImporGenerator.MAX_ITEMS:
+            raise ImporException(
+                "YieldError",
+                "yield 收集超过 %d 项。Impor 的 yield 是即时收集，不是惰性流，"
+                "写不出无限序列；要边算边用，请用回调或分页参数" % ImporGenerator.MAX_ITEMS,
+                n.lineno, col=n.col)
+        sink.append(value)
+        return None
+
+    def _member_callable(self, obj, name, n):
+        """取对象上可调用的成员：Impor 实例走类方法表，其余走 Python 属性。"""
+        if isinstance(obj, ImporInstance):
+            return self._bind_method(obj.cls, obj, name, n.lineno)
+        if isinstance(obj, Module):
+            try:
+                val = obj.__getattr__(name)
+            except Exception:
+                return None
+            return val if callable(val) else None
+        fn = getattr(obj, name, None)
+        return fn if callable(fn) else None
+
+    def _call_member(self, fn, args, n):
+        if isinstance(fn, Closure):
+            return self._call_closure(fn, args, n)
+        try:
+            return fn(*args)
+        except ImporException:
+            raise
+        except Exception as e:
+            raise wrap_py_error(e, n.lineno, n.col, self.filename)
+
+    def visit_With(self, n):
+        """6.0：with 表达式 as 名字 —— 不管块体怎么退出，收尾一定执行。
+
+        收尾顺序：有 __enter__ / __exit__ 就按协议走；否则退一步找 close，
+        这在 Impor 里覆盖了文件、通道这类"用完要关"的对象。
+        """
+        obj = self.visit(n.expr)
+        entered = obj
+        exit_fn = None
+        enter_fn = self._member_callable(obj, "__enter__", n)
+        if enter_fn is not None:
+            entered = self._call_member(enter_fn, [], n)
+            exit_fn = self._member_callable(obj, "__exit__", n)
+        else:
+            exit_fn = self._member_callable(obj, "close", n)
+        if n.name:
+            self.cur_env.set_local(n.name, entered)
+        try:
+            for s in n.body:
+                self._exec_stmt(s)
+        finally:
+            if exit_fn is not None:
+                try:
+                    self._call_member(exit_fn, [], n)
+                except ImporException:
+                    raise
+                except Exception as e:
+                    raise wrap_py_error(e, n.lineno, n.col, self.filename)
+
     def visit_Defer(self, n):
         # v3.7.8：defer 是“作用域注册”，不是立即执行；退出函数/模块时 LIFO 执行。
         if not self._defer_frames:
@@ -1919,6 +2041,20 @@ class Interpreter:
                     self._exec_stmt(s)
 
     def visit_ClassDef(self, n):
+        # 6.0：namespace 不是类，是一个"命名的袋子"：块里定义的名字都挂到它下面，
+        # 外面用 `数学.pi` 取。实现上直接复用 Module（本来就是名字袋）。
+        if getattr(n, "is_namespace", False):
+            ns_env = Env(outer=self.cur_env)
+            old_env = self.cur_env
+            self.cur_env = ns_env
+            try:
+                for s in n.body:
+                    self._exec_stmt(s)
+            finally:
+                self.cur_env = old_env
+            self.cur_env.set_local(
+                n.cls_name, Module(store=dict(ns_env.store), name=n.cls_name))
+            return
         methods = {}
         class_fields = {}
         private = set()
@@ -1927,6 +2063,7 @@ class Interpreter:
             if isinstance(stmt, Def):
                 methods[stmt.name] = Closure(stmt.params, stmt.body, self.cur_env,
                                              interp=self, name=stmt.name)
+                methods[stmt.name].is_generator = bool(getattr(stmt, "has_yield", False))
                 if getattr(stmt, "visibility", "") == "private":
                     private.add(stmt.name)
                 elif getattr(stmt, "visibility", "") == "protected":

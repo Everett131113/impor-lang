@@ -1,0 +1,11 @@
+SLOTV 104 t1503
+SLOTV 105 t1504
+SLOTV 106 pi
+SLOTV 107 t1505
+SLOTV 108 params
+SLOTV 109 t1506
+SLOTV 110 t1507
+SLOTV 111 t1508
+SLOTV 112 t1509
+SLOTV 113 t1510
+wrote C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\selfhost\n64_front\tmp_gen2.exe

@@ -1,0 +1,1964 @@
+export run_editor
+
+var k = ffi_open("kernel32.dll")
+var m = ffi_open("msvcrt.dll")
+var g_q = chr(34)
+var g_bs = chr(92)
+var g_nl = chr(10)
+var g_crlf = chr(13) + chr(10)
+var g_hout = ffi_call(k, "GetStdHandle", [-11], "ptr", ["int"])
+var g_hin = ffi_call(k, "GetStdHandle", [-10], "ptr", ["int"])
+var g_buf = ffi_alloc(32)
+var g_wbuf = ffi_alloc(8200)
+var g_ibuf = ffi_alloc(24)
+var g_rec = ffi_alloc(32)
+var g_ub = ffi_alloc(64)
+var g_w = 100
+var g_h = 30
+var g_x0 = 0
+var g_y0 = 0
+var g_ocp = 0
+var g_imode = 0
+var g_root = ""
+var g_dir = ""
+var g_lines = [""]
+var g_cx = 0
+var g_cy = 0
+var g_top = 0
+var g_fname = ""
+var g_dirty = 0
+var g_msg = "Ctrl+S 保存  Ctrl+O 打开  Ctrl+R 编译  F5 运行  Ctrl+Q 退出"
+var g_running = 1
+var g_auto = 0
+var g_shift = 0
+var g_undo = []
+var g_redo = []
+var g_case = 1
+var g_undo_ms = 0
+var g_undo_op = ""
+var g_find = ""
+var g_repl = ""
+var g_dlg = 0
+var g_dlgmode = 0
+var g_dlgname = ""
+var g_dlgdir = ""
+var g_dlgitems = []
+var g_dlgsel = 0
+var g_dlgtop = 0
+var g_dlgmsg = ""
+var g_kw = {"if": 1, "else": 1, "while": 1, "for": 1, "def": 1, "var": 1, "set": 1, "return": 1, "break": 1, "continue": 1, "import": 1, "export": 1, "class": 1, "try": 1, "catch": 1, "finally": 1, "raise": 1, "and": 1, "or": 1, "not": 1, "true": 1, "false": 1, "null": 1, "until": 1}
+var g_bi = {"print": 1, "len": 1, "str": 1, "int": 1, "float": 1, "type": 1, "abs": 1, "trim": 1, "strcut": 1, "strfind": 1, "strsplit": 1, "div": 1, "arrappend": 1, "has_key": 1, "keys": 1, "fileread": 1, "filewrite": 1, "args": 1, "ord": 1, "strlines": 1, "chr": 1, "ffi_open": 1, "ffi_call": 1, "ffi_alloc": 1, "ffi_free": 1, "ffi_read_str_at": 1, "ffi_write_str_at": 1, "ffi_read_int_at": 1, "ffi_write_int_at": 1, "ffi_ptradd": 1}
+
+def cw_of(o)
+    if o >= 768
+        if o <= 879
+            return 0
+    if o >= 65024
+        if o <= 65039
+            return 0
+    if o >= 12288
+        return 2
+    if o >= 127744
+        return 2
+    return 1
+
+def dwidth(s)
+    var i = 0
+    var w = 0
+    while i < len(s)
+        set w = w + cw_of(ord(strcut(s, i, i + 1)))
+        set i = i + 1
+    return w
+
+def cut(s, w)
+    var i = 0
+    var acc = 0
+    var out = ""
+    while i < len(s)
+        var ch = strcut(s, i, i + 1)
+        var cw = cw_of(ord(ch))
+        if acc + cw > w
+            return out
+        set out = out + ch
+        set acc = acc + cw
+        set i = i + 1
+    return out
+
+def packed(x, y)
+    return (y + g_y0) * 65536 + (x + g_x0)
+
+def rp(x, y)
+    return y * 65536 + x
+
+def sync_window()
+    var gm = ffi_call(k, "GetConsoleScreenBufferInfo", [g_hout, g_buf], "int", ["addr", "addr"])
+    if gm != 0
+        var a8 = ffi_read_int_at(ffi_ptradd(g_buf, 8))
+        var a12 = ffi_read_int_at(ffi_ptradd(g_buf, 12))
+        var a16 = ffi_read_int_at(ffi_ptradd(g_buf, 16))
+        var lx = div(a8, 65536)
+        var ty = a12 - div(a12, 65536) * 65536
+        var rx = div(a12, 65536)
+        var by = a16 - div(a16, 65536) * 65536
+        if rx >= lx
+            if by >= ty
+                set g_x0 = lx
+                set g_y0 = ty
+                set g_w = rx - lx + 1
+                set g_h = by - ty + 1
+        if g_w < 40
+            set g_w = 40
+        if g_h < 10
+            set g_h = 10
+    return 0
+
+def bitof(v, n)
+    var d = 1
+    var i = 0
+    while i < n
+        set d = d * 2
+        set i = i + 1
+    var q = div(v, d)
+    var q2 = div(q, 2)
+    return q - q2 * 2
+
+def clearscreen()
+    ffi_call(k, "FillConsoleOutputCharacterW", [g_hout, 32, g_w * g_h, packed(0, 0), g_buf], "int", ["addr", "int", "int", "int", "addr"])
+    return 0
+
+def put(x, y, s)
+    var t = cut(s, 2000)
+    var nw = ffi_call(k, "MultiByteToWideChar", [65001, 0, t, -1, 0, 0], "int", ["int", "int", "cstr", "int", "addr", "int"])
+    if nw < 1
+        return 0
+    if nw > 4000
+        return 0
+    ffi_call(k, "MultiByteToWideChar", [65001, 0, t, -1, g_wbuf, nw + 1], "int", ["int", "int", "cstr", "int", "addr", "int"])
+    ffi_call(k, "WriteConsoleOutputCharacterW", [g_hout, g_wbuf, nw, packed(x, y), g_buf], "int", ["addr", "addr", "int", "int", "addr"])
+    return 1
+
+def bar(x, y, n, a)
+    if n < 1
+        return 0
+    if x < 0
+        set n = n + x
+        set x = 0
+    if x + n > g_w
+        set n = g_w - x
+    if n < 1
+        return 0
+    ffi_call(k, "FillConsoleOutputAttribute", [g_hout, a, n, packed(x, y), g_buf], "int", ["addr", "int", "int", "int", "addr"])
+    return 0
+
+def move(x, y)
+    ffi_call(k, "SetConsoleCursorPosition", [g_hout, packed(x, y)], "int", ["addr", "int"])
+    return 0
+
+def last_bs(s)
+    var pos = -1
+    var rest = s
+    while len(rest) > 0
+        var p = strfind(rest, g_bs)
+        if p < 0
+            return pos
+        set pos = pos + p + 1
+        set rest = strcut(rest, p + 1, len(rest))
+    return pos
+
+def open_console_handles()
+    var co = ffi_call(k, "CreateFileA", ["CONOUT$", -1073741824, 3, 0, 3, 0, 0], "int", ["cstr", "int", "int", "int", "int", "int", "int"])
+    if co != -1
+        set g_hout = co
+    var ci = ffi_call(k, "CreateFileA", ["CONIN$", -1073741824, 3, 0, 3, 0, 0], "int", ["cstr", "int", "int", "int", "int", "int", "int"])
+    if ci != -1
+        set g_hin = ci
+    ffi_call(k, "SetConsoleOutputCP", [65001], "int", ["int"])
+    return 0
+
+def init()
+    set g_ocp = ffi_call(k, "GetConsoleOutputCP", [], "int", [])
+    set g_hout = ffi_call(k, "GetStdHandle", [-11], "ptr", ["int"])
+    set g_hin = ffi_call(k, "GetStdHandle", [-10], "ptr", ["int"])
+    open_console_handles()
+    var gm = ffi_call(k, "GetConsoleScreenBufferInfo", [g_hout, g_buf], "int", ["addr", "addr"])
+    if gm == 0
+        var ac = ffi_call(k, "AllocConsole", [], "int", [])
+        if ac != 0
+            open_console_handles()
+            ffi_call(k, "SetConsoleCP", [65001], "int", ["int"])
+            set gm = ffi_call(k, "GetConsoleScreenBufferInfo", [g_hout, g_buf], "int", ["addr", "addr"])
+    if gm != 0
+        sync_window()
+    var pw = ffi_alloc(1300)
+    var pu = ffi_alloc(2600)
+    ffi_call(k, "GetModuleFileNameW", [0, pw, 600], "int", ["addr", "addr", "int"])
+    ffi_call(k, "WideCharToMultiByte", [65001, 0, pw, -1, pu, 2400, 0, 0], "int", ["int", "int", "addr", "int", "addr", "int", "addr", "addr"])
+    var exep = ffi_read_str_at(pu)
+    var lb = last_bs(exep)
+    if lb > 0
+        set g_dir = strcut(exep, 0, lb)
+        var lb2 = last_bs(g_dir)
+        if lb2 > 0
+            set g_root = strcut(g_dir, 0, lb2)
+    var mi = ffi_call(k, "GetConsoleMode", [g_hin, g_buf], "int", ["addr", "addr"])
+    if mi != 0
+        set g_imode = ffi_read_int_at(g_buf)
+    ffi_call(k, "SetConsoleMode", [g_hin, 152], "int", ["addr", "int"])
+    return 0
+
+def to_ansi(s)
+    var nw = ffi_call(k, "MultiByteToWideChar", [65001, 0, s, -1, 0, 0], "int", ["int", "int", "cstr", "int", "addr", "int"])
+    if nw < 1
+        return s
+    var wb = ffi_alloc(nw * 2 + 8)
+    ffi_call(k, "MultiByteToWideChar", [65001, 0, s, -1, wb, nw + 2], "int", ["int", "int", "cstr", "int", "addr", "int"])
+    var ab = ffi_alloc(nw * 4 + 16)
+    ffi_call(k, "WideCharToMultiByte", [936, 0, wb, -1, ab, nw * 4 + 8, 0, 0], "int", ["int", "int", "addr", "int", "addr", "int", "addr", "addr"])
+    return ffi_read_str_at(ab)
+
+def from_ansi(s)
+    var nw = ffi_call(k, "MultiByteToWideChar", [936, 0, s, -1, 0, 0], "int", ["int", "int", "cstr", "int", "addr", "int"])
+    if nw < 1
+        return s
+    var wb = ffi_alloc(nw * 2 + 8)
+    ffi_call(k, "MultiByteToWideChar", [936, 0, s, -1, wb, nw + 2], "int", ["int", "int", "cstr", "int", "addr", "int"])
+    var ub = ffi_alloc(nw * 4 + 16)
+    ffi_call(k, "WideCharToMultiByte", [65001, 0, wb, -1, ub, nw * 4 + 8, 0, 0], "int", ["int", "int", "addr", "int", "addr", "int", "addr", "addr"])
+    return ffi_read_str_at(ub)
+
+def text_lines(t)
+    var raw = strsplit(t, g_nl)
+    var out = []
+    var i = 0
+    while i < len(raw)
+        var ln = raw[i]
+        if len(ln) > 0
+            if ord(strcut(ln, len(ln) - 1, len(ln))) == 13
+                set ln = strcut(ln, 0, len(ln) - 1)
+        arrappend(out, ln)
+        set i = i + 1
+    return out
+
+def join_lines()
+    var out = ""
+    var i = 0
+    while i < len(g_lines)
+        if i > 0
+            set out = out + g_nl
+        set out = out + g_lines[i]
+        set i = i + 1
+    return out
+
+def undo_push(op)
+    var now = ffi_call(k, "GetTickCount", [], "int", [])
+    if op == g_undo_op
+        if now >= g_undo_ms
+            if now - g_undo_ms < 700
+                return 0
+    arrappend(g_undo, str(g_cy) + "|" + str(g_cx) + "|" + join_lines())
+    if len(g_undo) > 200
+        var nl = []
+        var i = 1
+        while i < len(g_undo)
+            arrappend(nl, g_undo[i])
+            set i = i + 1
+        set g_undo = nl
+    set g_undo_ms = now
+    set g_undo_op = op
+    set g_redo = []
+    return 0
+
+def undo_do()
+    if len(g_undo) == 0
+        set g_msg = "没有可撤销的操作"
+        return 0
+    arrappend(g_redo, str(g_cy) + "|" + str(g_cx) + "|" + join_lines())
+    var s = g_undo[len(g_undo) - 1]
+    var nl = []
+    var i = 0
+    while i < len(g_undo) - 1
+        arrappend(nl, g_undo[i])
+        set i = i + 1
+    set g_undo = nl
+    var p1 = strfind(s, "|")
+    var r1 = strcut(s, p1 + 1, len(s))
+    var p2 = strfind(r1, "|")
+    var cy = int(strcut(r1, 0, p2))
+    var r2 = strcut(r1, p2 + 1, len(r1))
+    var p3 = strfind(r2, "|")
+    var cx = int(strcut(r2, 0, p3))
+    var txt = strcut(r2, p3 + 1, len(r2))
+    set g_lines = text_lines(txt)
+    if len(g_lines) == 0
+        set g_lines = [""]
+    set g_cy = cy
+    set g_cx = cx
+    if g_cy >= len(g_lines)
+        set g_cy = len(g_lines) - 1
+    clamp_cx()
+    set g_dirty = 1
+    set g_undo_op = ""
+    set g_msg = "已撤销（还剩 " + str(len(g_undo)) + " 步）"
+    return 0
+
+def redo_do()
+    if len(g_redo) == 0
+        set g_msg = "没有可重做的操作"
+        return 0
+    arrappend(g_undo, str(g_cy) + "|" + str(g_cx) + "|" + join_lines())
+    var s = g_redo[len(g_redo) - 1]
+    var nl = []
+    var i = 0
+    while i < len(g_redo) - 1
+        arrappend(nl, g_redo[i])
+        set i = i + 1
+    set g_redo = nl
+    var p1 = strfind(s, "|")
+    var r1 = strcut(s, p1 + 1, len(s))
+    var p2 = strfind(r1, "|")
+    var cy = int(strcut(r1, 0, p2))
+    var r2 = strcut(r1, p2 + 1, len(r1))
+    var p3 = strfind(r2, "|")
+    var cx = int(strcut(r2, 0, p3))
+    var txt = strcut(r2, p3 + 1, len(r2))
+    set g_lines = text_lines(txt)
+    if len(g_lines) == 0
+        set g_lines = [""]
+    set g_cy = cy
+    set g_cx = cx
+    if g_cy >= len(g_lines)
+        set g_cy = len(g_lines) - 1
+    clamp_cx()
+    set g_dirty = 1
+    set g_msg = "已重做（还剩 " + str(len(g_redo)) + " 步）"
+    return 0
+
+def clamp_cx()
+    if g_cy >= len(g_lines)
+        set g_cy = len(g_lines) - 1
+    if g_cy < 0
+        set g_cy = 0
+    if g_cx > len(g_lines[g_cy])
+        set g_cx = len(g_lines[g_cy])
+    if g_cx < 0
+        set g_cx = 0
+    return 0
+
+def insert_text(t)
+    undo_push("type")
+    var L = g_lines[g_cy]
+    set g_lines[g_cy] = strcut(L, 0, g_cx) + t + strcut(L, g_cx, len(L))
+    set g_cx = g_cx + len(t)
+    set g_dirty = 1
+    return 0
+
+def remove_line(idx)
+    var nl = []
+    var j = 0
+    while j < len(g_lines)
+        if j != idx
+            arrappend(nl, g_lines[j])
+        set j = j + 1
+    set g_lines = nl
+    return 0
+
+def insert_line(idx, t)
+    var nl = []
+    var j = 0
+    var done = 0
+    while j < len(g_lines)
+        if j == idx and done == 0
+            arrappend(nl, t)
+            set done = 1
+        arrappend(nl, g_lines[j])
+        set j = j + 1
+    if done == 0
+        arrappend(nl, t)
+    set g_lines = nl
+    return 0
+
+def do_back()
+    undo_push("del")
+    if g_cx > 0
+        var L = g_lines[g_cy]
+        set g_lines[g_cy] = strcut(L, 0, g_cx - 1) + strcut(L, g_cx, len(L))
+        set g_cx = g_cx - 1
+        set g_dirty = 1
+        return 0
+    if g_cy > 0
+        var prev = g_lines[g_cy - 1]
+        var cur = g_lines[g_cy]
+        set g_lines[g_cy - 1] = prev + cur
+        remove_line(g_cy)
+        set g_cy = g_cy - 1
+        set g_cx = len(prev)
+        set g_dirty = 1
+    return 0
+
+def do_del()
+    undo_push("del")
+    var L = g_lines[g_cy]
+    if g_cx < len(L)
+        set g_lines[g_cy] = strcut(L, 0, g_cx) + strcut(L, g_cx + 1, len(L))
+        set g_dirty = 1
+        return 0
+    if g_cy < len(g_lines) - 1
+        set g_lines[g_cy] = L + g_lines[g_cy + 1]
+        remove_line(g_cy + 1)
+        set g_dirty = 1
+    return 0
+
+def do_enter()
+    undo_push("enter")
+    var L = g_lines[g_cy]
+    var left = strcut(L, 0, g_cx)
+    var right = strcut(L, g_cx, len(L))
+    var lead = 0
+    while lead < len(L)
+        if strcut(L, lead, lead + 1) != " "
+            break
+        set lead = lead + 1
+    var ind = strcut(L, 0, lead)
+    if len(left) < len(ind)
+        set ind = left
+    set g_lines[g_cy] = left
+    insert_line(g_cy + 1, ind + right)
+    set g_cy = g_cy + 1
+    set g_cx = len(ind)
+    set g_dirty = 1
+    return 0
+
+def unindent()
+    undo_push("ind")
+    var L = g_lines[g_cy]
+    var n = 0
+    while n < 4
+        if n >= len(L)
+            break
+        if strcut(L, n, n + 1) != " "
+            break
+        set n = n + 1
+    if n > 0
+        set g_lines[g_cy] = strcut(L, n, len(L))
+        set g_cx = g_cx - n
+        clamp_cx()
+        set g_dirty = 1
+    return 0
+
+def del_line()
+    undo_push("delline")
+    if len(g_lines) <= 1
+        set g_lines = [""]
+        set g_cx = 0
+        set g_cy = 0
+        set g_dirty = 1
+        return 0
+    remove_line(g_cy)
+    if g_cy >= len(g_lines)
+        set g_cy = len(g_lines) - 1
+    set g_cx = 0
+    clamp_cx()
+    set g_dirty = 1
+    return 0
+
+def load_text(path)
+    var t = fileread(to_ansi(path))
+    if type(t) == "null"
+        return [""]
+    var out = text_lines(t)
+    if len(out) > 1
+        if out[len(out) - 1] == ""
+            var t2 = []
+            var j = 0
+            while j < len(out) - 1
+                arrappend(t2, out[j])
+                set j = j + 1
+            set out = t2
+    return out
+
+def open_file(path)
+    set g_lines = load_text(path)
+    if len(g_lines) == 0
+        set g_lines = [""]
+    set g_fname = path
+    set g_cy = 0
+    set g_cx = 0
+    set g_top = 0
+    set g_dirty = 0
+    set g_undo = []
+    set g_msg = "打开 " + path
+    return 0
+
+def save_file()
+    if g_fname == ""
+        set g_msg = "还没文件名：按 Ctrl+W 另存为"
+        return 0
+    var ok = filewrite(to_ansi(g_fname), join_lines() + g_nl)
+    if ok == 1
+        set g_dirty = 0
+        set g_msg = "已保存 " + g_fname
+    else
+        set g_msg = "保存失败 " + g_fname
+    return ok
+
+def is_ident(c)
+    if c >= 48 and c <= 57
+        return 1
+    if c >= 65 and c <= 90
+        return 1
+    if c >= 97 and c <= 122
+        return 1
+    if c == 95
+        return 1
+    return 0
+
+def lower(s)
+    var out = ""
+    var i = 0
+    while i < len(s)
+        var o = ord(strcut(s, i, i + 1))
+        if o >= 65
+            if o <= 90
+                set out = out + chr(o + 32)
+            else
+                set out = out + strcut(s, i, i + 1)
+        else
+            set out = out + strcut(s, i, i + 1)
+        set i = i + 1
+    return out
+
+def match_at(line, from)
+    if from > len(line)
+        return -1
+    if g_case == 1
+        return strfind(strcut(line, from, len(line)), g_find)
+    var lm = lower(line)
+    var nd = lower(g_find)
+    return strfind(strcut(lm, from, len(lm)), nd)
+
+def hl_line(line, x0, y)
+    var i = 0
+    var col = 0
+    var n = len(line)
+    while i < n
+        var o = ord(strcut(line, i, i + 1))
+        if o == 35
+            var wc = dwidth(strcut(line, i, n))
+            bar(x0 + col, y, wc, 8)
+            return 0
+        if o == 34
+            var j = i + 1
+            var stop = 0
+            while j < n
+                if ord(strcut(line, j, j + 1)) == 34
+                    set j = j + 1
+                    set stop = 1
+                    break
+                set j = j + 1
+            var ws = dwidth(strcut(line, i, j))
+            bar(x0 + col, y, ws, 14)
+            set col = col + ws
+            set i = j
+        else
+            if o >= 48 and o <= 57
+                if i == 0 or is_ident(ord(strcut(line, i - 1, i))) == 0
+                    var j2 = i
+                    while j2 < n
+                        var o2 = ord(strcut(line, j2, j2 + 1))
+                        if o2 < 48 or o2 > 57
+                            break
+                        set j2 = j2 + 1
+                    var wn = dwidth(strcut(line, i, j2))
+                    bar(x0 + col, y, wn, 13)
+                    set col = col + wn
+                    set i = j2
+                else
+                    set col = col + dwidth(strcut(line, i, i + 1))
+                    set i = i + 1
+            else
+                if is_ident(o) == 1
+                    var j3 = i
+                    while j3 < n
+                        if is_ident(ord(strcut(line, j3, j3 + 1))) == 0
+                            break
+                        set j3 = j3 + 1
+                    var wd = strcut(line, i, j3)
+                    var wi = dwidth(wd)
+                    if has_key(g_kw, wd) == 1
+                        bar(x0 + col, y, wi, 11)
+                    else
+                        if has_key(g_bi, wd) == 1
+                            bar(x0 + col, y, wi, 10)
+                    set col = col + wi
+                    set i = j3
+                else
+                    set col = col + dwidth(strcut(line, i, i + 1))
+                    set i = i + 1
+    return 0
+
+def hl_hits(line, x0, y)
+    if len(g_find) == 0
+        return 0
+    var i = 0
+    var n = len(line)
+    var col = 0
+    while i < n
+        var p = match_at(line, i)
+        if p < 0
+            return 0
+        var pf = dwidth(strcut(line, i, i + p))
+        set col = col + pf
+        var wm = dwidth(strcut(line, i + p, i + p + len(g_find)))
+        bar(x0 + col, y, wm, 112)
+        set i = i + p + len(g_find)
+        set col = col + wm
+    return 0
+
+def find_next(fy, fx)
+    var y = fy
+    var x = fx
+    while y < len(g_lines)
+        var L = g_lines[y]
+        var p = match_at(L, x)
+        if p >= 0
+            return [y, x + p]
+        set y = y + 1
+        set x = 0
+    set y = 0
+    while y < fy
+        var p2 = match_at(g_lines[y], 0)
+        if p2 >= 0
+            return [y, p2]
+        set y = y + 1
+    return []
+
+def find_prev(fy, fx)
+    var y = fy
+    var x = fx
+    while y >= 0
+        var L = g_lines[y]
+        var lim = len(L)
+        if y == fy
+            set lim = x
+        var best = -1
+        var k2 = 0
+        while k2 <= lim - len(g_find)
+            var p = match_at(L, k2)
+            if p < 0
+                break
+            if k2 + p < lim
+                set best = k2 + p
+            set k2 = k2 + p + 1
+        if best >= 0
+            return [y, best]
+        set y = y - 1
+    set y = len(g_lines) - 1
+    while y > fy
+        var L3 = g_lines[y]
+        var best2 = -1
+        var k3 = 0
+        while k3 <= len(L3) - len(g_find)
+            var p3 = match_at(L3, k3)
+            if p3 < 0
+                break
+            set best2 = k3 + p3
+            set k3 = k3 + p3 + 1
+        if best2 >= 0
+            return [y, best2]
+        set y = y - 1
+    return []
+
+def find_jump(dir)
+    if len(g_find) == 0
+        set g_msg = "先按 Ctrl+F 输入要查找的内容"
+        return 0
+    var h = []
+    if dir == 1
+        set h = find_next(g_cy, g_cx + 1)
+    else
+        set h = find_prev(g_cy, g_cx)
+    if len(h) == 0
+        set g_msg = "没有找到 " + g_q + g_find + g_q
+        return 0
+    set g_cy = h[0]
+    set g_cx = h[1]
+    set g_msg = "命中 第" + str(g_cy + 1) + "行 第" + str(g_cx + 1) + "列"
+    return 0
+
+def find_prompt()
+    var a = ask("查找（回车确认，ESC 取消）：", g_find)
+    if a[0] == 0
+        return 0
+    set g_find = a[1]
+    set g_repl = ""
+    if len(g_find) == 0
+        set g_msg = "查找内容已清空"
+        return 0
+    find_jump(1)
+    return 0
+
+def repl_all_from(fy, fx)
+    var total = 0
+    var y = fy
+    var x = fx
+    while y < len(g_lines)
+        var L = g_lines[y]
+        if x > len(L)
+            set x = len(L)
+        var p = match_at(L, x)
+        if p < 0
+            set y = y + 1
+            set x = 0
+        else
+            set x = x + p
+            undo_push("rep")
+            set g_lines[y] = strcut(L, 0, x) + g_repl + strcut(L, x + len(g_find), len(L))
+            set x = x + len(g_repl)
+            set total = total + 1
+            set g_dirty = 1
+    return total
+
+def do_replace()
+    var a = ask("查找（回车确认，ESC 取消）：", g_find)
+    if a[0] == 0
+        return 0
+    set g_find = a[1]
+    if len(g_find) == 0
+        set g_msg = "查找内容为空，已取消"
+        return 0
+    var b = ask("替换为（可以空，回车确认，ESC 取消）：", "")
+    if b[0] == 0
+        return 0
+    set g_repl = b[1]
+    var total = 0
+    var fy = g_cy
+    var fx = g_cx
+    var quit = 0
+    while quit == 0
+        var h = find_next(fy, fx)
+        if len(h) == 0
+            set quit = 1
+        else
+            set g_cy = h[0]
+            set g_cx = h[1]
+            set g_msg = "Y 替换 / N 跳过 / A 全部替换 / ESC 结束   已替换 " + str(total)
+            render()
+            var ky = getkey()
+            if type(ky) == "str"
+                if len(ky) == 1
+                    if ky == "y"
+                        var L = g_lines[g_cy]
+                        undo_push("rep")
+                        set g_lines[g_cy] = strcut(L, 0, g_cx) + g_repl + strcut(L, g_cx + len(g_find), len(L))
+                        set g_cx = g_cx + len(g_repl)
+                        set g_dirty = 1
+                        set total = total + 1
+                        set fy = g_cy
+                        set fx = g_cx
+                    else
+                        if ky == "n"
+                            set fy = g_cy
+                            set fx = g_cx + 1
+                        else
+                            if ky == "a"
+                                var t2 = repl_all_from(g_cy, g_cx + len(g_find))
+                                set total = total + t2
+                                set quit = 2
+                else
+                    if ky == "ESC"
+                        set quit = 1
+    if quit == 2
+        set g_msg = "全部替换完成，共 " + str(total) + " 处"
+    else
+        set g_msg = "替换结束，共 " + str(total) + " 处"
+    return 0
+
+def dlg_list(path)
+    var bat = g_dir + g_bs + "dlg_list.bat"
+    var f1 = g_dir + g_bs + "dlg_d.txt"
+    var f2 = g_dir + g_bs + "dlg_f.txt"
+    var t1 = "@echo off" + g_crlf + "chcp 65001 >nul" + g_crlf
+    set t1 = t1 + "dir /b /ad " + quote(path) + " > " + quote(f1) + " 2>nul" + g_crlf
+    set t1 = t1 + "dir /b /a-d " + quote(path) + " > " + quote(f2) + " 2>&1" + g_crlf
+    set t1 = t1 + "echo ~~DONE~~ >> " + quote(f2) + g_crlf
+    filewrite(to_ansi(bat), t1)
+    filewrite(to_ansi(f2), "")
+    ffi_call(k, "WinExec", [to_ansi("cmd.exe /c " + quote(bat)), 0], "int", ["cstr", "int"])
+    var n = 0
+    var ok = 0
+    while n < 40
+        ffi_call(k, "Sleep", [100], "void", ["int"])
+        var tt = fileread(to_ansi(f2))
+        if type(tt) != "null"
+            if strfind(tt, "~~DONE~~") >= 0
+                set ok = 1
+                break
+        set n = n + 1
+    var items = []
+    var cur = []
+    var d = strcut(path, 0, 1)
+    if d != g_bs
+        if strfind(path, ":") < 0
+            set cur = []
+        else
+            set cur = ["u|.."]
+    var dirs = []
+    var rd1 = fileread(to_ansi(f1))
+    if type(rd1) != "null"
+        var l1 = text_lines(rd1)
+        var i = 0
+        while i < len(l1)
+            if len(l1[i]) > 0
+                if strfind(l1[i], "~~DONE~~") < 0
+                    arrappend(dirs, "d|" + l1[i])
+            set i = i + 1
+    var files = []
+    var rd2 = fileread(to_ansi(f2))
+    if type(rd2) != "null"
+        var l2 = text_lines(rd2)
+        var j = 0
+        while j < len(l2)
+            if len(l2[j]) > 0
+                if strfind(l2[j], "~~DONE~~") < 0
+                    arrappend(files, "f|" + l2[j])
+            set j = j + 1
+    var out = []
+    var q = 0
+    while q < len(cur)
+        arrappend(out, cur[q])
+        set q = q + 1
+    var q2 = 0
+    while q2 < len(dirs)
+        arrappend(out, dirs[q2])
+        set q2 = q2 + 1
+    var q3 = 0
+    while q3 < len(files)
+        arrappend(out, files[q3])
+        set q3 = q3 + 1
+    set g_dlgitems = out
+    set g_dlgsel = 0
+    set g_dlgtop = 0
+    return ok
+
+def dlg_geo()
+    var pw = 64
+    if pw > g_w - 4
+        set pw = g_w - 4
+    var ph = g_h - 6
+    if ph < 8
+        set ph = 8
+    var x0 = div(g_w - pw, 2)
+    var y0 = 2
+    return [x0, y0, pw, ph]
+
+def dlg_item(i)
+    if i < 0
+        return ""
+    if i >= len(g_dlgitems)
+        return ""
+    return g_dlgitems[i]
+
+def dlg_choose()
+    var it = dlg_item(g_dlgsel)
+    if len(it) < 1
+        return 0
+    var ty = strcut(it, 0, 1)
+    var nm = ""
+    if len(it) > 2
+        set nm = strcut(it, 2, len(it))
+    if ty == "u"
+        var lb = last_bs(g_dlgdir)
+        if lb > 0
+            set g_dlgdir = strcut(g_dlgdir, 0, lb)
+        dlg_list(g_dlgdir)
+        return 0
+    if ty == "d"
+        if len(g_dlgdir) > 0
+            set g_dlgdir = g_dlgdir + g_bs + nm
+        else
+            set g_dlgdir = nm
+        dlg_list(g_dlgdir)
+        return 0
+    if ty == "f"
+        if g_dlgmode == 1
+            set g_dlgname = nm
+            return 0
+        var full = nm
+        if len(g_dlgdir) > 0
+            set full = g_dlgdir + g_bs + nm
+        open_file(full)
+        set g_dlg = 0
+    return 0
+
+def dlg_click(mx, my, dbl)
+    var geo = dlg_geo()
+    var x0 = geo[0]
+    var y0 = geo[1]
+    var pw = geo[2]
+    var ph = geo[3]
+    if mx < x0
+        return 0
+    if mx > x0 + pw - 1
+        return 0
+    if my < y0
+        return 0
+    if my > y0 + ph - 1
+        return 0
+    var listy = y0 + 2
+    var idx = g_dlgtop + (my - listy)
+    if idx >= 0
+        if idx < len(g_dlgitems)
+            set g_dlgsel = idx
+            if dbl == 1
+                dlg_choose()
+    return 0
+
+def dlg_draw()
+    var geo = dlg_geo()
+    var x0 = geo[0]
+    var y0 = geo[1]
+    var pw = geo[2]
+    var ph = geo[3]
+    var r = 0
+    while r < ph
+        bar(x0, y0 + r, pw, 23)
+        set r = r + 1
+    ffi_call(k, "FillConsoleOutputCharacterW", [g_hout, 32, pw * ph, packed(x0, y0), g_buf], "int", ["addr", "int", "int", "int", "addr"])
+    var r2 = 0
+    while r2 < ph
+        bar(x0, y0 + r2, pw, 23)
+        set r2 = r2 + 1
+    var title = " 打开文件  " + cut(g_dlgdir, pw - 14)
+    put(x0, y0, cut(" " + title, pw))
+    bar(x0, y0, pw, 31)
+    var maxrow = ph - 4
+    var i = 0
+    while i < maxrow
+        var idx = g_dlgtop + i
+        if idx < len(g_dlgitems)
+            var it = g_dlgitems[idx]
+            var txt = " "
+            if strcut(it, 0, 1) == "d"
+                set txt = " [D] " + strcut(it, 2, len(it))
+            else
+                if strcut(it, 0, 1) == "u"
+                    set txt = " .."
+                else
+                    set txt = "     " + strcut(it, 2, len(it))
+            put(x0, y0 + 2 + i, cut(txt, pw))
+            if idx == g_dlgsel
+                bar(x0, y0 + 2 + i, pw, 112)
+        set i = i + 1
+    var hint = "  Enter 打开/进入   ↑↓ 选择   Esc 取消"
+    if g_dlgmode == 1
+        set hint = "  文件名: " + g_dlgname + "    Enter 保存"
+    put(x0, y0 + ph - 2, cut(hint, pw))
+    bar(x0, y0 + ph - 2, pw, 23)
+    return 0
+
+def dlg_run(mode)
+    set g_dlgmode = mode
+    var p0 = g_fname
+    set g_dlgdir = g_root
+    set g_dlgname = ""
+    if len(p0) > 0
+        var lb = last_bs(p0)
+        if lb > 0
+            set g_dlgdir = strcut(p0, 0, lb)
+            if mode == 1
+                set g_dlgname = strcut(p0, lb + 1, len(p0))
+    dlg_list(g_dlgdir)
+    set g_dlgmsg = ""
+    set g_dlg = 1
+    while g_dlg == 1
+        render()
+        var ky = getkey()
+        if type(ky) == "str"
+            if len(ky) == 1
+                if g_dlgmode == 1
+                    set g_dlgname = g_dlgname + ky
+            else
+                if ky == "ESC"
+                    set g_dlg = 0
+                else
+                    if ky == "BACK"
+                        if g_dlgmode == 1
+                            if len(g_dlgname) > 0
+                                set g_dlgname = strcut(g_dlgname, 0, len(g_dlgname) - 1)
+                    else
+                        if ky == "ENTER"
+                            if g_dlgmode == 1
+                                if len(g_dlgname) > 0
+                                    var full = g_dlgname
+                                    if strfind(g_dlgname, ":") < 0
+                                        set full = g_dlgdir + g_bs + g_dlgname
+                                    set g_fname = full
+                                    save_file()
+                                    set g_dlg = 0
+                            else
+                                dlg_choose()
+                        else
+                            if ky == "UP"
+                                set g_dlgsel = g_dlgsel - 1
+                            else
+                                if ky == "DOWN"
+                                    set g_dlgsel = g_dlgsel + 1
+                                else
+                                    if ky == "PGUP"
+                                        set g_dlgsel = g_dlgsel - 10
+                                    else
+                                        if ky == "PGDN"
+                                            set g_dlgsel = g_dlgsel + 10
+        if g_dlgsel < 0
+            set g_dlgsel = 0
+        if g_dlgsel > len(g_dlgitems) - 1
+            set g_dlgsel = len(g_dlgitems) - 1
+        if g_dlgsel < 0
+            set g_dlgsel = 0
+        var rows = g_h - 6 - 4
+        if g_dlgsel < g_dlgtop
+            set g_dlgtop = g_dlgsel
+        if g_dlgsel >= g_dlgtop + rows
+            set g_dlgtop = g_dlgsel - rows + 1
+    set g_dlg = 0
+    return 0
+
+def is_bracket(ch)
+    if ch == "(" or ch == ")" or ch == "[" or ch == "]" or ch == "{" or ch == "}"
+        return 1
+    return 0
+
+def close_of(ch)
+    if ch == "("
+        return ")"
+    if ch == "["
+        return "]"
+    if ch == "{"
+        return "}"
+    return ""
+
+def match_bracket(cy, cx)
+    var ch = strcut(g_lines[cy], cx, cx + 1)
+    var other = close_of(ch)
+    var dir = 1
+    if other == ""
+        if ch == ")"
+            set other = "("
+        else
+            if ch == "]"
+                set other = "["
+            else
+                set other = "{"
+        set dir = -1
+    var y = cy
+    var x = cx + dir
+    var depth = 1
+    var steps = 0
+    while y >= 0
+        if y >= len(g_lines)
+            return []
+        var L = g_lines[y]
+        if dir == 1
+            while x < len(L)
+                var c1 = strcut(L, x, x + 1)
+                if c1 == ch
+                    set depth = depth + 1
+                else
+                    if c1 == other
+                        set depth = depth - 1
+                        if depth == 0
+                            return [y, x]
+                set x = x + 1
+                set steps = steps + 1
+                if steps > 4000
+                    return []
+            set y = y + 1
+            set x = 0
+        else
+            while x >= 0
+                var c2 = strcut(L, x, x + 1)
+                if c2 == ch
+                    set depth = depth + 1
+                else
+                    if c2 == other
+                        set depth = depth - 1
+                        if depth == 0
+                            return [y, x]
+                set x = x - 1
+                set steps = steps + 1
+                if steps > 4000
+                    return []
+            set y = y - 1
+            if y >= 0
+                set x = len(g_lines[y]) - 1
+    return []
+
+def draw_pair()
+    var L = g_lines[g_cy]
+    var at = -1
+    if g_cx < len(L)
+        if is_bracket(strcut(L, g_cx, g_cx + 1)) == 1
+            set at = g_cx
+    if at < 0
+        if g_cx > 0
+            if is_bracket(strcut(L, g_cx - 1, g_cx)) == 1
+                set at = g_cx - 1
+    if at < 0
+        return 0
+    var pr = match_bracket(g_cy, at)
+    if len(pr) == 0
+        return 0
+    var y1 = g_cy - g_top + 1
+    if y1 >= 1
+        if y1 <= g_h - 3
+            bar(5 + dwidth(strcut(L, 0, at)), y1, 1, 47)
+    var L2 = g_lines[pr[0]]
+    var y2 = pr[0] - g_top + 1
+    if y2 >= 1
+        if y2 <= g_h - 3
+            bar(5 + dwidth(strcut(L2, 0, pr[1])), y2, 1, 47)
+    return 0
+
+def render()
+    sync_window()
+    clamp_cx()
+    if g_dlg == 1
+        var g1 = dlg_geo()
+        clearscreen()
+        put(0, 0, cut(g_dlgdir, g_w))
+        bar(0, 0, g_w, 112)
+        put(0, g_h - 2, cut(" 文件对话框（一共 " + str(len(g_dlgitems)) + " 项）", g_w))
+        bar(0, g_h - 2, g_w, 15)
+        dlg_draw()
+        move(g1[0] + 2, g1[1] + g1[3] - 2)
+        return 0
+    var rows = g_h - 3
+    if g_cy < g_top
+        set g_top = g_cy
+    if g_cy >= g_top + rows
+        set g_top = g_cy - rows + 1
+    if g_top < 0
+        set g_top = 0
+    clearscreen()
+    var head = g_fname
+    if head == ""
+        set head = "untitled.impor"
+    set head = head + "   " + str(g_cy + 1) + ":" + str(g_cx + 1) + "   " + str(len(g_lines)) + " 行"
+    if g_dirty != 0
+        set head = head + "   *已修改"
+    if len(g_find) > 0
+        set head = head + "   /" + g_find
+    if g_case == 1
+        set head = head + "  [Aa]"
+    else
+        set head = head + "  [aa]"
+    put(0, 0, cut(head, g_w))
+    bar(0, 0, g_w, 112)
+    var i = 0
+    while i < rows
+        var ln = g_top + i
+        if ln < len(g_lines)
+            var num = str(ln + 1)
+            while len(num) < 4
+                set num = " " + num
+            bar(0, i + 1, g_w, 7)
+            var txt = cut(g_lines[ln], g_w - 6)
+            put(0, i + 1, num + " " + txt)
+            hl_line(txt, 5, i + 1)
+            hl_hits(txt, 5, i + 1)
+        set i = i + 1
+    draw_pair()
+    put(0, g_h - 2, cut(g_msg, g_w))
+    bar(0, g_h - 2, g_w, 15)
+    if g_cy < len(g_lines)
+        var pre = strcut(g_lines[g_cy], 0, g_cx)
+        var x = 5 + dwidth(pre)
+        if x > g_w - 2
+            set x = g_w - 2
+        move(x, g_cy - g_top + 1)
+    return 0
+
+def quote(s)
+    return g_q + s + g_q
+
+def build_script()
+    var src = g_fname
+    var lb = last_bs(src)
+    var dirp = ""
+    var base = src
+    if lb >= 0
+        set dirp = strcut(src, 0, lb + 1)
+        set base = strcut(src, lb + 1, len(src))
+    var stem = base
+    var dot = strfind(base, ".")
+    if dot > 0
+        set stem = strcut(base, 0, dot)
+    var out = dirp + stem + ".exe"
+    var cf = dirp + stem + ".imcc.c"
+    var bat = g_dir + g_bs + "impor_build.bat"
+    var log = g_dir + g_bs + "impor_build.log"
+    var imcc = g_root + g_bs + "build" + g_bs + "imcc.exe"
+    var tcc = g_root + g_bs + "impor" + g_bs + "tcc" + g_bs + "win32" + g_bs + "tcc.exe"
+    var bl = []
+    arrappend(bl, "@echo off")
+    arrappend(bl, "chcp 65001 >nul")
+    arrappend(bl, quote(imcc) + " " + quote(src) + " -o " + quote(out) + " > " + quote(log) + " 2>&1")
+    arrappend(bl, "if errorlevel 1 goto endc")
+    arrappend(bl, quote(tcc) + " " + quote(cf) + " -o " + quote(out) + " >> " + quote(log) + " 2>&1")
+    arrappend(bl, ":endc")
+    arrappend(bl, "echo ~~DONE~~ >> " + quote(log))
+    var txt = ""
+    var i = 0
+    while i < len(bl)
+        set txt = txt + bl[i] + g_crlf
+        set i = i + 1
+    filewrite(to_ansi(bat), txt)
+    return [bat, log, out]
+
+def show_log(logpath)
+    var raw = fileread(to_ansi(logpath))
+    var t = from_ansi(raw)
+    if type(t) == "null"
+        set t = "(没有日志)"
+    var raw2 = strsplit(t, g_nl)
+    var n = len(raw2)
+    var start = 0
+    if n > g_h - 2
+        set start = n - (g_h - 2)
+    clearscreen()
+    var i = start
+    var row = 0
+    while i < n
+        var ln = raw2[i]
+        if len(ln) > 0
+            if ord(strcut(ln, len(ln) - 1, len(ln))) == 13
+                set ln = strcut(ln, 0, len(ln) - 1)
+        put(0, row, cut(ln, g_w))
+        set row = row + 1
+        set i = i + 1
+    put(0, g_h - 2, "任意键返回编辑器 ...")
+    bar(0, g_h - 2, g_w, 15)
+    move(0, g_h - 2)
+    return 0
+
+def compile_it()
+    if g_fname == ""
+        set g_msg = "先保存文件（Ctrl+W 另存为），再编译"
+        return 0
+    save_file()
+    var r = build_script()
+    var bat = r[0]
+    var log = r[1]
+    var out = r[2]
+    filewrite(to_ansi(log), "")
+    clearscreen()
+    put(0, 0, "编译中 ... (最多等 30 秒)")
+    ffi_call(k, "WinExec", [to_ansi("cmd.exe /c " + quote(bat)), 0], "int", ["cstr", "int"])
+    var n = 0
+    var done = 0
+    while n < 120
+        ffi_call(k, "Sleep", [250], "void", ["int"])
+        var t = fileread(to_ansi(log))
+        if type(t) != "null"
+            if strfind(t, "~~DONE~~") >= 0
+                set done = 1
+                break
+        set n = n + 1
+    var t2 = fileread(to_ansi(log))
+    var bad = 0
+    if type(t2) != "null"
+        if strfind(t2, "error") >= 0
+            set bad = 1
+        if strfind(t2, "失败") >= 0
+            set bad = 1
+        if strfind(t2, "Error") >= 0
+            set bad = 1
+    if done == 0
+        set g_msg = "编译超时"
+    else
+        if bad == 0
+            set g_msg = "编译成功 → " + out + "   F5 运行"
+        else
+            set g_msg = "编译失败，看日志"
+    show_log(log)
+    getkey()
+    return 0
+
+def run_it()
+    if g_fname == ""
+        set g_msg = "先编译一次（Ctrl+R）"
+        return 0
+    var r = build_script()
+    var out = r[2]
+    clearscreen()
+    put(0, 0, "运行 " + out)
+    move(0, 1)
+    ffi_call(k, "SetConsoleMode", [g_hin, g_imode], "int", ["addr", "int"])
+    ffi_call(k, "Sleep", [200], "void", ["int"])
+    ffi_call(m, "_spawnl", [0, to_ansi(out), to_ansi(out), null], "int", ["cdecl", "int", "cstr", "cstr", "cstr"])
+    ffi_call(k, "SetConsoleMode", [g_hin, 152], "int", ["addr", "int"])
+    clearscreen()
+    put(0, 0, "程序结束，任意键返回编辑器 ...")
+    getkey()
+    return 0
+
+def wchar_utf8(c)
+    ffi_write_int_at(g_ub, c)
+    ffi_call(k, "WideCharToMultiByte", [65001, 0, g_ub, -1, ffi_ptradd(g_ub, 8), 40, 0, 0], "int", ["int", "int", "addr", "int", "addr", "int", "addr", "addr"])
+    return ffi_read_str_at(ffi_ptradd(g_ub, 8))
+
+def key_of()
+    var vk = div(ffi_read_int_at(ffi_ptradd(g_ibuf, 8)), 65536)
+    var ucv = div(ffi_read_int_at(ffi_ptradd(g_ibuf, 12)), 65536)
+    var cs = ffi_read_int_at(ffi_ptradd(g_ibuf, 16))
+    set g_shift = bitof(cs, 4)
+    var ctrl = 0
+    if bitof(cs, 3) == 1
+        set ctrl = 1
+    if bitof(cs, 2) == 1
+        set ctrl = 1
+    if ctrl == 1
+        if ucv > 0
+            if ucv < 32
+                return 2000 + ucv
+    if vk == 38
+        return "UP"
+    if vk == 40
+        return "DOWN"
+    if vk == 37
+        return "LEFT"
+    if vk == 39
+        return "RIGHT"
+    if vk == 36
+        return "HOME"
+    if vk == 35
+        return "END"
+    if vk == 33
+        return "PGUP"
+    if vk == 34
+        return "PGDN"
+    if vk == 46
+        return "DEL"
+    if vk == 45
+        return "INS"
+    if vk >= 112
+        if vk <= 123
+            return "F" + str(vk - 111)
+    if ucv == 13
+        return "ENTER"
+    if ucv == 9
+        if g_shift == 1
+            return "STAB"
+        return "TAB"
+    if ucv == 27
+        return "ESC"
+    if ucv == 8
+        return "BACK"
+    if ucv == 32
+        return " "
+    if ucv > 32
+        return wchar_utf8(ucv)
+    return ""
+
+def mouse_handle()
+    var mp = ffi_read_int_at(ffi_ptradd(g_ibuf, 4))
+    var mx = mp - div(mp, 65536) * 65536
+    var my = div(mp, 65536)
+    var btn = ffi_read_int_at(ffi_ptradd(g_ibuf, 8))
+    var fl = ffi_read_int_at(ffi_ptradd(g_ibuf, 16))
+    if bitof(fl, 2) == 1
+        var wd = div(btn, 65536)
+        if wd >= 32768
+            set wd = wd - 65536
+        if wd > 0
+            set g_top = g_top - 3
+        else
+            set g_top = g_top + 3
+        if g_top < 0
+            set g_top = 0
+        return 0
+    if bitof(btn, 0) != 1
+        return 0
+    if g_dlg == 1
+        var dbl = bitof(fl, 1)
+        dlg_click(mx, my, dbl)
+        return 0
+    if my >= 1
+        if my <= g_h - 3
+            var row = g_top + my - 1
+            if row < len(g_lines)
+                set g_cy = row
+                set g_cx = col_to_idx(g_lines[row], mx - 5)
+                clamp_cx()
+    return 0
+
+def col_to_idx(line, target)
+    var i = 0
+    var acc = 0
+    if target < 0
+        set target = 0
+    while i < len(line)
+        var cw = cw_of(ord(strcut(line, i, i + 1)))
+        if acc + cw > target
+            return i
+        set acc = acc + cw
+        set i = i + 1
+    return len(line)
+
+def getkey()
+    if g_auto == 1
+        return "ESC"
+    var out = ""
+    var guard = 0
+    while out == ""
+        var rr = ffi_call(k, "ReadConsoleInputA", [g_hin, g_ibuf, 1, g_buf], "int", ["addr", "addr", "int", "addr"])
+        if rr == 0
+            ffi_call(k, "Sleep", [20], "void", ["int"])
+            set guard = guard + 1
+            if guard > 2000
+                set out = "ESC"
+        else
+            var nev = ffi_read_int_at(g_buf)
+            if nev < 1
+                ffi_call(k, "Sleep", [10], "void", ["int"])
+            else
+                var et = ffi_read_int_at(g_ibuf)
+                set et = et - div(et, 65536) * 65536
+                if et == 2
+                    mouse_handle()
+                else
+                    if et == 1
+                        var dn = ffi_read_int_at(ffi_ptradd(g_ibuf, 4))
+                        if dn != 0
+                            set out = key_of()
+    return out
+
+def ask(tip, init)
+    var buf = init
+    var quit = 0
+    while quit == 0
+        set g_msg = tip + buf
+        render()
+        var ky = getkey()
+        if type(ky) == "str"
+            if ky == "ENTER"
+                set quit = 1
+            else
+                if ky == "BACK"
+                    if len(buf) > 0
+                        set buf = strcut(buf, 0, len(buf) - 1)
+                else
+                    if ky == "ESC"
+                        set quit = 2
+                    else
+                        if len(ky) == 1
+                            set buf = buf + ky
+        else
+            set quit = 2
+    if quit == 2
+        return [0, ""]
+    return [1, buf]
+
+def prompt_path(tip)
+    var a = ask(tip, "")
+    if a[0] == 0
+        return ""
+    return a[1]
+
+def handle(key)
+    if type(key) != "str"
+        return 0
+    if len(key) == 1
+        insert_text(key)
+        return 0
+    if key == "ENTER"
+        do_enter()
+        return 0
+    if key == "BACK"
+        do_back()
+        return 0
+    if key == "TAB"
+        insert_text("    ")
+        return 0
+    if key == "STAB"
+        unindent()
+        return 0
+    if key == "F2"
+        if g_case == 1
+            set g_case = 0
+            set g_msg = "查找：不区分大小写（F2 切换）"
+        else
+            set g_case = 1
+            set g_msg = "查找：区分大小写（F2 切换）"
+        return 0
+    if key == "ESC"
+        set g_find = ""
+        set g_msg = "Ctrl+S 保存  Ctrl+O 打开  Ctrl+R 编译  F5 运行  Ctrl+Q 退出"
+        return 0
+    if key == "UP"
+        set g_cy = g_cy - 1
+        clamp_cx()
+        return 0
+    if key == "DOWN"
+        set g_cy = g_cy + 1
+        clamp_cx()
+        return 0
+    if key == "LEFT"
+        set g_cx = g_cx - 1
+        clamp_cx()
+        return 0
+    if key == "RIGHT"
+        set g_cx = g_cx + 1
+        clamp_cx()
+        return 0
+    if key == "HOME"
+        set g_cx = 0
+        return 0
+    if key == "END"
+        set g_cx = len(g_lines[g_cy])
+        return 0
+    if key == "PGUP"
+        set g_cy = g_cy - (g_h - 4)
+        clamp_cx()
+        return 0
+    if key == "PGDN"
+        set g_cy = g_cy + (g_h - 4)
+        clamp_cx()
+        return 0
+    if key == "DEL"
+        do_del()
+        return 0
+    if key == "F1"
+        set g_msg = "Ctrl+S 保存 Ctrl+O 打开 Ctrl+W 另存 Ctrl+R 编译 F5 运行 | Ctrl+Z 撤销 Ctrl+Y 重做 Ctrl+D 删行 Ctrl+F 查找 F3/Shift+F3 上/下 F2 大小写 Ctrl+H 替换 | Shift+Tab 反向缩进 Enter 自动缩进 | Ctrl+G 跳行 Ctrl+Q 退出"
+        return 0
+    if key == "F3"
+        if g_shift == 1
+            find_jump(-1)
+        else
+            find_jump(1)
+        return 0
+    if key == "F5"
+        run_it()
+        return 0
+    return 0
+
+def handle_ctrl(key)
+    var c = key - 2000
+    if c == 19
+        save_file()
+        return 0
+    if c == 15
+        dlg_run(0)
+        return 0
+    if c == 23
+        dlg_run(1)
+        return 0
+    if c == 18
+        compile_it()
+        return 0
+    if c == 26
+        undo_do()
+        return 0
+    if c == 25
+        redo_do()
+        return 0
+    if c == 4
+        del_line()
+        return 0
+    if c == 6
+        find_prompt()
+        return 0
+    if c == 8
+        do_replace()
+        return 0
+    if c == 7
+        var pl = prompt_path("跳到第几行：")
+        if len(pl) > 0
+            var n = int(pl)
+            if n < 1
+                set n = 1
+            set g_cy = n - 1
+            set g_cx = 0
+            clamp_cx()
+        return 0
+    if c == 17
+        set g_running = 0
+        return 0
+    return 0
+
+def dump_view()
+    clamp_cx()
+    var head = g_fname + "  " + str(g_cy + 1) + ":" + str(g_cx + 1) + "  " + str(len(g_lines)) + " 行"
+    print("HEAD|" + cut(head, g_w) + "|")
+    var i = 0
+    while i < 6
+        var ln = g_top + i
+        if ln < len(g_lines)
+            var num = str(ln + 1)
+            while len(num) < 4
+                set num = " " + num
+            print("ROW |" + num + " " + cut(g_lines[ln], g_w - 6) + "|")
+        set i = i + 1
+    var pre = strcut(g_lines[g_cy], 0, g_cx)
+    print("CUR |x=" + str(5 + dwidth(pre)) + " y=" + str(g_cy - g_top + 1) + " dwidth=" + str(dwidth(pre)))
+    return 0
+
+def selfcheck()
+    var p = g_root + g_bs + "selfhost" + g_bs + "imcc" + g_bs + "ffi_demo.impor"
+    print("root", g_root)
+    print("dir", g_dir)
+    open_file(p)
+    set g_fname = g_dir + g_bs + "check_copy.impor"
+    print("打开行数", len(g_lines))
+    print("首行", g_lines[0])
+    set g_cy = len(g_lines) - 1
+    set g_cx = len(g_lines[g_cy])
+    insert_text("TAIL")
+    do_enter()
+    insert_text("new line")
+    print("插入后末行", g_lines[len(g_lines) - 1])
+    do_back()
+    do_back()
+    do_back()
+    print("退格后末行", g_lines[len(g_lines) - 1])
+    set g_cx = 0
+    do_del()
+    print("删除后行数", len(g_lines))
+    save_file()
+    print("保存信息", g_msg, "dirty", g_dirty)
+    render()
+    print("渲染一帧 OK", g_w, g_h, "光标", g_cx, g_cy)
+    var raw = fileread(to_ansi(g_fname))
+    print("文件行数", len(strsplit(raw, g_nl)))
+    ffi_call(k, "SetConsoleOutputCP", [g_ocp], "int", ["int"])
+    return 0
+
+def check2()
+    var p = g_root + g_bs + "selfhost" + g_bs + "imcc" + g_bs + "ffi_demo.impor"
+    open_file(p)
+    set g_w = 100
+    set g_h = 30
+    print("== 撤销 ==")
+    var before = len(g_lines)
+    set g_cy = 0
+    set g_cx = 0
+    set g_undo = []
+    insert_text("ZZZ")
+    print("插入后首行", g_lines[0])
+    print("撤销栈", len(g_undo))
+    set g_undo_op = ""
+    set g_undo_ms = 0
+    undo_do()
+    print("撤销后首行", g_lines[0], "行数", len(g_lines), "原", before)
+    print("== 查找 ==")
+    set g_find = "ffi"
+    var h = find_next(0, 0)
+    print("第一个命中", h[0], h[1], strcut(g_lines[h[0]], h[1], h[1] + 12))
+    var h2 = find_next(h[0], h[1] + 1)
+    print("下一个命中", h2[0], h2[1])
+    var h3 = find_prev(h2[0], h2[1])
+    print("上一个命中", h3[0], h3[1])
+    print("== 高亮 ==")
+    set g_w = 100
+    var t = "if x == 1 and # comment"
+    hl_line(t, 5, 5)
+    print("高亮执行 OK  行宽", dwidth(t))
+    print("== 对话框 ==")
+    var okd = dlg_list(g_root)
+    print("目录列表", okd, "项数", len(g_dlgitems))
+    var i = 0
+    while i < 6
+        if i < len(g_dlgitems)
+            print("  ", g_dlgitems[i])
+        set i = i + 1
+    set g_dlg = 0
+    print("== 鼠标 ==")
+    ffi_write_int_at(g_ibuf, 2)
+    ffi_write_int_at(ffi_ptradd(g_ibuf, 4), rp(12, 4))
+    ffi_write_int_at(ffi_ptradd(g_ibuf, 8), 1)
+    ffi_write_int_at(ffi_ptradd(g_ibuf, 16), 0)
+    set g_top = 0
+    set g_cy = 0
+    set g_dlg = 0
+    mouse_handle()
+    print("点击(12,4) → 行", g_cy, "列", g_cx)
+    ffi_write_int_at(ffi_ptradd(g_ibuf, 16), 4)
+    ffi_write_int_at(ffi_ptradd(g_ibuf, 8), 7864320)
+    mouse_handle()
+    print("滚轮后 top", g_top)
+    ffi_write_int_at(ffi_ptradd(g_ibuf, 16), 0)
+    ffi_write_int_at(ffi_ptradd(g_ibuf, 8), 0)
+    print("== 键盘解析 ==")
+    ffi_write_int_at(g_ibuf, 1)
+    ffi_write_int_at(ffi_ptradd(g_ibuf, 4), 1)
+    ffi_write_int_at(ffi_ptradd(g_ibuf, 8), 65536 * 1 + 0)
+    ffi_write_int_at(ffi_ptradd(g_ibuf, 12), 65536 * 65 + 0)
+    ffi_write_int_at(ffi_ptradd(g_ibuf, 16), 0)
+    print("键 A → ", quote(key_of()))
+    ffi_write_int_at(ffi_ptradd(g_ibuf, 8), 65536 * 38 + 1)
+    ffi_write_int_at(ffi_ptradd(g_ibuf, 12), 0)
+    print("键 上 → ", quote(key_of()))
+    ffi_write_int_at(ffi_ptradd(g_ibuf, 8), 65536 * 114 + 1)
+    print("键 F3 → ", quote(key_of()))
+    ffi_write_int_at(ffi_ptradd(g_ibuf, 8), 65536 * 65 + 1)
+    ffi_write_int_at(ffi_ptradd(g_ibuf, 12), 65536 * 19 + 31)
+    ffi_write_int_at(ffi_ptradd(g_ibuf, 16), 8)
+    var kk = key_of()
+    print("Ctrl+S → ", kk, " 是数字", type(kk))
+    ffi_write_int_at(ffi_ptradd(g_ibuf, 8), 65536 * 1 + 0)
+    ffi_write_int_at(ffi_ptradd(g_ibuf, 12), 65536 * 20013 + 0)
+    ffi_write_int_at(ffi_ptradd(g_ibuf, 16), 0)
+    print("键 中(20013) → ", quote(key_of()), " 宽", dwidth(key_of()))
+    ffi_call(k, "SetConsoleOutputCP", [g_ocp], "int", ["int"])
+    return 0
+
+def buildcheck()
+    var p = g_root + g_bs + "selfhost" + g_bs + "imcc" + g_bs + "ffi_demo.impor"
+    open_file(p)
+    set g_fname = g_dir + g_bs + "build_check.impor"
+    save_file()
+    set g_auto = 1
+    set g_cx = 0
+    set g_cy = 0
+    render()
+    compile_it()
+    print("编译结论", g_msg)
+    var lg = fileread(to_ansi(g_dir + g_bs + "impor_build.log"))
+    if type(lg) != "null"
+        print("日志行数", len(strsplit(lg, g_nl)))
+        print("日志首段", strcut(lg, 0, 200))
+    ffi_call(k, "SetConsoleOutputCP", [g_ocp], "int", ["int"])
+    return 0
+
+def send_key(vk, ch, ctrl)
+    ffi_write_int_at(g_rec, 1)
+    ffi_write_int_at(ffi_ptradd(g_rec, 4), 1)
+    ffi_write_int_at(ffi_ptradd(g_rec, 8), vk * 65536 + 1)
+    ffi_write_int_at(ffi_ptradd(g_rec, 12), ch * 65536)
+    ffi_write_int_at(ffi_ptradd(g_rec, 16), ctrl)
+    var w = ffi_call(k, "WriteConsoleInputA", [g_hin, g_rec, 1, g_buf], "int", ["addr", "addr", "int", "addr"])
+    return w
+
+def send_mouse(mx, my, btn, fl)
+    ffi_write_int_at(g_rec, 2)
+    ffi_write_int_at(ffi_ptradd(g_rec, 4), packed(mx, my))
+    ffi_write_int_at(ffi_ptradd(g_rec, 8), btn)
+    ffi_write_int_at(ffi_ptradd(g_rec, 12), 0)
+    ffi_write_int_at(ffi_ptradd(g_rec, 16), fl)
+    var w2 = ffi_call(k, "WriteConsoleInputA", [g_hin, g_rec, 1, g_buf], "int", ["addr", "addr", "int", "addr"])
+    return w2
+
+def read_one()
+    var i = 0
+    var out = ""
+    while i < 20
+        ffi_call(k, "GetNumberOfConsoleInputEvents", [g_hin, g_buf], "int", ["addr", "addr"])
+        var cnt = ffi_read_int_at(g_buf)
+        if cnt > 0
+            var rr = ffi_call(k, "ReadConsoleInputA", [g_hin, g_ibuf, 1, g_buf], "int", ["addr", "addr", "int", "addr"])
+            if rr != 0
+                if ffi_read_int_at(g_buf) > 0
+                    var et = ffi_read_int_at(g_ibuf)
+                    set et = et - div(et, 65536) * 65536
+                    if et == 2
+                        mouse_handle()
+                        return "#MOUSE"
+                    if et == 1
+                        var dn = ffi_read_int_at(ffi_ptradd(g_ibuf, 4))
+                        if dn != 0
+                            set out = key_of()
+        ffi_call(k, "Sleep", [80], "void", ["int"])
+        set i = i + 1
+    return out
+
+def keyscheck()
+    open_file(g_root + g_bs + "selfhost" + g_bs + "imcc" + g_bs + "ffi_demo.impor")
+    print("控制台", g_w, g_h, "hin", g_hin, "hout", g_hout)
+    print("写入1", send_key(40, 0, 0))
+    ffi_call(k, "GetNumberOfConsoleInputEvents", [g_hin, g_buf], "int", ["addr", "addr"])
+    print("入队事件数", ffi_read_int_at(g_buf))
+    var ky = read_one()
+    print("DOWN ->", quote(ky), "cy", g_cy, "cx", g_cx)
+    print("写入2", send_key(40, 0, 0))
+    print("DOWN2 ->", quote(read_one()), "cy", g_cy)
+    print("写入3", send_key(65, 65, 0))
+    var k2 = read_one()
+    print("A ->", quote(k2))
+    handle(k2)
+    print("行内容", g_lines[g_cy])
+    set g_top = 0
+    print("写入M", send_mouse(12, 8, 1, 0))
+    print("鼠标 ->", quote(read_one()), "cy", g_cy, "cx", g_cx)
+    print("写入Q", send_key(81, 17, 8))
+    var k4 = read_one()
+    print("CtrlQ ->", quote(k4))
+    ffi_call(k, "SetConsoleMode", [g_hin, g_imode], "int", ["addr", "int"])
+    ffi_call(k, "SetConsoleOutputCP", [g_ocp], "int", ["int"])
+    return 0
+
+def attr_at(x, y)
+    var ab = ffi_alloc(64)
+    ffi_call(k, "ReadConsoleOutputAttribute", [g_hout, ab, 8, packed(x, y), g_buf], "int", ["addr", "addr", "int", "int", "addr"])
+    var v = ffi_read_int_at(ab)
+    return v - div(v, 65536) * 65536
+
+def screen_line(y)
+    var sb = ffi_alloc(600)
+    ffi_call(k, "ReadConsoleOutputCharacterW", [g_hout, sb, 200, packed(0, y), g_buf], "int", ["addr", "addr", "int", "int", "addr"])
+    var ub = ffi_alloc(900)
+    ffi_call(k, "WideCharToMultiByte", [65001, 0, sb, -1, ub, 600, 0, 0], "int", ["int", "int", "addr", "int", "addr", "int", "addr", "addr"])
+    return ffi_read_str_at(ub)
+
+def demo()
+    open_file(g_root + g_bs + "selfhost" + g_bs + "imcc" + g_bs + "ffi_demo.impor")
+    render()
+    print("屏宽高", g_w, g_h, "偏移", g_x0, g_y0)
+    print("状态栏|" + screen_line(0) + "|")
+    print("首行  |" + screen_line(1) + "|")
+    print("属性 var(x=5) =", attr_at(5, 1))
+    print("属性 ffi_open(x=13) =", attr_at(13, 1))
+    print("属性 字符串(x=23) =", attr_at(23, 1))
+    print("属性 状态栏(x=0) =", attr_at(0, 0))
+    set g_find = "ffi"
+    render()
+    print("查找高亮(x=13) =", attr_at(13, 1))
+    set g_find = ""
+    set g_dlg = 1
+    set g_dlgdir = g_root
+    dlg_list(g_root)
+    set g_dlgsel = 2
+    render()
+    print("对话框状态栏|" + screen_line(0) + "|")
+    print("面板标题行  |" + screen_line(2) + "|")
+    print("面板选中行  |" + screen_line(6) + "|")
+    print("选中项属性 =", attr_at(40, 6))
+    set g_dlg = 0
+    print("== 编辑 + 撤销 ==")
+    set g_cy = 0
+    set g_cx = 0
+    set g_undo = []
+    insert_text("ABC")
+    render()
+    print("插入后首行|" + screen_line(1) + "|")
+    undo_do()
+    render()
+    print("撤销后首行|" + screen_line(1) + "|")
+    print("== 替换 ==")
+    set g_find = "ffi"
+    set g_repl = "FFI"
+    var t = repl_all_from(0, 0)
+    print("全部替换处数", t)
+    render()
+    print("替换后首行|" + screen_line(1) + "|")
+    ffi_call(k, "SetConsoleMode", [g_hin, g_imode], "int", ["addr", "int"])
+    ffi_call(k, "SetConsoleOutputCP", [g_ocp], "int", ["int"])
+    return 0
+
+def check3()
+    open_file(g_root + g_bs + "selfhost" + g_bs + "imcc" + g_bs + "ffi_demo.impor")
+    set g_w = 100
+    set g_h = 30
+    set g_top = 0
+    print("== 重做 ==")
+    set g_cy = 0
+    set g_cx = 0
+    set g_undo = []
+    set g_redo = []
+    insert_text("QQ")
+    print("插入", g_lines[0])
+    set g_undo_op = ""
+    set g_undo_ms = 0
+    undo_do()
+    print("撤销", g_lines[0], "undo", len(g_undo), "redo", len(g_redo))
+    redo_do()
+    print("重做", g_lines[0], "undo", len(g_undo), "redo", len(g_redo))
+    undo_do()
+    print("再撤销", g_lines[0])
+    print("== 括号匹配 ==")
+    set g_lines = ["var x = f(1, g(2))"]
+    set g_cy = 0
+    set g_cx = 14
+    var br1 = match_bracket(0, 14)
+    print("内层 ( 配", br1[0], br1[1])
+    var br2 = match_bracket(0, 9)
+    print("外层 ( 配", br2[0], br2[1])
+    var br3 = match_bracket(0, 17)
+    print("右括号反查 → 列", br3[1])
+    print("== 自动缩进 ==")
+    set g_lines = ["    if x"]
+    set g_cy = 0
+    set g_cx = len(g_lines[0])
+    do_enter()
+    insert_text("OK")
+    print("行1|" + g_lines[0] + "| 行2|" + g_lines[1] + "| cx", g_cx)
+    print("== 反向缩进 ==")
+    set g_cy = 1
+    set g_cx = 6
+    unindent()
+    print("行2|" + g_lines[1] + "| cx", g_cx)
+    print("== 删整行 ==")
+    set g_lines = ["a", "b", "c"]
+    set g_cy = 1
+    del_line()
+    print("删后|" + g_lines[0] + g_lines[1] + "| 行数", len(g_lines), "cy", g_cy)
+    print("== 大小写查找 ==")
+    set g_lines = ["abc Ffi ffi FFI"]
+    set g_find = "ffi"
+    set g_case = 1
+    var h1 = find_next(0, 0)
+    print("区分命中列", h1[1])
+    set g_case = 0
+    var h2 = find_next(0, 0)
+    print("不区分首命中列", h2[1])
+    set g_case = 1
+    print("== emoji 宽度 ==")
+    print("中文", dwidth("中文"), "emoji", dwidth(chr(128512)), "组合", dwidth(chr(97) + chr(769)))
+    ffi_call(k, "SetConsoleOutputCP", [g_ocp], "int", ["int"])
+    return 0
+
+def run_editor()
+    init()
+    var av = args()
+    if len(av) > 0 and av[0] == "--check"
+        selfcheck()
+        return 0
+    if len(av) > 0 and av[0] == "--check2"
+        check2()
+        return 0
+    if len(av) > 0 and av[0] == "--check3"
+        check3()
+        return 0
+    if len(av) > 0 and av[0] == "--keys"
+        keyscheck()
+        return 0
+    if len(av) > 0 and av[0] == "--demo"
+        demo()
+        return 0
+    if len(av) > 0 and av[0] == "--buildcheck"
+        buildcheck()
+        return 0
+    if len(av) > 0 and av[0] == "--dump"
+        set g_w = 100
+        open_file(g_root + g_bs + "selfhost" + g_bs + "imcc" + g_bs + "tui_editor.impor")
+        set g_cx = 8
+        set g_cy = 3
+        dump_view()
+        return 0
+    if len(av) > 0
+        open_file(av[0])
+    set g_running = 1
+    while g_running == 1
+        render()
+        var key = getkey()
+        if type(key) == "str"
+            handle(key)
+        else
+            if key >= 2000
+                handle_ctrl(key)
+    ffi_call(k, "SetConsoleMode", [g_hin, g_imode], "int", ["addr", "int"])
+    ffi_call(k, "SetConsoleOutputCP", [g_ocp], "int", ["int"])
+    clearscreen()
+    move(0, 0)
+    print("已退出 Impor TUI 编辑器。")
+    return 0
+

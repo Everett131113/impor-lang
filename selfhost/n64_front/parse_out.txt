@@ -1,0 +1,57 @@
+==== p1
+FN~__main
+CN~t1~I~42
+ST~x~t1
+PR~x
+EN
+
+==== p2
+FN~__main
+CN~t1~I~10
+ST~x~t1
+CN~t2~I~3
+BO~t3~>=~x~t2
+JF~t3~L2
+PR~x
+JP~L1
+LB~L2
+CN~t4~I~0
+PR~t4
+LB~L1
+EN
+
+==== p3
+FN~add~a~b
+BO~t1~+~a~b
+RT~t1
+EN
+FN~__main
+CN~t2~I~10
+CN~t3~I~20
+CL~t4~add~t2~t3
+ST~r~t4
+PR~r
+EN
+
+==== p4
+FN~__main
+CN~t1~I~1
+ST~i~t1
+CN~t2~I~0
+ST~s~t2
+LB~L1
+CN~t3~I~5
+BO~t4~<=~i~t3
+JF~t4~L2
+BO~t5~+~s~i
+ST~s~t5
+CN~t6~I~1
+BO~t7~+~i~t6
+ST~i~t7
+LB~__main_cont
+JP~L1
+LB~L2
+LB~__main_break
+PR~s
+EN
+

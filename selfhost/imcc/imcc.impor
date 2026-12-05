@@ -1,0 +1,1883 @@
+// selfhost/imcc/imcc.impor
+// —— Impor 原生编译器（第一阶段：自给自足的 C 代码生成器）——
+//
+// 目的：不再依赖 Python 侧的 ctrans.py 做 codegen。用 Impor 自己把 .impor 翻成 .c，
+//       再由外层包装器（imcc.ps1 / imcc.cmd）调用仓库内自带的 tcc（impor\tcc\win32\tcc.exe）出 exe。
+//
+// 注意：原生 32 位产物里 system() 会静默崩溃（0xC0000005），所以 imcc 自己不调 tcc，
+//       只写 .c 并打印 "OK <cfile> <exe>" 交给外壳。
+//
+// 用法：
+//   imcc.ps1 目标.impor                  生成 目标.imcc.c 再用 tcc 编出 目标.exe
+//   imcc.exe 目标.impor -c               只把 .c 打印到标准输出（便于对照）
+//   imcc.ps1 目标.impor -Output 名字.exe 指定输出名
+//
+// 第一阶段能力（够跑通自举解释器判分用例的常见写法）：
+//   var/set/const/let、int/float/str/bool/null、算术 + - * / % **、比较、and/or/not、
+//   if/elif/else、while、for x in range(n)、def/call/return、break/continue/pass、
+//   print、len、str、int、float、type、abs、trim、strcut、strfind、strsplit、div
+//   暂不支持：list/dict 字面量、切片、class/struct/enum、try/catch、闭包、import。
+//
+// 值模型：自带一套极简 V（int/float/str/bool/null），不做 GC（字符串统一 malloc，
+// 小脚本足够；后续版本再加 arena）。这样生成的 C 与 Impor.py 的 heap_rt 完全解耦。
+
+var g_src = ""
+var g_lines = []
+var g_li = 0
+var g_ind = 0
+var g_txt = ""
+var g_tok = []
+var g_tp = 0
+var g_err = ""
+
+var g_globals = {}
+var g_funcs = []
+var g_flocals = {}
+var g_curfunc = ""
+var g_label = 0
+var g_prefix = ""
+var g_dir = ""
+var g_globals_q = {}
+var g_mods = {}
+var g_chunks = []
+var g_fraw = ""
+var g_cur_class = ""
+var g_cur_parent = ""
+var g_bset = {}
+var g_kw = {"self": 1, "super": 1, "true": 1, "false": 1, "null": 1, "new": 1, "range": 1}
+var g_enums = {}
+
+// ---------- 词法 ----------
+def is_digit_char(c)
+    if c == "" { return false }
+    var o = ord(c)
+    if o < 48 { return false }
+    if o > 57 { return false }
+    return true
+
+def is_name_start(c)
+    if c == "" { return false }
+    var o = ord(c)
+    if o >= 65 and o <= 90 { return true }
+    if o >= 97 and o <= 122 { return true }
+    if o >= 128 { return true }
+    if c == "_" { return true }
+    return false
+
+def is_name_char(c)
+    if is_name_start(c) { return true }
+    return is_digit_char(c)
+
+def is_ws(c)
+    if c == " " { return true }
+    if c == "\t" { return true }
+    return false
+
+def is_opch(c)
+    var s = "+-*/%<>=!&|()[],.:{}"
+    if strfind(s, c) >= 0 { return true }
+    return false
+
+def unesc(s)
+    var out = ""
+    var i = 0
+    while i < len(s)
+        var c = strcut(s, i, i + 1)
+        if c == "\\" and i + 1 < len(s)
+            var n = strcut(s, i + 1, i + 2)
+            if n == "n"
+                set out = out + "\n"
+            elif n == "t"
+                set out = out + "\t"
+            elif n == "r"
+                set out = out + "\r"
+            elif n == "\\"
+                set out = out + "\\"
+            elif n == "\""
+                set out = out + "\""
+            else
+                set out = out + n
+            set i = i + 2
+        else
+            set out = out + c
+            set i = i + 1
+    return out
+
+def tok_line(s)
+    var out = []
+    var i = 0
+    var n = len(s)
+    while i < n
+        var c = strcut(s, i, i + 1)
+        if is_ws(c)
+            set i = i + 1
+        elif c == "#"
+            break
+        elif c == "/" and strcut(s, i + 1, i + 2) == "/"
+            break
+        elif c == "\""
+            var j = i + 1
+            var buf = ""
+            while j < n
+                var d = strcut(s, j, j + 1)
+                if d == "\\"
+                    set buf = buf + d + strcut(s, j + 1, j + 2)
+                    set j = j + 2
+                elif d == "\""
+                    break
+                else
+                    set buf = buf + d
+                    set j = j + 1
+            arrappend(out, ["str", buf])
+            set i = j + 1
+        elif is_digit_char(c)
+            var k = i
+            var num = ""
+            var dot = 0
+            while k < n
+                var e = strcut(s, k, k + 1)
+                if is_digit_char(e)
+                    set num = num + e
+                elif e == "." and dot == 0
+                    set dot = 1
+                    set num = num + e
+                else
+                    break
+                set k = k + 1
+            if dot == 1
+                arrappend(out, ["float", num])
+            else
+                arrappend(out, ["num", num])
+            set i = k
+        elif is_name_start(c)
+            var k2 = i
+            var nm = ""
+            while k2 < n
+                var e2 = strcut(s, k2, k2 + 1)
+                if is_name_char(e2)
+                    set nm = nm + e2
+                    set k2 = k2 + 1
+                else
+                    break
+            arrappend(out, ["name", nm])
+            set i = k2
+        else
+            // 双字符运算符优先
+            var two = strcut(s, i, i + 2)
+            if two == "==" or two == "!=" or two == "<=" or two == ">=" or two == "**" or two == "+=" or two == "-=" or two == "*=" or two == "/=" or two == "%=" or two == "//"
+                arrappend(out, ["op", two])
+                set i = i + 2
+            else
+                arrappend(out, ["op", c])
+                set i = i + 1
+    arrappend(out, ["eof", ""])
+    return out
+
+def count_indent(s)
+    var i = 0
+    while i < len(s)
+        var c = strcut(s, i, i + 1)
+        if is_ws(c)
+            set i = i + 1
+        else
+            break
+    return i
+
+def next_line()
+    if g_li >= len(g_lines)
+        set g_txt = ""
+        set g_ind = -1
+        return false
+    var ln = g_lines[g_li]
+    var k = 0
+    while k < len(ln) and is_ws(strcut(ln, k, k + 1))
+        set k = k + 1
+    if k >= len(ln)
+        set g_li = g_li + 1
+        return next_line()
+    if strcut(ln, k, k + 1) == "#"
+        set g_li = g_li + 1
+        return next_line()
+    if strcut(ln, k, k + 2) == "//"
+        set g_li = g_li + 1
+        return next_line()
+    set g_txt = ln
+    set g_ind = count_indent(ln)
+    set g_li = g_li + 1
+    return true
+
+def cur()
+    if g_tp < len(g_tok) { return g_tok[g_tp] }
+    return ["eof", ""]
+
+def cur_val()
+    return cur()[1]
+
+def is_op(v)
+    var t = cur()
+    if t[0] == "op" and t[1] == v { return true }
+    return false
+
+def skip_op(v)
+    if is_op(v)
+        set g_tp = g_tp + 1
+        return true
+    return false
+
+def expect_op(v)
+    if skip_op(v) { return true }
+    set g_err = "语法错误：缺少 " + v + " —— " + g_txt
+    return false
+
+// ---------- 语法 ----------
+def to_float_lit(s)
+    var at = strfind(s, ".")
+    if at < 0 { return int(s) + 0.0 }
+    var ip = int(strcut(s, 0, at))
+    var fp = 0
+    var frac = strcut(s, at + 1, len(s))
+    if len(frac) > 0 { set fp = int(frac) }
+    var sc = 1
+    var i = 0
+    while i < len(frac)
+        set sc = sc * 10
+        set i = i + 1
+    return ip + fp / (sc + 0.0)
+
+def parse_expr()
+    return parse_or()
+
+def is_kw(v)
+    var t = cur()
+    if t[0] == "name" and t[1] == v
+        return true
+    return false
+
+def parse_or()
+    var a = parse_and()
+    while is_kw("or")
+        set g_tp = g_tp + 1
+        var b = parse_and()
+        set a = ["or", a, b]
+    return a
+
+def parse_and()
+    var a = parse_not()
+    while is_kw("and")
+        set g_tp = g_tp + 1
+        var b = parse_not()
+        set a = ["and", a, b]
+    return a
+
+def parse_not()
+    if is_kw("not")
+        set g_tp = g_tp + 1
+        return ["not", parse_not()]
+    return parse_cmp()
+
+def parse_cmp()
+    var a = parse_add()
+    while true
+        var o = cur()
+        if o[0] == "op"
+            if o[1] == "==" or o[1] == "!=" or o[1] == "<" or o[1] == ">" or o[1] == "<=" or o[1] == ">="
+                set g_tp = g_tp + 1
+                var b = parse_add()
+                set a = ["cmp", o[1], a, b]
+                continue
+        break
+    return a
+
+def parse_add()
+    var a = parse_mul()
+    while true
+        if is_op("+")
+            set g_tp = g_tp + 1
+            set a = ["bin", "+", a, parse_mul()]
+        elif is_op("-")
+            set g_tp = g_tp + 1
+            set a = ["bin", "-", a, parse_mul()]
+        else
+            break
+    return a
+
+def parse_mul()
+    var a = parse_unary()
+    while true
+        if is_op("*")
+            set g_tp = g_tp + 1
+            set a = ["bin", "*", a, parse_unary()]
+        elif is_op("/")
+            set g_tp = g_tp + 1
+            set a = ["bin", "/", a, parse_unary()]
+        elif is_op("%")
+            set g_tp = g_tp + 1
+            set a = ["bin", "%", a, parse_unary()]
+        elif is_op("**")
+            set g_tp = g_tp + 1
+            set a = ["bin", "**", a, parse_unary()]
+        else
+            break
+    return a
+
+def parse_unary()
+    if is_op("-")
+        set g_tp = g_tp + 1
+        return ["neg", parse_unary()]
+    return parse_postfix()
+
+def parse_postfix()
+    var a = parse_primary()
+    while true
+        if is_op("(")
+            set g_tp = g_tp + 1
+            var args = []
+            if not is_op(")")
+                while true
+                    arrappend(args, parse_expr())
+                    if skip_op(",") { continue }
+                    break
+            expect_op(")")
+            set a = ["call", a, args]
+        else
+            if is_op("[")
+                set g_tp = g_tp + 1
+                var a1 = null
+                var a2 = null
+                var a3 = null
+                var hassl = 0
+                if not is_op(":")
+                    set a1 = parse_expr()
+                if is_op(":")
+                    set hassl = 1
+                    set g_tp = g_tp + 1
+                    if not is_op("]")
+                        if not is_op(":")
+                            set a2 = parse_expr()
+                    if is_op(":")
+                        set g_tp = g_tp + 1
+                        if not is_op("]")
+                            set a3 = parse_expr()
+                expect_op("]")
+                if hassl == 1
+                    set a = ["slice", a, a1, a2, a3]
+                else
+                    set a = ["idx", a, a1]
+            else
+                if is_op(".")
+                    set g_tp = g_tp + 1
+                    var fld = cur_val()
+                    set g_tp = g_tp + 1
+                    set a = ["attr", a, fld]
+                else
+                    break
+    return a
+
+def parse_primary()
+    var t = cur()
+    if t[0] == "num"
+        set g_tp = g_tp + 1
+        return ["int", t[1]]
+    if t[0] == "float"
+        set g_tp = g_tp + 1
+        return ["float", t[1]]
+    if t[0] == "str"
+        set g_tp = g_tp + 1
+        return ["str", t[1]]
+    if t[0] == "op" and t[1] == "["
+        set g_tp = g_tp + 1
+        var el = []
+        if not is_op("]")
+            while true
+                arrappend(el, parse_expr())
+                if skip_op(",") { continue }
+                break
+        expect_op("]")
+        return ["list", el]
+    if t[0] == "op" and t[1] == "{"
+        set g_tp = g_tp + 1
+        var ks = []
+        var vs = []
+        if not is_op("}")
+            while true
+                arrappend(ks, parse_expr())
+                expect_op(":")
+                arrappend(vs, parse_expr())
+                if skip_op(",") { continue }
+                break
+        expect_op("}")
+        return ["dict", ks, vs]
+    if t[0] == "name"
+        if t[1] == "true"
+            set g_tp = g_tp + 1
+            return ["bool", "1"]
+        if t[1] == "false"
+            set g_tp = g_tp + 1
+            return ["bool", "0"]
+        if t[1] == "null"
+            set g_tp = g_tp + 1
+            return ["null"]
+        if t[1] == "new"
+            set g_tp = g_tp + 1
+            var ncls = cur_val()
+            set g_tp = g_tp + 1
+            return ["new", ncls]
+        set g_tp = g_tp + 1
+        return ["name", t[1]]
+    if t[0] == "op" and t[1] == "("
+        set g_tp = g_tp + 1
+        var e = parse_expr()
+        expect_op(")")
+        return e
+    set g_err = "无法识别的表达式 —— " + g_txt
+    return ["null"]
+
+def stmt_rest()
+    skip_op(":")
+    return true
+
+def parse_block(pind)
+    var out = []
+    while true
+        if g_txt == "" { break }
+        if g_ind <= pind { break }
+        var st = parse_stmt()
+        if st != null { arrappend(out, st) }
+    return out
+
+def parse_stmt()
+    var ind = g_ind
+    set g_tok = tok_line(g_txt)
+    set g_tp = 0
+    var t = cur()
+    var v = t[1]
+
+    if t[0] == "name" and (v == "var" or v == "set" or v == "const" or v == "let")
+        if v == "set"
+            set g_tp = 1
+            var tg = parse_expr()
+            if is_op("=") or is_op("+=") or is_op("-=") or is_op("*=") or is_op("/=") or is_op("%=")
+                var sop = cur_val()
+                set g_tp = g_tp + 1
+                var srv = parse_expr()
+                stmt_rest()
+                next_line()
+                return ["set", tg, sop, srv]
+            stmt_rest()
+            next_line()
+            return ["expr", tg]
+        set g_tp = g_tp + 1
+        var nm = cur_val()
+        set g_tp = g_tp + 1
+        var init = null
+        if skip_op("=")
+            set init = parse_expr()
+        stmt_rest()
+        next_line()
+        return ["decl", v, nm, init]
+
+    if t[0] == "name" and (v == "def" or v == "func")
+        set g_tp = g_tp + 1
+        var fn = cur_val()
+        set g_tp = g_tp + 1
+        var ps = []
+        if expect_op("(")
+            if not is_op(")")
+                while true
+                    if cur()[0] == "name"
+                        arrappend(ps, cur_val())
+                        set g_tp = g_tp + 1
+                    else
+                        break
+                    if skip_op(",") { continue }
+                    break
+        expect_op(")")
+        stmt_rest()
+        next_line()
+        var body = parse_block(ind)
+        return ["def", fn, ps, body]
+
+    if t[0] == "name" and (v == "class" or v == "struct")
+        set g_tp = 1
+        var cnm = cur_val()
+        set g_tp = g_tp + 1
+        var par = ""
+        if skip_op("(")
+            if cur()[0] == "name"
+                set par = cur_val()
+                set g_tp = g_tp + 1
+            expect_op(")")
+        stmt_rest()
+        next_line()
+        var mb = parse_block(ind)
+        return ["class", cnm, par, mb, v]
+
+    if t[0] == "name" and v == "enum"
+        set g_tp = 1
+        var enm = cur_val()
+        set g_tp = g_tp + 1
+        stmt_rest()
+        next_line()
+        var mems = []
+        while true
+            if g_txt == "" { break }
+            if g_ind <= ind { break }
+            set g_tok = tok_line(g_txt)
+            set g_tp = 0
+            var mn = cur_val()
+            set g_tp = 1
+            var ex2 = null
+            if skip_op("=")
+                set ex2 = parse_expr()
+            stmt_rest()
+            next_line()
+            arrappend(mems, [mn, ex2])
+        return ["enum", enm, mems]
+
+    if t[0] == "name" and v == "exception"
+        next_line()
+        return ["pass"]
+
+    if t[0] == "name" and v == "raise"
+        set g_tp = 1
+        var rve = parse_expr()
+        stmt_rest()
+        next_line()
+        return ["raise", rve]
+
+    if t[0] == "name" and (v == "import" or v == "from")
+        var ml = []
+        set g_tp = 1
+        while true
+            if cur()[0] == "name"
+                arrappend(ml, cur_val())
+                set g_tp = g_tp + 1
+            else
+                break
+            if skip_op(",") { continue }
+            break
+        stmt_rest()
+        next_line()
+        return ["import", ml]
+
+    if t[0] == "name" and v == "export"
+        next_line()
+        return ["pass"]
+
+    if t[0] == "name" and v == "try"
+        next_line()
+        var tb = parse_block(ind)
+        var cats = []
+        var fin = null
+        while g_txt != ""
+            if g_ind != ind { break }
+            var kw = tok_line(g_txt)
+            if len(kw) < 1 { break }
+            var k2 = kw[0][1]
+            if k2 == "catch" or k2 == "except"
+                var cty = ""
+                var cvar = ""
+                var nt = len(kw)
+                if nt >= 4
+                    set cty = kw[1][1]
+                    set cvar = kw[2][1]
+                else
+                    if nt == 3
+                        set cvar = kw[1][1]
+                next_line()
+                var cb = parse_block(ind)
+                arrappend(cats, [cty, cvar, cb])
+                continue
+            if k2 == "finally"
+                next_line()
+                set fin = parse_block(ind)
+                break
+            break
+        return ["try", tb, cats, fin]
+
+    if t[0] == "name" and v == "if"
+        var brs = []
+        var els = null
+        while true
+            set g_tp = 1
+            var cond = parse_expr()
+            stmt_rest()
+            next_line()
+            var bd = parse_block(ind)
+            arrappend(brs, [cond, bd])
+            if g_txt == "" { break }
+            if g_ind != ind { break }
+            var kw = tok_line(g_txt)
+            var k2 = ""
+            if len(kw) > 0 { set k2 = kw[0][1] }
+            if k2 == "elif" or k2 == "elseif"
+                set g_tok = tok_line(g_txt)
+                continue
+            if k2 != "else" { break }
+            set g_tok = tok_line(g_txt)
+            set g_tp = 1
+            stmt_rest()
+            next_line()
+            set els = parse_block(ind)
+            break
+        return ["if", brs, els]
+
+    if t[0] == "name" and v == "while"
+        set g_tp = 1
+        var wc = parse_expr()
+        stmt_rest()
+        next_line()
+        var wb = parse_block(ind)
+        return ["while", wc, wb]
+
+    if t[0] == "name" and v == "for"
+        set g_tp = 1
+        var lv = cur_val()
+        set g_tp = g_tp + 1
+        if cur()[0] == "name" and cur_val() == "in"
+            set g_tp = g_tp + 1
+        else
+            if is_op("in") { set g_tp = g_tp + 1 }
+        var it = parse_expr()
+        stmt_rest()
+        next_line()
+        var fbd = parse_block(ind)
+        return ["for", lv, it, fbd]
+
+    if t[0] == "name" and v == "return"
+        set g_tp = 1
+        var rval = null
+        if cur()[0] != "eof"
+            set rval = parse_expr()
+        stmt_rest()
+        next_line()
+        return ["return", rval]
+
+    if t[0] == "name" and v == "break"
+        next_line()
+        return ["break"]
+
+    if t[0] == "name" and v == "continue"
+        next_line()
+        return ["continue"]
+
+    if t[0] == "name" and (v == "pass" or v == "global" or v == "nonlocal")
+        next_line()
+        return ["pass"]
+
+    // 其余：赋值 / 表达式语句
+    set g_tp = 0
+    var left = parse_expr()
+    if is_op("=") or is_op("+=") or is_op("-=") or is_op("*=") or is_op("/=") or is_op("%=")
+        var op = cur_val()
+        set g_tp = g_tp + 1
+        var rr = parse_expr()
+        stmt_rest()
+        next_line()
+        return ["set", left, op, rr]
+    stmt_rest()
+    next_line()
+    return ["expr", left]
+
+// ---------- 收集声明 ----------
+def scan_vars(body, acc)
+    var i = 0
+    while i < len(body)
+        var st = body[i]
+        if st != null
+            if st[0] == "decl"
+                if not has_key(acc, st[2]) { set acc[st[2]] = 1 }
+            if st[0] == "def"
+                if not has_key(acc, st[1]) { set acc[st[1]] = 1 }
+            if st[0] == "for"
+                if not has_key(acc, st[1]) { set acc[st[1]] = 1 }
+                scan_vars(st[3], acc)
+            if st[0] == "if"
+                var k = 0
+                while k < len(st[1])
+                    scan_vars(st[1][k][1], acc)
+                    set k = k + 1
+                if st[2] != null { scan_vars(st[2], acc) }
+            if st[0] == "while"
+                scan_vars(st[2], acc)
+        set i = i + 1
+    return true
+
+// ---------- 工具 ----------
+def has_key(d, k)
+    var found = 0
+    for kk in d
+        if kk == k { set found = 1 }
+    return found
+
+// ---------- AST 遍历（自由变量分析） ----------
+def add_name(acc, n)
+    if not has_key(acc, n) { set acc[n] = 1 }
+    return true
+
+def walk_e(e, acc)
+    if e == null { return true }
+    var t = e[0]
+    if t == "name"
+        add_name(acc, e[1])
+        return true
+    if t == "int" or t == "float" or t == "str" or t == "bool" or t == "null"
+        return true
+    if t == "new"
+        return true
+    if t == "list"
+        var i = 0
+        while i < len(e[1])
+            walk_e(e[1][i], acc)
+            set i = i + 1
+        return true
+    if t == "dict"
+        var j = 0
+        while j < len(e[1])
+            walk_e(e[1][j], acc)
+            walk_e(e[2][j], acc)
+            set j = j + 1
+        return true
+    if t == "idx"
+        walk_e(e[1], acc)
+        walk_e(e[2], acc)
+        return true
+    if t == "slice"
+        walk_e(e[1], acc)
+        walk_e(e[2], acc)
+        walk_e(e[3], acc)
+        walk_e(e[4], acc)
+        return true
+    if t == "neg" or t == "not"
+        walk_e(e[1], acc)
+        return true
+    if t == "and" or t == "or"
+        walk_e(e[1], acc)
+        walk_e(e[2], acc)
+        return true
+    if t == "bin" or t == "cmp"
+        walk_e(e[2], acc)
+        walk_e(e[3], acc)
+        return true
+    if t == "attr"
+        walk_e(e[1], acc)
+        return true
+    if t == "call"
+        walk_e(e[1], acc)
+        var k = 0
+        while k < len(e[2])
+            walk_e(e[2][k], acc)
+            set k = k + 1
+        return true
+    return true
+
+def collect_body(body, used, decls)
+    var i = 0
+    while i < len(body)
+        var st = body[i]
+        if st != null
+            if st[0] == "decl"
+                add_name(decls, st[2])
+                if st[3] != null { walk_e(st[3], used) }
+            if st[0] == "set"
+                walk_e(st[1], used)
+                if st[3] != null { walk_e(st[3], used) }
+            if st[0] == "expr"
+                walk_e(st[1], used)
+            if st[0] == "return"
+                if st[1] != null { walk_e(st[1], used) }
+            if st[0] == "raise"
+                walk_e(st[1], used)
+            if st[0] == "def"
+                add_name(decls, st[1])
+            if st[0] == "for"
+                add_name(decls, st[1])
+                walk_e(st[2], used)
+                collect_body(st[3], used, decls)
+            if st[0] == "while"
+                walk_e(st[1], used)
+                collect_body(st[2], used, decls)
+            if st[0] == "if"
+                var k = 0
+                while k < len(st[1])
+                    walk_e(st[1][k][0], used)
+                    collect_body(st[1][k][1], used, decls)
+                    set k = k + 1
+                if st[2] != null { collect_body(st[2], used, decls) }
+            if st[0] == "try"
+                collect_body(st[1], used, decls)
+                var cc = 0
+                while cc < len(st[2])
+                    add_name(decls, st[2][cc][1])
+                    collect_body(st[2][cc][2], used, decls)
+                    set cc = cc + 1
+                if st[3] != null { collect_body(st[3], used, decls) }
+        set i = i + 1
+    return true
+
+def free_vars(params, body)
+    var used = {}
+    var decls = {}
+    var i = 0
+    while i < len(params)
+        add_name(decls, params[i])
+        set i = i + 1
+    collect_body(body, used, decls)
+    var out = {}
+    for k in used
+        if not has_key(decls, k)
+            if not has_key(g_bset, k)
+                if not has_key(g_kw, k)
+                    if not has_key(g_globals_q, fq(k))
+                        if not has_key(g_funcs, fq(k))
+                            add_name(out, k)
+    return out
+
+// ---------- 函数体生成 ----------
+def emit_fn(sb, nraw, params, body)
+    var i = 0
+    while i < len(body)
+        var st = body[i]
+        if st != null
+            if st[0] == "def"
+                emit_fn(sb, nraw + "_" + st[1], st[2], st[3])
+        set i = i + 1
+    var caps = free_vars(params, body)
+    var sig = "static V " + cfull(nraw) + "(V __env, V __self"
+    var k = 0
+    while k < 3
+        set sig = sig + ", V __a" + str(k)
+        set k = k + 1
+    arrappend(sb, sig + ", V __rest) {")
+    arrappend(sb, "    V " + cname("self") + " = __self;")
+    var j = 0
+    while j < len(params)
+        if j < 3
+            arrappend(sb, "    V " + cname(params[j]) + " = __a" + str(j) + ";")
+        else
+            arrappend(sb, "    V " + cname(params[j]) + " = vidx(__rest, vint(" + str(j - 3) + "LL));")
+        set j = j + 1
+    for c in caps
+        arrappend(sb, "    V " + cname(c) + " = vget1(__env, " + cstr(c) + ");")
+    var fl = {}
+    scan_vars(body, fl)
+    for kk in fl
+        var skip = 0
+        var pj = 0
+        while pj < len(params)
+            if kk == params[pj] { set skip = 1 }
+            set pj = pj + 1
+        if has_key(caps, kk) { set skip = 1 }
+        if skip == 0
+            arrappend(sb, "    V " + cname(kk) + " = vnull();")
+    var keepraw = g_fraw
+    set g_fraw = nraw
+    emit(body, sb, 1)
+    set g_fraw = keepraw
+    arrappend(sb, "    return vnull();")
+    arrappend(sb, "}")
+    arrappend(sb, "")
+    return true
+
+// ---------- 类：构造器生成 ----------
+def emit_mk(sb, qc, rawn, clsmap, pfx, kind)
+    var chain = []
+    var cn = rawn
+    var guard = 0
+    while cn != "" and guard < 8
+        if not has_key(clsmap, cn) { break }
+        arrappend(chain, cn)
+        set cn = clsmap[cn][2]
+        set guard = guard + 1
+    arrappend(sb, "static V mk_" + cfull(qc) + "(V a0, V a1, V a2) {")
+    arrappend(sb, "    V o = vdict();")
+    arrappend(sb, "    vsetidx(o, vstr(\"@c\"), vstr(" + cstr(rawn) + "));")
+    var has_init = 0
+    var own_fields = []
+    var ci = len(chain) - 1
+    while ci >= 0
+        var cnm = chain[ci]
+        var info = clsmap[cnm]
+        var q = prefixed(pfx, cnm)
+        var mlist = info[3]
+        var mi = 0
+        while mi < len(mlist)
+            var md = mlist[mi]
+            if md[0] == "decl"
+                var dv = "vnull()"
+                if md[3] != null { set dv = ev(md[3]) }
+                arrappend(sb, "    vsetidx(o, vstr(" + cstr(md[2]) + "), " + dv + ");")
+                if ci == 0 { arrappend(own_fields, md[2]) }
+            if md[0] == "def"
+                if md[1] == "__init__" { set has_init = 1 }
+                if ci == 0
+                    arrappend(sb, "    vbind(o, " + cstr(md[1]) + ", " + cfull(q + "_" + md[1]) + ");")
+                else
+                    arrappend(sb, "    vbind_if(o, " + cstr(md[1]) + ", " + cfull(q + "_" + md[1]) + ");")
+            set mi = mi + 1
+        set ci = ci - 1
+    if has_init == 1
+        arrappend(sb, "    { V ti = vget1(o, \"__init__\"); if (ti.t == T_DICT) { vcall3(ti, a0, a1, a2, vnull()); } }")
+    else
+        var fi = 0
+        while fi < len(own_fields)
+            if fi < 3
+                arrappend(sb, "    vsetidx(o, vstr(" + cstr(own_fields[fi]) + "), a" + str(fi) + ");")
+            set fi = fi + 1
+    arrappend(sb, "    return o;")
+    arrappend(sb, "}")
+    arrappend(sb, "")
+    return true
+
+// ---------- 类：原型 ----------
+def emit_protos(sb, prog, pfx)
+    var clsmap = {}
+    var i = 0
+    while i < len(prog)
+        var st = prog[i]
+        if st != null
+            if st[0] == "class"
+                add_name(clsmap, st[1])
+                set clsmap[st[1]] = st
+        set i = i + 1
+    var k = 0
+    while k < len(prog)
+        var s0 = prog[k]
+        if s0 != null
+            if s0[0] == "def"
+                arrappend(sb, "static V " + cfull(prefixed(pfx, s0[1])) + "(V,V,V,V,V,V);")
+                var ni = 0
+                while ni < len(s0[3])
+                    var nd = s0[3][ni]
+                    if nd[0] == "def"
+                        arrappend(sb, "static V " + cfull(prefixed(pfx, s0[1]) + "_" + nd[1]) + "(V,V,V,V,V,V);")
+                    set ni = ni + 1
+        set k = k + 1
+    for c in clsmap
+        arrappend(sb, "static V mk_" + cfull(prefixed(pfx, c)) + "(V,V,V);")
+        var cl = clsmap[c]
+        var m = 0
+        while m < len(cl[3])
+            var md = cl[3][m]
+            if md[0] == "def"
+                arrappend(sb, "static V " + cfull(prefixed(pfx, c) + "_" + md[1]) + "(V,V,V,V,V,V);")
+            set m = m + 1
+    arrappend(sb, "")
+    return true
+
+// ---------- 类：定义体 ----------
+def emit_bodies(sb, prog, pfx)
+    var clsmap = {}
+    var i = 0
+    while i < len(prog)
+        var st = prog[i]
+        if st != null
+            if st[0] == "class"
+                add_name(clsmap, st[1])
+                set clsmap[st[1]] = st
+        set i = i + 1
+    var k = 0
+    while k < len(prog)
+        var s0 = prog[k]
+        if s0 != null
+            if s0[0] == "def"
+                emit_fn(sb, prefixed(pfx, s0[1]), s0[2], s0[3])
+            if s0[0] == "class"
+                var qc = prefixed(pfx, s0[1])
+                var qp = ""
+                if s0[2] != ""
+                    set qp = prefixed(pfx, s0[2])
+                var keepc = g_cur_class
+                var keepp = g_cur_parent
+                set g_cur_class = qc
+                set g_cur_parent = qp
+                var m = 0
+                while m < len(s0[3])
+                    var md = s0[3][m]
+                    if md[0] == "def"
+                        emit_fn(sb, qc + "_" + md[1], md[2], md[3])
+                    set m = m + 1
+                emit_mk(sb, qc, s0[1], clsmap, pfx, s0[4])
+                set g_cur_class = keepc
+                set g_cur_parent = keepp
+        set k = k + 1
+    return true
+
+// ---------- 解析一个文件 ----------
+def parse_src(src)
+    set g_lines = []
+    var sp = strlines(src)
+    var ex = expand_braces(sp)
+    var i = 0
+    while i < len(ex)
+        arrappend(g_lines, ex[i])
+        set i = i + 1
+    set g_li = 0
+    set g_txt = ""
+    set g_ind = 0
+    var prog = []
+    var more = next_line()
+    while true
+        if g_txt == "" { break }
+        var st = parse_stmt()
+        if st != null { arrappend(prog, st) }
+    return prog
+
+// ---------- 收集：函数/全局/模块 ----------
+def collect_defs(prog, pfx)
+    var i = 0
+    while i < len(prog)
+        var st = prog[i]
+        if st != null
+            if st[0] == "def"
+                add_name(g_funcs, prefixed(pfx, st[1]))
+            if st[0] == "decl"
+                add_name(g_globals_q, prefixed(pfx, st[2]))
+            if st[0] != "def" and st[0] != "class" and st[0] != "import" and st[0] != "enum"
+                var fl = {}
+                scan_vars([st], fl)
+                for kk in fl
+                    add_name(g_globals_q, prefixed(pfx, kk))
+            if st[0] == "enum"
+                var ev2 = 0
+                var ei = 0
+                while ei < len(st[2])
+                    var me = st[2][ei]
+                    var ekey = prefixed(pfx, st[1]) + "." + me[0]
+                    if me[1] != null
+                        set g_enums[ekey] = me[1]
+                        if me[1][0] == "int"
+                            set ev2 = int(me[1][1]) + 1
+                        else
+                            set ev2 = ev2 + 1
+                    else
+                        set g_enums[ekey] = ["int", str(ev2)]
+                        set ev2 = ev2 + 1
+                    set ei = ei + 1
+            if st[0] == "import"
+                var mi = 0
+                while mi < len(st[1])
+                    var mn = st[1][mi]
+                    if not has_key(g_mods, mn)
+                        add_name(g_mods, mn)
+                        var msrc = fileread(g_dir + mn + ".impor")
+                        if msrc == null
+                            set g_err = "模块未找到: " + mn
+                            return false
+                        var keep_ln = g_lines
+                        var keep_li = g_li
+                        var mprog = parse_src(msrc)
+                        set g_lines = keep_ln
+                        set g_li = keep_li
+                        if g_err != ""
+                            return false
+                        arrappend(g_chunks, [mn, mprog])
+                        if not collect_defs(mprog, mn)
+                            return false
+                    set mi = mi + 1
+        set i = i + 1
+    return true
+
+def cname(n)
+    var pn = n
+    if g_prefix != ""
+        set pn = g_prefix + "_" + n
+    var out = "x_"
+    var i = 0
+    while i < len(pn)
+        var c = strcut(pn, i, i + 1)
+        var o = ord(c)
+        if o >= 48 and o <= 57
+            set out = out + c
+        elif o >= 65 and o <= 90
+            set out = out + c
+        elif o >= 97 and o <= 122
+            set out = out + c
+        elif c == "_"
+            set out = out + "_"
+        else
+            set out = out + "u" + str(o)
+        set i = i + 1
+    return out
+
+def cfull(n)
+    var keep = g_prefix
+    set g_prefix = ""
+    var r = cname(n)
+    set g_prefix = keep
+    return r
+
+def prefixed(p, n)
+    if p == ""
+        return n
+    return p + "_" + n
+
+def fq(n)
+    if g_prefix == ""
+        return n
+    return g_prefix + "_" + n
+
+def join_commas(al)
+    var out = ""
+    var i = 0
+    while i < len(al)
+        if i > 0 { set out = out + ", " }
+        set out = out + al[i]
+        set i = i + 1
+    return out
+
+def argn(al, k)
+    var out = ""
+    var i = 0
+    while i < k
+        if i > 0 { set out = out + ", " }
+        if i < len(al)
+            set out = out + al[i]
+        else
+            set out = out + "vnull()"
+        set i = i + 1
+    return out
+
+def rest_of(al)
+    if len(al) <= 3
+        return "vnull()"
+    var out = "vlistn(" + str(len(al) - 3)
+    var i = 3
+    while i < len(al)
+        set out = out + ", " + al[i]
+        set i = i + 1
+    return out + ")"
+
+def cstr(s)
+    var out = "\""
+    var i = 0
+    while i < len(s)
+        var c = strcut(s, i, i + 1)
+        if c == "\\"
+            set out = out + "\\\\"
+        elif c == "\""
+            set out = out + "\\\""
+        elif c == "\n"
+            set out = out + "\\n"
+        elif c == "\t"
+            set out = out + "\\t"
+        elif c == "\r"
+            set out = out + "\\r"
+        else
+            set out = out + c
+        set i = i + 1
+    return out + "\""
+
+def newlab()
+    set g_label = g_label + 1
+    return "L" + str(g_label)
+
+def ffi_cty(t)
+    if t == "..." { return "..." }
+    if t == "void" { return "void" }
+    if t == "cstr" or t == "str" or t == "lpstr" or t == "char*" { return "char *" }
+    if t == "addr" or t == "ptr" or t == "handle" or t == "voidptr" { return "void *" }
+    if t == "float" { return "float" }
+    if t == "double" { return "double" }
+    if t == "long" or t == "i64" { return "long long" }
+    return "int"
+
+def ffi_pas(t, ce)
+    if t == "cstr" or t == "str" or t == "lpstr" or t == "char*"
+        return "(char *)vffi_str(" + ce + ")"
+    if t == "addr" or t == "ptr" or t == "handle" or t == "voidptr"
+        return "(void *)(long long)vnum(" + ce + ")"
+    if t == "float" { return "(float)vdbl(" + ce + ")" }
+    if t == "double" { return "vdbl(" + ce + ")" }
+    if t == "long" or t == "i64" { return "(long long)vnum(" + ce + ")" }
+    return "(int)vnum(" + ce + ")"
+
+def ev_ffi(raw)
+    if len(raw) != 5
+        set g_err = "ffi_call 需要 5 个参数：库句柄, 函数名, 实参表, 返回类型, 参数类型表"
+        return "vnull()"
+    if raw[1][0] != "str" or raw[3][0] != "str" or raw[4][0] != "list"
+        set g_err = "ffi_call 的函数名、返回类型、参数类型表必须是字面量"
+        return "vnull()"
+    var fn = unesc(raw[1][1])
+    var rt = unesc(raw[3][1])
+    var tys = []
+    var i = 0
+    while i < len(raw[4][1])
+        var t2 = raw[4][1][i]
+        if t2[0] != "str"
+            set g_err = "ffi_call 的参数类型必须是字符串字面量"
+            return "vnull()"
+        arrappend(tys, unesc(t2[1]))
+        set i = i + 1
+    var el = []
+    if raw[2][0] == "list"
+        set el = raw[2][1]
+    var conv = "WINAPI"
+    if len(tys) > 0 and tys[0] == "cdecl"
+        set conv = "__cdecl"
+        var t3 = []
+        var j = 1
+        while j < len(tys)
+            arrappend(t3, tys[j])
+            set j = j + 1
+        set tys = t3
+    if len(el) != len(tys)
+        set g_err = "ffi_call 的实参个数与参数类型个数不一致"
+        return "vnull()"
+    var args = ""
+    set i = 0
+    while i < len(tys)
+        if i > 0 { set args = args + ", " }
+        set args = args + ffi_pas(tys[i], ev(el[i]))
+        set i = i + 1
+    var sig = "void"
+    if len(tys) > 0
+        set sig = ""
+        set i = 0
+        while i < len(tys)
+            if i > 0 { set sig = sig + ", " }
+            set sig = sig + ffi_cty(tys[i])
+            set i = i + 1
+    var ce = "vffi_addr(" + ev(raw[0]) + ", " + cstr(fn) + ")"
+    var cc = ffi_cty(rt)
+    if cc == "void"
+        return "({ typedef void (" + conv + " *VF)(" + sig + "); VF vf=(VF)" + ce + "; vf(" + args + "); vnull(); })"
+    if cc == "char *"
+        return "({ typedef char * (" + conv + " *VF)(" + sig + "); VF vf=(VF)" + ce + "; char *vs=vf(" + args + "); vstr(vs?vs:\"\"); })"
+    return "({ typedef " + cc + " (" + conv + " *VF)(" + sig + "); VF vf=(VF)" + ce + "; vint((long long)vf(" + args + ")); })"
+
+def ev(e)
+    if e == null { return "vnull()" }
+    var t = e[0]
+    if t == "int" { return "vint(" + e[1] + "LL)" }
+    if t == "float" { return "vflt(" + e[1] + ")" }
+    if t == "str" { return "vstr(" + cstr(unesc(e[1])) + ")" }
+    if t == "bool" { return "vbool(" + e[1] + ")" }
+    if t == "null" { return "vnull()" }
+    if t == "name" { return cname(e[1]) }
+    if t == "list"
+        var li = e[1]
+        if len(li) == 0
+            return "vlistn(0)"
+        var lin = ""
+        var lk = 0
+        while lk < len(li)
+            if lk > 0 { set lin = lin + ", " }
+            set lin = lin + ev(li[lk])
+            set lk = lk + 1
+        return "vlistn(" + str(len(li)) + ", " + lin + ")"
+    if t == "dict"
+        var dk = e[1]
+        var dv = e[2]
+        if len(dk) == 0
+            return "vdictn(0)"
+        var din = ""
+        var dm = 0
+        while dm < len(dk)
+            if dm > 0 { set din = din + ", " }
+            set din = din + ev(dk[dm]) + ", " + ev(dv[dm])
+            set dm = dm + 1
+        return "vdictn(" + str(len(dk)) + ", " + din + ")"
+    if t == "idx"
+        return "vidx(" + ev(e[1]) + ", " + ev(e[2]) + ")"
+    if t == "slice"
+        return "vslice(" + ev(e[1]) + ", " + ev(e[2]) + ", " + ev(e[3]) + ", " + ev(e[4]) + ")"
+    if t == "neg" { return "vneg(" + ev(e[1]) + ")" }
+    if t == "not" { return "vnot(" + ev(e[1]) + ")" }
+    if t == "and"
+        return "vbool(vtruth(" + ev(e[1]) + ") && vtruth(" + ev(e[2]) + "))"
+    if t == "or"
+        return "vbool(vtruth(" + ev(e[1]) + ") || vtruth(" + ev(e[2]) + "))"
+    if t == "bin"
+        var bops = {"+": "vadd", "-": "vsub", "*": "vmul", "/": "vdiv", "%": "vmod", "**": "vpow"}
+        if has_key(bops, e[1])
+            return bops[e[1]] + "(" + ev(e[2]) + ", " + ev(e[3]) + ")"
+        set g_err = "不支持的运算符: " + e[1]
+        return "vnull()"
+    if t == "cmp"
+        var cops = {"==": "veq", "!=": "vne", "<": "vlt", ">": "vgt", "<=": "vle", ">=": "vge"}
+        return cops[e[1]] + "(" + ev(e[2]) + ", " + ev(e[3]) + ")"
+    if t == "attr"
+        if e[1][0] == "name"
+            var ek = fq(e[1][1]) + "." + e[2]
+            if has_key(g_enums, ek)
+                return ev(g_enums[ek])
+        if e[1][0] == "name" and has_key(g_mods, e[1][1])
+            return cfull(e[1][1] + "_" + e[2])
+        return "vattr(" + ev(e[1]) + ", " + cstr(e[2]) + ")"
+    if t == "new"
+        return "mk_" + cfull(fq(e[1])) + "(vnull(), vnull(), vnull())"
+    if t == "call"
+        var cal = e[1]
+        if cal[0] == "name" and cal[1] == "ffi_call"
+            return ev_ffi(e[2])
+        var al = []
+        var ai = 0
+        while ai < len(e[2])
+            arrappend(al, ev(e[2][ai]))
+            set ai = ai + 1
+        var n = len(al)
+        if cal[0] == "new"
+            return "mk_" + cfull(fq(cal[1])) + "(" + argn(al, 3) + ")"
+        if cal[0] == "attr" and cal[1][0] == "name" and has_key(g_mods, cal[1][1])
+            return cfull(cal[1][1] + "_" + cal[2]) + "(vnull(), vnull(), " + argn(al, 3) + ", " + rest_of(al) + ")"
+        if cal[0] == "attr" and cal[1][0] == "call" and cal[1][1][0] == "name" and cal[1][1][1] == "super"
+            if g_cur_parent == ""
+                set g_err = "super() 只能出现在有父类的类方法里"
+                return "vnull()"
+            return cfull(g_cur_parent + "_" + cal[2]) + "(vnull(), " + cname("self") + ", " + argn(al, 3) + ", " + rest_of(al) + ")"
+        if cal[0] == "name"
+            var fname = cal[1]
+            if has_key(g_bset, fname)
+                if fname == "print"
+                    if n == 0 { return "vprint(0)" }
+                    return "vprint(" + str(n) + ", " + join_commas(al) + ")"
+                return g_bset[fname] + "(" + join_commas(al) + ")"
+            if has_key(g_funcs, fq(fname))
+                return cfull(fq(fname)) + "(vnull(), vnull(), " + argn(al, 3) + ", " + rest_of(al) + ")"
+        var fe = ""
+        if cal[0] == "attr"
+            set fe = "vattr(" + ev(cal[1]) + ", " + cstr(cal[2]) + ")"
+        else
+            set fe = ev(cal)
+        if n == 0 { return "vcall0(" + fe + ")" }
+        if n == 1 { return "vcall1(" + fe + ", " + al[0] + ")" }
+        if n == 2 { return "vcall2(" + fe + ", " + al[0] + ", " + al[1] + ")" }
+        return "vcall3(" + fe + ", " + al[0] + ", " + al[1] + ", " + al[2] + ", " + rest_of(al) + ")"
+    set g_err = "无法生成的表达式"
+    return "vnull()"
+
+// ---------- 生成语句 ----------
+def emit(body, sb, ind)
+    var i = 0
+    var pad = ""
+    var p = 0
+    while p < ind
+        set pad = pad + "    "
+        set p = p + 1
+    while i < len(body)
+        var st = body[i]
+        if st != null
+            emit_s(st, sb, pad)
+        set i = i + 1
+    return true
+
+def emit_s(st, sb, pad)
+    var t = st[0]
+    if t == "decl"
+        if st[3] != null
+            arrappend(sb, pad + cname(st[2]) + " = " + ev(st[3]) + ";")
+        else
+            arrappend(sb, pad + cname(st[2]) + " = vnull();")
+        return true
+    if t == "set"
+        var tg = st[1]
+        var o = st[2]
+        var rv = "vnull()"
+        if st[3] != null
+            set rv = ev(st[3])
+        if tg[0] == "name"
+            if o == "="
+                arrappend(sb, pad + cname(tg[1]) + " = " + rv + ";")
+            else
+                var f = "vadd"
+                if o == "-="
+                    set f = "vsub"
+                elif o == "*="
+                    set f = "vmul"
+                elif o == "/="
+                    set f = "vdiv"
+                elif o == "%="
+                    set f = "vmod"
+                arrappend(sb, pad + cname(tg[1]) + " = " + f + "(" + cname(tg[1]) + ", " + rv + ");")
+            return true
+        if tg[0] == "idx"
+            if tg[1][0] != "name"
+                set g_err = "下标赋值只支持「简单变量[下标] = 值」"
+                return true
+            var bn = cname(tg[1][1])
+            var kx = ev(tg[2])
+            if o == "="
+                arrappend(sb, pad + bn + " = vsetidx(" + bn + ", " + kx + ", " + rv + ");")
+            else
+                var f2 = "vadd"
+                if o == "-="
+                    set f2 = "vsub"
+                elif o == "*="
+                    set f2 = "vmul"
+                elif o == "/="
+                    set f2 = "vdiv"
+                elif o == "%="
+                    set f2 = "vmod"
+                var lb2 = newlab()
+                arrappend(sb, pad + "{ V " + lb2 + "old = vidx(" + bn + ", " + kx + "); " + bn + " = vsetidx(" + bn + ", " + kx + ", " + f2 + "(" + lb2 + "old, " + rv + ")); }")
+            return true
+        if tg[0] == "attr"
+            var bsv = ev(tg[1])
+            var ksv = cstr(tg[2])
+            if o == "="
+                arrappend(sb, pad + "(void)vsetattr(" + bsv + ", " + ksv + ", " + rv + ");")
+            else
+                var f3 = "vadd"
+                if o == "-="
+                    set f3 = "vsub"
+                elif o == "*="
+                    set f3 = "vmul"
+                elif o == "/="
+                    set f3 = "vdiv"
+                elif o == "%="
+                    set f3 = "vmod"
+                arrappend(sb, pad + "(void)vsetattr(" + bsv + ", " + ksv + ", " + f3 + "(vattr(" + bsv + ", " + ksv + "), " + rv + "));")
+            return true
+        set g_err = "只支持给变量、下标或属性赋值"
+        return true
+    if t == "expr"
+        arrappend(sb, pad + "(void)" + ev(st[1]) + ";")
+        return true
+    if t == "return"
+        if st[1] == null
+            arrappend(sb, pad + "return vnull();")
+        else
+            arrappend(sb, pad + "return " + ev(st[1]) + ";")
+        return true
+    if t == "break"
+        arrappend(sb, pad + "break;")
+        return true
+    if t == "continue"
+        arrappend(sb, pad + "continue;")
+        return true
+    if t == "pass"
+        arrappend(sb, pad + "/* pass */;")
+        return true
+    if t == "if"
+        var k = 0
+        while k < len(st[1])
+            var br = st[1][k]
+            var kw = "if"
+            if k > 0 { set kw = "else if" }
+            arrappend(sb, pad + kw + " (vtruth(" + ev(br[0]) + ")) {")
+            emit(br[1], sb, 0)
+            arrappend(sb, pad + "}")
+            set k = k + 1
+        if st[2] != null
+            arrappend(sb, pad + "else {")
+            emit(st[2], sb, 0)
+            arrappend(sb, pad + "}")
+        return true
+    if t == "while"
+        arrappend(sb, pad + "while (vtruth(" + ev(st[1]) + ")) {")
+        emit(st[2], sb, 0)
+        arrappend(sb, pad + "}")
+        return true
+    if t == "for"
+        var it = st[2]
+        if it[0] == "call"
+            if it[1][0] == "name" and it[1][1] == "range" and len(it[2]) == 1
+                var lb = newlab()
+                var lv = cname(st[1])
+                arrappend(sb, pad + "{ long long " + lb + "n = (long long)vnum(" + ev(it[2][0]) + "); long long " + lb + "i;")
+                arrappend(sb, pad + "  for (" + lb + "i = 0; " + lb + "i < " + lb + "n; " + lb + "i++) {")
+                arrappend(sb, pad + "    " + lv + " = vint(" + lb + "i);")
+                emit(st[3], sb, 0)
+                arrappend(sb, pad + "  } }")
+                return true
+        // 通用遍历：列表按下标取元素，字典按键列表取键
+        var lb2 = newlab()
+        var lv2 = cname(st[1])
+        var itv = lb2 + "it"
+        arrappend(sb, pad + "{ V " + itv + " = vitems(" + ev(it) + "); long long " + lb2 + "n = vnum(vlen(" + itv + ")); long long " + lb2 + "i;")
+        arrappend(sb, pad + "  for (" + lb2 + "i = 0; " + lb2 + "i < " + lb2 + "n; " + lb2 + "i++) {")
+        arrappend(sb, pad + "    " + lv2 + " = vith(" + itv + ", vint(" + lb2 + "i));")
+        emit(st[3], sb, 0)
+        arrappend(sb, pad + "  } }")
+        return true
+    if t == "def"
+        var caps = free_vars(st[2], st[3])
+        var call = "vclos(" + cfull(g_fraw + "_" + st[1]) + ", " + str(len(caps))
+        for c in caps
+            set call = call + ", " + cstr(c) + ", " + cname(c)
+        set call = call + ")"
+        arrappend(sb, pad + cname(st[1]) + " = " + call + ";")
+        return true
+    if t == "try"
+        var lb = newlab()
+        arrappend(sb, pad + "{ int " + lb + "ok = 0; int " + lb + "hit = 0; vtryp();")
+        arrappend(sb, pad + "  if (setjmp(vjbs[vjn-1]) == 0) {")
+        emit(st[1], sb, 0)
+        arrappend(sb, pad + "    vtryq(); " + lb + "ok = 1;")
+        arrappend(sb, pad + "  } else {")
+        arrappend(sb, pad + "    vtryq(); V " + lb + "e = vthrown;")
+        var ci = 0
+        while ci < len(st[2])
+            var ct = st[2][ci]
+            var cond = "1"
+            if ct[0] != ""
+                set cond = "vcatch_is(" + lb + "e, " + cstr(ct[0]) + ")"
+            var kwd = "if"
+            if ci > 0 { set kwd = "else if" }
+            arrappend(sb, pad + "    " + kwd + " (" + cond + ") { " + lb + "hit = 1;")
+            if ct[1] != ""
+                arrappend(sb, pad + "      V " + cname(ct[1]) + " = " + lb + "e;")
+            emit(ct[2], sb, 0)
+            arrappend(sb, pad + "    }")
+            set ci = ci + 1
+        arrappend(sb, pad + "    if (" + lb + "hit == 0) {")
+        if st[3] != null
+            emit(st[3], sb, 0)
+        arrappend(sb, pad + "      vraise(" + lb + "e);")
+        arrappend(sb, pad + "    }")
+        arrappend(sb, pad + "  }")
+        arrappend(sb, pad + "  if (" + lb + "ok == 1 || " + lb + "hit == 1) {")
+        if st[3] != null
+            emit(st[3], sb, 0)
+        arrappend(sb, pad + "  }")
+        arrappend(sb, pad + "}")
+        return true
+    if t == "raise"
+        var re = st[1]
+        var exc = "vnull()"
+        if re[0] == "call" and re[1][0] == "name"
+            var m0 = "vnull()"
+            if len(re[2]) > 0
+                set m0 = ev(re[2][0])
+            set exc = "vmakeexc(" + cstr(re[1][1]) + ", " + m0 + ")"
+        else
+            set exc = ev(re)
+        arrappend(sb, pad + "vraise(" + exc + ");")
+        return true
+    if t == "import"
+        return true
+    if t == "enum"
+        return true
+    if t == "class"
+        return true
+    set g_err = "第一阶段不支持的语句: " + t
+    return true
+
+// ---------- 运行时（生成的 C 里自带） ----------
+def runtime_c()
+    return "// generated by imcc (Impor 原生编译器, 第一阶段)\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <stdarg.h>\n\ntypedef struct { int t; long long i; double f; char *s; } V;\n#define T_NULL 0\n#define T_INT 1\n#define T_FLOAT 2\n#define T_STR 3\n#define T_BOOL 4\n\nstatic V vnull(void){ V v; v.t=T_NULL; v.i=0; v.f=0; v.s=0; return v; }\nstatic V vint(long long x){ V v=vnull(); v.t=T_INT; v.i=x; return v; }\nstatic V vflt(double x){ V v=vnull(); v.t=T_FLOAT; v.f=x; return v; }\nstatic V vbool(int b){ V v=vnull(); v.t=T_BOOL; v.i=b?1:0; return v; }\nstatic V vstr(const char *s){ V v=vnull(); v.t=T_STR; v.s=(char*)malloc(strlen(s)+1); strcpy(v.s,s); return v; }\nstatic int vtruth(V a){\n  if(a.t==T_NULL) return 0;\n  if(a.t==T_BOOL||a.t==T_INT) return a.i!=0;\n  if(a.t==T_FLOAT) return a.f!=0.0;\n  if(a.t==T_STR) return a.s&&a.s[0];\n  return 1;\n}\nstatic long long vnum(V a){\n  if(a.t==T_INT||a.t==T_BOOL) return a.i;\n  if(a.t==T_FLOAT) return (long long)a.f;\n  if(a.t==T_STR) return atoll(a.s);\n  return 0;\n}\nstatic double vdbl(V a){\n  if(a.t==T_FLOAT) return a.f;\n  if(a.t==T_INT||a.t==T_BOOL) return (double)a.i;\n  return 0.0;\n}\nstatic const char *vtostr(V a){\n  static char buf[256];\n  if(a.t==T_NULL) return \"None\";\n  if(a.t==T_BOOL) return a.i?\"True\":\"False\";\n  if(a.t==T_INT){ sprintf(buf,\"%lld\",a.i); return buf; }\n  if(a.t==T_FLOAT){ sprintf(buf,\"%.6g\",a.f); if(!strchr(buf,'.')&&!strchr(buf,'e')&&!strchr(buf,'n')) strcat(buf,\".0\"); return buf; }\n  return a.s?a.s:\"\";\n}\nstatic V vstro(V a){ return vstr(vtostr(a)); }\nstatic V vadd(V a,V b){\n  if(a.t==T_STR||b.t==T_STR){ char *o=(char*)malloc(strlen(vtostr(a))+strlen(vtostr(b))+1); strcpy(o,vtostr(a)); strcat(o,vtostr(b)); return vstr(o); }\n  if(a.t==T_FLOAT||b.t==T_FLOAT) return vflt(vdbl(a)+vdbl(b));\n  return vint(vnum(a)+vnum(b));\n}\nstatic V vsub(V a,V b){ if(a.t==T_FLOAT||b.t==T_FLOAT) return vflt(vdbl(a)-vdbl(b)); return vint(vnum(a)-vnum(b)); }\nstatic V vmul(V a,V b){ if(a.t==T_FLOAT||b.t==T_FLOAT) return vflt(vdbl(a)*vdbl(b)); return vint(vnum(a)*vnum(b)); }\nstatic V vdiv(V a,V b){ return vflt(vdbl(a)/vdbl(b)); }\nstatic V vdivi(V a,V b){ long long d=vnum(b); if(d==0){ fprintf(stderr,\"除零\\n\"); return vnull(); } return vint(vnum(a)/d); }\nstatic V vmod(V a,V b){ long long d=vnum(b); if(d==0){ fprintf(stderr,\"除零\\n\"); return vnull(); } return vint(vnum(a)%d); }\nstatic V vpow(V a,V b){ double r=1.0,i; for(i=0;i<vdbl(b);i++) r*=vdbl(a); if(a.t==T_FLOAT) return vflt(r); return vint((long long)r); }\nstatic V vneg(V a){ if(a.t==T_FLOAT) return vflt(-a.f); return vint(-vnum(a)); }\nstatic V vnot(V a){ return vbool(!vtruth(a)); }\nstatic V veq(V a,V b){\n  if((a.t==T_STR)&&(b.t==T_STR)) return vbool(strcmp(a.s,b.s)==0);\n  if((a.t==T_NULL)||(b.t==T_NULL)) return vbool(a.t==b.t);\n  return vbool(vdbl(a)==vdbl(b));\n}\nstatic V vne(V a,V b){ return vbool(!vtruth(veq(a,b))); }\nstatic V vlt(V a,V b){ if((a.t==T_STR)&&(b.t==T_STR)) return vbool(strcmp(a.s,b.s)<0); return vbool(vdbl(a)<vdbl(b)); }\nstatic V vgt(V a,V b){ if((a.t==T_STR)&&(b.t==T_STR)) return vbool(strcmp(a.s,b.s)>0); return vbool(vdbl(a)>vdbl(b)); }\nstatic V vle(V a,V b){ return vbool(!vtruth(vgt(a,b))); }\nstatic V vge(V a,V b){ return vbool(!vtruth(vlt(a,b))); }\nstatic V vlen(V a){\n  if(a.t==T_STR) return vint((long long)strlen(a.s));\n  return vint(0);\n}\nstatic V vtoint(V a){ return vint(vnum(a)); }\nstatic V vtofloat(V a){ return vflt(vdbl(a)); }\nstatic V vabs(V a){ if(a.t==T_FLOAT){ return vflt(a.f<0?-a.f:a.f); } long long x=vnum(a); return vint(x<0?-x:x); }\nstatic V vtype(V a){\n  if(a.t==T_NULL) return vstr(\"null\");\n  if(a.t==T_BOOL) return vstr(\"bool\");\n  if(a.t==T_INT) return vstr(\"int\");\n  if(a.t==T_FLOAT) return vstr(\"float\");\n  return vstr(\"str\");\n}\nstatic V vtrim(V a){ char *o=(char*)malloc(strlen(vtostr(a))+1); strcpy(o,vtostr(a)); int b=0,e=(int)strlen(o); while(b<e&&(o[b]==' '||o[b]=='\\t')) b++; while(e>b&&(o[e-1]==' '||o[e-1]=='\\t')) e--; o[e]=0; return vstr(o+b); }\nstatic V vstrcut(V a,V s,V e){\n  const char *t=vtostr(a); long long i=0; long long st=vnum(s); long long en=vnum(e); long long n=(long long)strlen(t);\n  if(st<0) st=0; if(en<0) en=0;\n  if(st>n) st=n; if(en>n) en=n;\n  if(en<st) en=st;\n  char *o=(char*)malloc((size_t)(en-st)+1);\n  for(i=0;i<en-st;i++) o[i]=t[st+i];\n  o[en-st]=0;\n  return vstr(o);\n}\nstatic V vstrfind(V a,V b){ const char *p=strstr(vtostr(a),vtostr(b)); if(!p) return vint(-1); return vint((long long)(p-vtostr(a))); }\nstatic V vstrsplit(V a,V sep){\n  /* 第一阶段：按分隔符切分的简单实现，仅返回长度，字符串列表留待第二阶段 */\n  return vint(0);\n}\nstatic V vprint(int n, ...){\n  va_list ap; int i; const char *last=\"\";\n  va_start(ap,n);\n  for(i=0;i<n;i++){ V a=va_arg(ap,V); if(i>0) printf(\" \"); printf(\"%s\",vtostr(a)); (void)last; }\n  va_end(ap);\n  printf(\"\\n\");\n  return vnull();\n}\n\n"
+
+// ---------- 运行时：第二阶段（值模型含 list / dict / 文件 / 参数） ----------
+def runtime2()
+    var s = "// generated by imcc (Impor native compiler, stage 2)\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <stdarg.h>\n#include <setjmp.h>\n#include <windows.h>\n\n"
+    set s = s + "typedef struct { int t; long long i; double f; char *s; void *p; } V;\n"
+    set s = s + "typedef struct { long long n, cap; V *a; } AL;\n"
+    set s = s + "typedef struct { long long n, cap; char **k; V *v; } DM;\n"
+    set s = s + "#define T_NULL 0\n#define T_INT 1\n#define T_FLOAT 2\n#define T_STR 3\n#define T_BOOL 4\n#define T_LIST 5\n#define T_DICT 6\n#define T_FN 7\n"
+    set s = s + "static long long g_argc = 0;\nstatic char **g_argv = 0;\n\n"
+    set s = s + "static V vnull(void){ V v; v.t=0; v.i=0; v.f=0; v.s=0; v.p=0; return v; }\n"
+    set s = s + "static V vint(long long x){ V v=vnull(); v.t=T_INT; v.i=x; return v; }\n"
+    set s = s + "static V vflt(double x){ V v=vnull(); v.t=T_FLOAT; v.f=x; return v; }\n"
+    set s = s + "static V vbool(int b){ V v=vnull(); v.t=T_BOOL; v.i=b?1:0; return v; }\n"
+    set s = s + "static V vstr(const char *x){ V v=vnull(); v.t=T_STR; v.s=(char*)malloc(strlen(x)+1); strcpy(v.s,x); return v; }\n"
+    set s = s + "static int vtruth(V a){ if(a.t==T_NULL) return 0; if(a.t==T_BOOL||a.t==T_INT) return a.i!=0; if(a.t==T_FLOAT) return a.f!=0.0; if(a.t==T_STR) return a.s&&a.s[0]; if(a.t==T_LIST) return ((AL*)a.p)->n!=0; if(a.t==T_DICT) return ((DM*)a.p)->n!=0; return 1; }\n"
+    set s = s + "static long long vnum(V a){ if(a.t==T_INT||a.t==T_BOOL) return a.i; if(a.t==T_FLOAT) return (long long)a.f; if(a.t==T_STR) return atoll(a.s); if(a.t==T_LIST) return ((AL*)a.p)->n; if(a.t==T_DICT) return ((DM*)a.p)->n; return 0; }\n"
+    set s = s + "static double vdbl(V a){ if(a.t==T_FLOAT) return a.f; if(a.t==T_INT||a.t==T_BOOL) return (double)a.i; return 0.0; }\n"
+    set s = s + "static long long ulen(const char *s){ long long n=0; while(*s){ if(((unsigned char)*s&0xC0)!=0x80) n=n+1; s++; } return n; }\n"
+    set s = s + "static long long uoff(const char *s,long long ci){ long long i=0,j=0; if(ci<=0) return 0; while(s[i]){ if(((unsigned char)s[i]&0xC0)!=0x80){ if(j==ci) return i; j=j+1; } i=i+1; } return i; }\n"
+    set s = s + "static long long uindex(const char *s,long long bp){ long long i=0,j=0; while(i<bp&&s[i]){ if(((unsigned char)s[i]&0xC0)!=0x80) j=j+1; i=i+1; } return j; }\n"
+    set s = s + "static char *vfmt(V a,int q);\n"
+    set s = s + "static const char *vtostr(V a);\n"
+    set s = s + "static char *vcat(char *o,const char *x){ long long la=(long long)strlen(o), lb=(long long)strlen(x); char *p=(char*)malloc(la+lb+1); strcpy(p,o); strcat(p,x); free(o); return p; }\n"
+    set s = s + "static char *vfmt(V a,int q){ char buf[64]; char *o; char *it; AL *L; DM *d; long long i; if(a.t==T_LIST){ L=(AL*)a.p; o=(char*)malloc(2); strcpy(o,\"[\"); for(i=0;i<L->n;i++){ if(i>0) o=vcat(o,\", \"); it=vfmt(L->a[i],1); o=vcat(o,it); free(it); } o=vcat(o,\"]\"); return o; } if(a.t==T_DICT){ d=(DM*)a.p; o=(char*)malloc(2); strcpy(o,\"{\"); for(i=0;i<d->n;i++){ if(i>0) o=vcat(o,\", \"); o=vcat(o,\"'\"); o=vcat(o,d->k[i]); o=vcat(o,\"': \"); it=vfmt(d->v[i],1); o=vcat(o,it); free(it); } o=vcat(o,\"}\"); return o; } if(a.t==T_STR){ if(q){ o=(char*)malloc(strlen(a.s)+3); o[0]=39; strcpy(o+1,a.s); strcat(o,\"'\"); return o; } o=(char*)malloc(strlen(a.s)+1); strcpy(o,a.s); return o; } it=(char*)vtostr(a); o=(char*)malloc(strlen(it)+1); strcpy(o,it); return o; }\n"
+    set s = s + "static const char *vtostr(V a){ static char buf[256]; if(a.t==T_LIST||a.t==T_DICT) return vfmt(a,0); if(a.t==T_NULL) return \"None\"; if(a.t==T_BOOL) return a.i?\"True\":\"False\"; if(a.t==T_INT){ sprintf(buf,\"%lld\",a.i); return buf; } if(a.t==T_FLOAT){ sprintf(buf,\"%.6g\",a.f); if(!strchr(buf,'.')&&!strchr(buf,'e')&&!strchr(buf,'n')) strcat(buf,\".0\"); return buf; } return a.s?a.s:\"\"; }\n"
+    set s = s + "static V vstro(V a){ return vstr(vtostr(a)); }\n"
+    set s = s + "static V vadd(V a,V b){ if(a.t==T_STR||b.t==T_STR){ const char *pa, *pb; char *sa, *o; long long la, lb; V r; pa=vtostr(a); la=(long long)strlen(pa); sa=(char*)malloc(la+1); strcpy(sa,pa); pb=vtostr(b); lb=(long long)strlen(pb); o=(char*)malloc(la+lb+1); strcpy(o,sa); strcat(o,pb); free(sa); r=vstr(o); free(o); return r; } if(a.t==T_FLOAT||b.t==T_FLOAT) return vflt(vdbl(a)+vdbl(b)); return vint(vnum(a)+vnum(b)); }\n"
+    set s = s + "static V vsub(V a,V b){ if(a.t==T_FLOAT||b.t==T_FLOAT) return vflt(vdbl(a)-vdbl(b)); return vint(vnum(a)-vnum(b)); }\n"
+    set s = s + "static V vmul(V a,V b){ if(a.t==T_FLOAT||b.t==T_FLOAT) return vflt(vdbl(a)*vdbl(b)); return vint(vnum(a)*vnum(b)); }\n"
+    set s = s + "static V vdiv(V a,V b){ return vflt(vdbl(a)/vdbl(b)); }\n"
+    set s = s + "static V vdivi(V a,V b){ long long d=vnum(b); if(d==0){ fprintf(stderr,\"div by zero\\n\"); return vnull(); } return vint(vnum(a)/d); }\n"
+    set s = s + "static V vmod(V a,V b){ long long d=vnum(b); if(d==0){ fprintf(stderr,\"mod by zero\\n\"); return vnull(); } return vint(vnum(a)%d); }\n"
+    set s = s + "static V vpow(V a,V b){ double r=1.0,i; for(i=0;i<vdbl(b);i++) r*=vdbl(a); if(a.t==T_FLOAT) return vflt(r); return vint((long long)r); }\n"
+    set s = s + "static V vneg(V a){ if(a.t==T_FLOAT) return vflt(-a.f); return vint(-vnum(a)); }\n"
+    set s = s + "static V vnot(V a){ return vbool(!vtruth(a)); }\n"
+    set s = s + "static V veq(V a,V b){ if((a.t==T_STR)&&(b.t==T_STR)) return vbool(strcmp(a.s,b.s)==0); if(a.t==T_NULL||b.t==T_NULL) return vbool(a.t==b.t); if(a.t==T_LIST||a.t==T_DICT||b.t==T_LIST||b.t==T_DICT) return vbool(a.p==b.p); return vbool(vdbl(a)==vdbl(b)); }\n"
+    set s = s + "static V vne(V a,V b){ return vbool(!vtruth(veq(a,b))); }\n"
+    set s = s + "static V vlt(V a,V b){ if((a.t==T_STR)&&(b.t==T_STR)) return vbool(strcmp(a.s,b.s)<0); return vbool(vdbl(a)<vdbl(b)); }\n"
+    set s = s + "static V vgt(V a,V b){ if((a.t==T_STR)&&(b.t==T_STR)) return vbool(strcmp(a.s,b.s)>0); return vbool(vdbl(a)>vdbl(b)); }\n"
+    set s = s + "static V vle(V a,V b){ return vbool(!vtruth(vgt(a,b))); }\n"
+    set s = s + "static V vge(V a,V b){ return vbool(!vtruth(vlt(a,b))); }\n"
+    set s = s + "static V vlist(void){ V v=vnull(); AL*L=(AL*)malloc(sizeof(AL)); L->n=0; L->cap=8; L->a=(V*)malloc(sizeof(V)*8); v.t=T_LIST; v.p=L; return v; }\n"
+    set s = s + "static V vdict(void){ V v=vnull(); DM*d=(DM*)malloc(sizeof(DM)); d->n=0; d->cap=8; d->k=(char**)malloc(sizeof(char*)*8); d->v=(V*)malloc(sizeof(V)*8); v.t=T_DICT; v.p=d; return v; }\n"
+    set s = s + "static V vapp(V c,V x){ AL*L; if(c.t!=T_LIST) return c; L=(AL*)c.p; if(L->n>=L->cap){ L->cap=L->cap*2; L->a=(V*)realloc(L->a,sizeof(V)*L->cap); } L->a[L->n]=x; L->n=L->n+1; return c; }\n"
+    set s = s + "static long long vdfind(DM *d,const char *kk){ long long i; for(i=0;i<d->n;i++){ if(strcmp(d->k[i],kk)==0) return i; } return -1; }\n"
+    set s = s + "static V vsetidx(V c,V k,V x){ long long i; DM *d; AL *L; const char *kk; char *nk; if(c.t==T_LIST){ L=(AL*)c.p; i=vnum(k); if(i<0) i=i+L->n; if(i<0||i>=L->n) return c; L->a[i]=x; return c; } if(c.t==T_DICT){ d=(DM*)c.p; kk=vtostr(k); i=vdfind(d,kk); if(i<0){ if(d->n>=d->cap){ d->cap=d->cap*2; d->k=(char**)realloc(d->k,sizeof(char*)*d->cap); d->v=(V*)realloc(d->v,sizeof(V)*d->cap); } nk=(char*)malloc(strlen(kk)+1); strcpy(nk,kk); d->k[d->n]=nk; d->v[d->n]=x; d->n=d->n+1; return c; } d->v[i]=x; return c; } return c; }\n"
+    set s = s + "static V vidx(V c,V k){ long long i, n; AL *L; DM *d; const char *t; char *o; V r; if(c.t==T_LIST){ L=(AL*)c.p; i=vnum(k); if(i<0) i=i+L->n; if(i<0||i>=L->n) return vnull(); return L->a[i]; } if(c.t==T_DICT){ d=(DM*)c.p; i=vdfind(d,vtostr(k)); if(i<0) return vnull(); return d->v[i]; } if(c.t==T_STR){ t=c.s; n=(long long)strlen(t); i=vnum(k); if(i<0) i=i+n; if(i<0||i>=n) return vnull(); o=(char*)malloc(2); o[0]=t[i]; o[1]=0; r=vstr(o); free(o); return r; } return vnull(); }\n"
+    set s = s + "static V vhas(V c,V k){ DM *d; long long i; if(c.t==T_DICT){ d=(DM*)c.p; return vbool(vdfind(d,vtostr(k))>=0); } if(c.t==T_LIST){ i=vnum(k); return vbool(i>=0&&i<((AL*)c.p)->n); } return vbool(0); }\n"
+    set s = s + "static V vkeys(V c){ V out; DM *d; long long i; if(c.t!=T_DICT) return c; out=vlist(); d=(DM*)c.p; for(i=0;i<d->n;i++) out=vapp(out,vstr(d->k[i])); return out; }\n"
+    set s = s + "static V vitems(V c){ return vkeys(c); }\n"
+    set s = s + "static V vith(V c,V i){ long long k=vnum(i); if(c.t==T_LIST){ AL*L=(AL*)c.p; if(k<0||k>=L->n) return vnull(); return L->a[k]; } if(c.t==T_DICT){ DM*d=(DM*)c.p; if(k<0||k>=d->n) return vnull(); return vstr(d->k[k]); } return vnull(); }\n"
+    set s = s + "static V vlen(V a){ if(a.t==T_STR) return vint(ulen(a.s?a.s:\"\")); if(a.t==T_LIST) return vint(((AL*)a.p)->n); if(a.t==T_DICT) return vint(((DM*)a.p)->n); return vint(0); }\n"
+    set s = s + "static V vslice(V c,V sv,V ev,V stv){ long long n,st,en,step,i,k,j,b0,b1; V out; char *o; const char *t; AL *L; if(c.t==T_LIST) n=((AL*)c.p)->n; else if(c.t==T_STR) n=ulen(c.s?c.s:\"\"); else return vnull(); step=1; if(stv.t!=T_NULL) step=vnum(stv); if(step==0) step=1; if(step>0){ st=0; if(sv.t!=T_NULL) st=vnum(sv); if(st<0) st=st+n; if(st<0) st=0; if(st>n) st=n; en=n; if(ev.t!=T_NULL) en=vnum(ev); if(en<0) en=en+n; if(en<0) en=0; if(en>n) en=n; } else { st=n-1; if(sv.t!=T_NULL) st=vnum(sv); if(st<0) st=st+n; if(st<-1) st=-1; if(st>n-1) st=n-1; en=-1; if(ev.t!=T_NULL){ en=vnum(ev); if(en<0) en=en+n; if(en<-1) en=-1; if(en>n-1) en=n-1; } } if(c.t==T_LIST){ out=vlist(); L=(AL*)c.p; i=st; if(step>0){ while(i<en){ if(i>=0&&i<n) out=vapp(out,L->a[i]); i=i+step; } } else { while(i>en){ if(i>=0&&i<n) out=vapp(out,L->a[i]); i=i+step; } } return out; } t=c.s?c.s:\"\"; o=(char*)malloc(n*4+4); k=0; i=st; if(step>0){ while(i<en){ if(i>=0&&i<n){ b0=uoff(t,i); b1=uoff(t,i+1); for(j=b0;j<b1;j++){ o[k]=t[j]; k=k+1; } } i=i+step; } } else { while(i>en){ if(i>=0&&i<n){ b0=uoff(t,i); b1=uoff(t,i+1); for(j=b0;j<b1;j++){ o[k]=t[j]; k=k+1; } } i=i+step; } } o[k]=0; out=vstr(o); free(o); return out; }\n"
+    set s = s + "static V vlistn(int n,...){ V out=vlist(); va_list ap; int i; va_start(ap,n); for(i=0;i<n;i++){ V x=va_arg(ap,V); out=vapp(out,x); } va_end(ap); return out; }\n"
+    set s = s + "static V vdictn(int n,...){ V out=vdict(); va_list ap; int i; V kk,vv; va_start(ap,n); for(i=0;i<n;i++){ kk=va_arg(ap,V); vv=va_arg(ap,V); out=vsetidx(out,kk,vv); } va_end(ap); return out; }\n"
+    set s = s + "static V vget1(V c,const char *k){ long long i; if(c.t!=T_DICT) return vnull(); i=vdfind((DM*)c.p,k); if(i<0) return vnull(); return ((DM*)c.p)->v[i]; }\n"
+    set s = s + "static V vattr(V c,const char *k){ return vget1(c,k); }\n"
+    set s = s + "static V vsetattr(V c,const char *k,V x){ return vsetidx(c,vstr(k),x); }\n"
+    set s = s + "typedef V (*VFN4)(V,V,V,V,V,V);\n"
+    set s = s + "static VFN4 vfns[1024];\n"
+    set s = s + "static long long vnfns=0;\n"
+    set s = s + "static V vfnval(VFN4 f){ V v=vnull(); v.t=T_FN; v.i=vnfns; vfns[vnfns]=f; vnfns=vnfns+1; return v; }\n"
+    set s = s + "static V vbind(V o,const char *n,VFN4 f){ V c=vdict(); vsetidx(c,vstr(\"@f\"),vfnval(f)); vsetidx(c,vstr(\"@self\"),o); vsetidx(o,vstr(n),c); return o; }\n"
+    set s = s + "static V vbind_if(V o,const char *n,VFN4 f){ if(vtruth(vhas(o,vstr(n)))) return o; return vbind(o,n,f); }\n"
+    set s = s + "static V vclos(VFN4 f,int n,...){ V c=vdict(); V e=vdict(); V x; va_list ap; int i; const char *k; vsetidx(c,vstr(\"@f\"),vfnval(f)); va_start(ap,n); for(i=0;i<n;i++){ k=va_arg(ap,const char*); x=va_arg(ap,V); vsetidx(e,vstr(k),x); } va_end(ap); vsetidx(c,vstr(\"@e\"),e); return c; }\n"
+    set s = s + "static V vcall3(V f,V a0,V a1,V a2,V rest){ V id, sl, env; if(f.t!=T_DICT) return vnull(); id=vget1(f,\"@f\"); if(id.t!=T_FN) return vnull(); sl=vget1(f,\"@self\"); env=vget1(f,\"@e\"); return vfns[(int)id.i](env,sl,a0,a1,a2,rest); }\n"
+    set s = s + "static V vcall0(V f){ return vcall3(f,vnull(),vnull(),vnull(),vnull()); }\n"
+    set s = s + "static V vcall1(V f,V a0){ return vcall3(f,a0,vnull(),vnull(),vnull()); }\n"
+    set s = s + "static V vcall2(V f,V a0,V a1){ return vcall3(f,a0,a1,vnull(),vnull()); }\n"
+    set s = s + "static jmp_buf vjbs[64];\n"
+    set s = s + "static long long g_ffi_r = 0;\nstatic char *g_ffi_s = 0;\n"
+    set s = s + "static V vffi_open(V n){ HMODULE h=LoadLibraryA(vtostr(n)); V v=vnull(); v.t=T_INT; v.i=(long long)h; return v; }\n"
+    set s = s + "static void *vffi_addr(V d,const char *n){ HMODULE h=(HMODULE)(long long)vnum(d); if(!h) h=LoadLibraryA(vtostr(d)); return (void *)GetProcAddress(h,n); }\n"
+    set s = s + "static char *vffi_str(V a){ if(a.t==T_NULL) return 0; const char *t=vtostr(a); char *o=(char*)malloc(strlen(t)+1); strcpy(o,t); return o; }\n"
+    set s = s + "static V vffi_alloc(V n){ long long k=vnum(n); if(k<=0) k=8; void *p=malloc((size_t)k); memset(p,0,(size_t)k); V v=vnull(); v.t=T_INT; v.i=(long long)p; return v; }\n"
+    set s = s + "static V vffi_read_str_at(V p){ char *s=(char*)(long long)vnum(p); if(!s) return vstr(\"\"); return vstr(s); }\n"
+    set s = s + "static V vchr(V a){ int c=(int)vnum(a); char b[8]; memset(b,0,8); if(c<0) c=0; if(c<256){ b[0]=(char)(c&255); } else if(c<2048){ b[0]=(char)(0xC0|(c>>6)); b[1]=(char)(0x80|(c&0x3F)); } else if(c<65536){ b[0]=(char)(0xE0|(c>>12)); b[1]=(char)(0x80|((c>>6)&0x3F)); b[2]=(char)(0x80|(c&0x3F)); } else { b[0]=(char)(0xF0|(c>>18)); b[1]=(char)(0x80|((c>>12)&0x3F)); b[2]=(char)(0x80|((c>>6)&0x3F)); b[3]=(char)(0x80|(c&0x3F)); } return vstr(b); }\n"
+    set s = s + "static V vffi_read_int_at(V p){ int *q=(int*)(long long)vnum(p); if(!q) return vint(0); return vint((long long)(*q)); }\n"
+    set s = s + "static V vffi_write_int_at(V p,V v){ int *q=(int*)(long long)vnum(p); if(q) *q=(int)vnum(v); return vnull(); }\n"
+    set s = s + "static V vffi_ptradd(V p,V n){ char *x=(char*)(long long)vnum(p) + (long long)vnum(n); V v=vnull(); v.t=T_INT; v.i=(long long)x; return v; }\n"
+    set s = s + "static V vffi_write_str_at(V p,V t){ char *s=(char*)(long long)vnum(p); const char *x=vtostr(t); if(s) strcpy(s,x); return vnull(); }\n"
+    set s = s + "static V vffi_free(V p){ void *x=(void*)(long long)vnum(p); if(x) free(x); return vnull(); }\n"
+    set s = s + "static long long vjn=0;\n"
+    set s = s + "static V vthrown;\n"
+    set s = s + "static void vtryp(void){ vjn=vjn+1; }\n"
+    set s = s + "static void vtryq(void){ vjn=vjn-1; }\n"
+    set s = s + "static void vraise(V e){ if(vjn>0){ vthrown=e; longjmp(vjbs[vjn-1],1); } printf(\"Uncaught exception: %s\\n\",vtostr(vget1(e,\"msg\"))); exit(1); }\n"
+    set s = s + "static V vmakeexc(const char *tn,V m){ V o=vdict(); vsetidx(o,vstr(\"@t\"),vstr(tn)); vsetidx(o,vstr(\"msg\"),m); return o; }\n"
+    set s = s + "static int vcatch_is(V e,const char *tn){ V t=vget1(e,\"@t\"); if(t.t!=T_STR) return 0; return strcmp(t.s,tn)==0; }\n"
+    set s = s + "static V vtype(V a){ if(a.t==T_NULL) return vstr(\"null\"); if(a.t==T_BOOL) return vstr(\"bool\"); if(a.t==T_INT) return vstr(\"int\"); if(a.t==T_FLOAT) return vstr(\"float\"); if(a.t==T_LIST) return vstr(\"list\"); if(a.t==T_DICT) return vstr(\"dict\"); if(a.t==T_FN) return vstr(\"fn\"); return vstr(\"str\"); }\n"
+    set s = s + "static V vabs(V a){ long long x; if(a.t==T_FLOAT) return vflt(a.f<0?-a.f:a.f); x=vnum(a); return vint(x<0?-x:x); }\n"
+    set s = s + "static V vtoint(V a){ return vint(vnum(a)); }\n"
+    set s = s + "static V vtofloat(V a){ return vflt(vdbl(a)); }\n"
+    set s = s + "static V vtrim(V a){ const char *t=vtostr(a); long long b,e,i; char *o; V r; b=0; e=(long long)strlen(t); while(b<e&&(t[b]==' '||t[b]=='\\t')) b=b+1; while(e>b&&(t[e-1]==' '||t[e-1]=='\\t')) e=e-1; o=(char*)malloc(e-b+1); for(i=0;i<e-b;i++) o[i]=t[b+i]; o[e-b]=0; r=vstr(o); free(o); return r; }\n"
+    set s = s + "static V vstrcut(V a,V s,V e){ const char *t=vtostr(a); long long st,en,n,i,b0,b1; char *o; V r; st=vnum(s); en=vnum(e); n=ulen(t); if(st<0) st=0; if(en<0) en=0; if(st>n) st=n; if(en>n) en=n; if(en<st) en=st; b0=uoff(t,st); b1=uoff(t,en); o=(char*)malloc(b1-b0+1); for(i=0;i<b1-b0;i++) o[i]=t[b0+i]; o[b1-b0]=0; r=vstr(o); free(o); return r; }\n"
+    set s = s + "static V vstrfind(V a,V b){ const char *h=vtostr(a); const char *p; long long at; p=strstr(h,vtostr(b)); if(!p) return vint(-1); at=(long long)(p-h); return vint(uindex(h,at)); }\n"
+    set s = s + "static V vstrsplit(V a,V sep){ const char *t=vtostr(a); const char *sp=vtostr(sep); V out; long long sl; const char *p; const char *q; char *part; long long i; sl=(long long)strlen(sp); out=vlist(); if(sl==0){ out=vapp(out,vstr(t)); return out; } p=t; while(1){ q=strstr(p,sp); if(!q){ out=vapp(out,vstr(p)); break; } part=(char*)malloc((long long)(q-p)+1); for(i=0;i<q-p;i++) part[i]=p[i]; part[q-p]=0; out=vapp(out,vstr(part)); free(part); p=q+sl; } return out; }\n"
+    set s = s + "static V vstrlines(V a){ const char *t=vtostr(a); V out; char *buf; long long i, n, st, e, k; char *ln; n=(long long)strlen(t); buf=(char*)malloc(n+1); strcpy(buf,t); out=vlist(); st=0; i=0; while(i<=n){ if(i==n||buf[i]=='\\n'){ e=i; if(e>st&&buf[e-1]=='\\r') e=e-1; ln=(char*)malloc(e-st+1); k=0; while(k<e-st){ ln[k]=buf[st+k]; k=k+1; } ln[e-st]=0; if(!(i==n&&e==st)) out=vapp(out,vstr(ln)); free(ln); st=i+1; } i=i+1; } free(buf); return out; }\n"
+    set s = s + "static V vfileread(V p){ FILE *f; char *b; long long n,cap; int ch; V r; f=fopen(vtostr(p),\"rb\"); if(!f) return vnull(); cap=4096; n=0; b=(char*)malloc(cap); while(1){ ch=fgetc(f); if(ch==EOF) break; if(n+1>=cap){ cap=cap*2; b=(char*)realloc(b,cap); } b[n]=(char)ch; n=n+1; } fclose(f); b[n]=0; r=vstr(b); free(b); return r; }\n"
+    set s = s + "static V vfilewrite(V p,V c){ FILE*f; f=fopen(vtostr(p),\"wb\"); if(!f) return vint(0); fputs(vtostr(c),f); fclose(f); return vint(1); }\n"
+    set s = s + "static V vord(V s){ const char *t=vtostr(s); unsigned char c; long long cp; if(!t[0]) return vint(0); c=(unsigned char)t[0]; if(c<0x80) cp=(long long)c; else if((c>>5)==6) cp=((long long)(c&31)<<6)|((long long)((unsigned char)t[1]&63)); else if((c>>4)==14) cp=((long long)(c&15)<<12)|((long long)((unsigned char)t[1]&63)<<6)|((long long)((unsigned char)t[2]&63)); else cp=((long long)(c&7)<<18)|((long long)((unsigned char)t[1]&63)<<12)|((long long)((unsigned char)t[2]&63)<<6)|((long long)((unsigned char)t[3]&63)); return vint(cp); }\n"
+    set s = s + "static V vargs(void){ V out=vlist(); long long i; for(i=1;i<g_argc;i++) out=vapp(out,vstr(g_argv[i])); return out; }\n"
+    set s = s + "static V vprint(int n,...){ va_list ap; int i; va_start(ap,n); for(i=0;i<n;i++){ V a=va_arg(ap,V); if(i>0) printf(\" \"); printf(\"%s\",vtostr(a)); } va_end(ap); printf(\"\\n\"); return vnull(); }\n\n"
+    return s
+
+// 取一行的第一个词（用于识别 if {...} 这类单行块）
+def first_word(t)
+    var sp = strfind(t, " ")
+    if sp < 0
+        return t
+    return strcut(t, 0, sp)
+
+// 把「单行带花括号的块语句」展开成缩进多行：if c { a; b } → if c\n    a\n    b
+def expand_braces(lns)
+    var out = []
+    var i = 0
+    while i < len(lns)
+        var ln = lns[i]
+        var t = trim(ln)
+        var ok = 0
+        var n = len(t)
+        if n > 2 and strfind(t, "{") >= 0
+            if strcut(t, n - 1, n) == "}"
+                var w1 = first_word(t)
+                if w1 == "if"
+                    set ok = 1
+                if w1 == "elif"
+                    set ok = 1
+                if w1 == "else"
+                    set ok = 1
+                if w1 == "while"
+                    set ok = 1
+                if w1 == "for"
+                    set ok = 1
+                if w1 == "def"
+                    set ok = 1
+                if w1 == "func"
+                    set ok = 1
+        if ok == 0
+            arrappend(out, ln)
+            set i = i + 1
+            continue
+        var lb = strfind(t, "{")
+        var head = trim(strcut(t, 0, lb))
+        var body = strcut(t, lb + 1, n - 1)
+        var ind = ""
+        var ii = 0
+        while ii < count_indent(ln)
+            set ind = ind + " "
+            set ii = ii + 1
+        arrappend(out, ind + head)
+        var j = 0
+        var cur = ""
+        var instr = 0
+        while j < len(body)
+            var ch = strcut(body, j, j + 1)
+            if ch == "\""
+                if instr == 0
+                    set instr = 1
+                else
+                    set instr = 0
+                set cur = cur + ch
+                set j = j + 1
+                continue
+            if ch == ";"
+                if instr == 0
+                    var pt = trim(cur)
+                    if pt != ""
+                        arrappend(out, ind + "    " + pt)
+                    set cur = ""
+                    set j = j + 1
+                    continue
+            set cur = cur + ch
+            set j = j + 1
+        var pt2 = trim(cur)
+        if pt2 != ""
+            arrappend(out, ind + "    " + pt2)
+        set i = i + 1
+    return out
+
+// ---------- 主流程 ----------
+def build_c(src)
+    set g_err = ""
+    set g_prefix = ""
+    set g_label = 0
+    set g_globals = {}
+    set g_globals_q = {}
+    set g_funcs = {}
+    set g_mods = {}
+    set g_chunks = []
+    set g_enums = {}
+    set g_fraw = ""
+    set g_cur_class = ""
+    set g_cur_parent = ""
+    set g_bset = {"print": "vprint", "len": "vlen", "str": "vstro", "int": "vtoint", "float": "vtofloat", "type": "vtype", "abs": "vabs", "trim": "vtrim", "strcut": "vstrcut", "strfind": "vstrfind", "strsplit": "vstrsplit", "div": "vdivi", "arrappend": "vapp", "has_key": "vhas", "keys": "vkeys", "fileread": "vfileread", "filewrite": "vfilewrite", "ord": "vord", "args": "vargs", "strlines": "vstrlines", "ffi_open": "vffi_open", "ffi_alloc": "vffi_alloc", "ffi_free": "vffi_free", "ffi_read_str_at": "vffi_read_str_at", "ffi_write_str_at": "vffi_write_str_at", "ffi_read_int_at": "vffi_read_int_at", "ffi_write_int_at": "vffi_write_int_at", "ffi_ptradd": "vffi_ptradd", "chr": "vchr"}
+    var prog = parse_src(src)
+    if g_err != "" { return "" }
+    set g_chunks = []
+    arrappend(g_chunks, ["", prog])
+    var ci = 0
+    while ci < len(g_chunks)
+        var chunk = g_chunks[ci]
+        if not collect_defs(chunk[1], chunk[0])
+            return ""
+        set ci = ci + 1
+
+    var sb = []
+    arrappend(sb, runtime2())
+
+    // 全局变量（含各模块）
+    for k in g_globals_q
+        arrappend(sb, "static V " + cfull(k) + ";")
+    arrappend(sb, "")
+
+    // 函数原型（含各类的方法与构造器）
+    var pi = 0
+    while pi < len(g_chunks)
+        var p0 = g_chunks[pi]
+        set g_prefix = p0[0]
+        emit_protos(sb, p0[1], p0[0])
+        set pi = pi + 1
+
+    // 函数体与类
+    var bi = 0
+    while bi < len(g_chunks)
+        var b0 = g_chunks[bi]
+        set g_prefix = b0[0]
+        emit_bodies(sb, b0[1], b0[0])
+        set bi = bi + 1
+
+    // main：先跑各模块顶层语句，再跑主文件语句
+    arrappend(sb, "int main(int argc, char **argv) {")
+    arrappend(sb, "    g_argc = argc; g_argv = argv;")
+    var mi = 1
+    while mi < len(g_chunks)
+        var mm = g_chunks[mi]
+        set g_prefix = mm[0]
+        var sts = mm[1]
+        var si = 0
+        while si < len(sts)
+            var st1 = sts[si]
+            if st1 != null
+                if st1[0] != "def" and st1[0] != "class"
+                    emit_s(st1, sb, "    ")
+            set si = si + 1
+        set mi = mi + 1
+    set g_prefix = ""
+    var si2 = 0
+    while si2 < len(prog)
+        var st3 = prog[si2]
+        if st3 != null
+            if st3[0] != "def" and st3[0] != "class"
+                emit_s(st3, sb, "    ")
+        set si2 = si2 + 1
+    arrappend(sb, "    return 0;")
+    arrappend(sb, "}")
+
+    var out = ""
+    var oi = 0
+    while oi < len(sb)
+        set out = out + sb[oi] + "\n"
+        set oi = oi + 1
+    return out
+
+def join_args(av)
+    if len(av) < 1 { return "" }
+    return av[0]
+
+def main()
+    var av = args()
+    if len(av) < 1
+        print("用法：imcc.exe 目标.impor [-c] [-o 输出.exe]")
+        return 1
+    var target = av[0]
+    set g_dir = ""
+    var sl = -1
+    var di = 0
+    while di < len(target)
+        var ch = strcut(target, di, di + 1)
+        if ch == "/" or ch == "\\"
+            set sl = di
+        set di = di + 1
+    if sl >= 0
+        set g_dir = strcut(target, 0, sl + 1)
+    var src = fileread(target)
+    var csrc = build_c(src)
+    if g_err != ""
+        print("编译失败: " + g_err)
+        return 1
+    if csrc == ""
+        print("编译失败（空结果）")
+        return 1
+    var onlyc = 0
+    var oname = ""
+    var i = 1
+    while i < len(av)
+        if av[i] == "-c" { set onlyc = 1 }
+        if av[i] == "-o" and i + 1 < len(av) { set oname = av[i + 1] }
+        set i = i + 1
+    var base = target
+    if strfind(base, ".") >= 0
+        var at = len(base) - 1
+        while at > 0
+            if strcut(base, at, at + 1) == "." { break }
+            set at = at - 1
+        set base = strcut(base, 0, at)
+    if onlyc == 1
+        print(csrc)
+        return 0
+    var cfile = base + ".imcc.c"
+    filewrite(cfile, csrc)
+    if g_err != ""
+        print("写文件失败: " + g_err)
+        return 1
+    if oname == ""
+        set oname = base + ".exe"
+    // 原生后端（tcc 32 位）里 system() 会崩，所以这里不自己调 tcc：
+    // 生成 .c 后由 imcc.cmd / imcc.ps1 这层包装器调 tcc 编译，一条命令对外仍是 imcc x.impor。
+    print("OK " + cfile + " " + oname)
+    return 0
+
+main()
+

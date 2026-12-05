@@ -1,0 +1,13 @@
+def f(k)
+    if k == 1
+        return "one"
+    elif k == 2
+        return "two"
+    elif k == 3
+        return "three"
+    else
+        return "other"
+print(f(1))
+print(f(2))
+print(f(3))
+print(f(9))

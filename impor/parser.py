@@ -20,7 +20,7 @@ from .ast_nodes import (
     ListLit, DictLit, IndexGet, IndexSet, Slice, ImportNode, FromImportNode,
     ExportNode, AssertNode, Block, Defer, TryCatch,
     ClassDef, ExceptionDef, Raise, MatchNode, BindingPattern, AdtPattern, Lambda, Await,
-    TypeTest,
+    TypeTest, WithNode, YieldNode,
 )
 from .errors import ImporSyntaxError, hint_for
 from .lexer import TOK_OP, TOK_NUM, TOK_STR, TOK_FSTR, TOK_ID, TOK_KEY, TOK_EOF, TOK_INDENT, TOK_DEDENT, TOK_NEWLINE, TOK_DOC, unescape_impor, UNIMPLEMENTED_KEYWORDS
@@ -912,8 +912,51 @@ class Parser:
             f"{name} 尚未实现（v3.x 计划）；不再静默接受或执行",
             t.line, t.col, self.filename, hint_for("stmt_start"))
 
+    def _body_has_yield(self, body):
+        """6.0：函数体里是否出现 yield（决定这个函数是不是取值序列）。"""
+        stack = list(body or [])
+        seen = set()
+        while stack:
+            node = stack.pop()
+            if node is None or not hasattr(node, "__dict__"):
+                continue
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            if isinstance(node, YieldNode):
+                return True
+            for v in vars(node).values():
+                if isinstance(v, (list, tuple)):
+                    for x in v:
+                        if hasattr(x, "__dict__"):
+                            stack.append(x)
+                elif hasattr(v, "__dict__"):
+                    stack.append(v)
+        return False
+
     def stmt(self):
         t = self.peek()
+
+        # 6.0：with 表达式 as 名字 / 块体
+        if t.type in (TOK_KEY, TOK_ID) and t.value == "with":
+            ln, cl = t.line, t.col
+            self.consume()
+            expr = self.expr()
+            name = None
+            if self.peek().type in (TOK_ID, TOK_KEY) and self.peek().value == "as":
+                self.consume()
+                name = self.expect(TOK_ID).value
+            self._opt_colon()
+            bd = self._parse_block()
+            return WithNode(expr, name, bd, ln, cl)
+
+        # 6.0：yield [表达式]
+        if t.type in (TOK_KEY, TOK_ID) and t.value == "yield":
+            ln, cl = t.line, t.col
+            self.consume()
+            if self.peek().type in (TOK_NEWLINE, TOK_DEDENT, TOK_EOF):
+                return YieldNode(None, ln, cl)
+            return YieldNode(self.expr(), ln, cl)
 
         # v3.8.4 / v3.11：语义诚实——保留关键字未实现时必须在语法阶段拒绝。
         # defer { ... } 已在 v3.7.8 实现（LIFO 作用域退出执行），必须保留；
@@ -1157,6 +1200,7 @@ class Parser:
             node.ret_type = ret_type
             node.type_params = tparams
             node.is_async = True
+            node.has_yield = self._body_has_yield(bd)
             return node
 
         if t.type in (TOK_ID, TOK_KEY) and t.value == "def":
@@ -1171,11 +1215,20 @@ class Parser:
                 self.consume()
                 ret_type = self._skip_type_annotation()
             self._opt_colon()
-            bd = self._parse_block()
+            bodyless = False
+            if self.peek().type == TOK_NEWLINE and self.peek(1).type != TOK_INDENT:
+                # 6.0：无块体的 def 是抽象声明（只有 interface 成员和 abstract 方法能这么写）
+                self.consume()
+                bd = []
+                bodyless = True
+            else:
+                bd = self._parse_block()
             node = Def(name, params, bd, ln, cl)
             node.param_types = ptypes
             node.ret_type = ret_type
             node.type_params = tparams
+            node.is_abstract = bodyless
+            node.has_yield = self._body_has_yield(bd)
             return node
 
         if t.type == TOK_KEY and t.value == "return":
@@ -1291,13 +1344,22 @@ class Parser:
         if t.type in (TOK_ID, TOK_KEY) and t.value in ("static", "readonly"):
             self._unimplemented(t, t.value + "（仅支持变量声明 static x = 1 / readonly x = 1）")
 
-        # v5.3：修饰符与结构别名；v7.3：保留可见性/只读语义
+        # v5.3：修饰符与结构别名；v6.0：可见性 / 抽象 / 密封 / 覆写全部落地
         if t.type in (TOK_ID, TOK_KEY) and t.value in ("public", "private", "protected", "abstract",
                                              "final", "sealed", "override"):
             mod = t.value
+            mln, mcl = t.line, t.col
             self.consume()
+            if self.peek().type in (TOK_NEWLINE, TOK_EOF):
+                raise ImporSyntaxError(
+                    f"{mod} 后面必须跟声明（class / def / 字段）",
+                    mln, mcl, self.filename, hint_for("stmt_start"))
             node = self.stmt()
             if mod in ("public", "private", "protected"):
+                if not isinstance(node, (Def, ClassDef, Assign, AttrSet)):
+                    raise ImporSyntaxError(
+                        f"{mod} 只能修饰类、方法或字段，不能修饰这条语句",
+                        mln, mcl, self.filename, hint_for("stmt_start"))
                 try:
                     node.visibility = mod
                 except Exception:
@@ -1315,10 +1377,26 @@ class Parser:
                 except Exception:
                     pass
             if mod == "abstract":
+                if not isinstance(node, (Def, ClassDef)):
+                    raise ImporSyntaxError(
+                        "abstract 只能修饰类或方法",
+                        mln, mcl, self.filename, hint_for("stmt_start"))
                 try:
                     node.is_abstract = True
                 except Exception:
                     pass
+            if mod == "sealed":
+                if not isinstance(node, ClassDef):
+                    raise ImporSyntaxError(
+                        "sealed 只能修饰类（sealed class 名称）",
+                        mln, mcl, self.filename, hint_for("stmt_start"))
+                node.is_sealed = True
+            if mod == "override":
+                if not isinstance(node, Def):
+                    raise ImporSyntaxError(
+                        "override 只能修饰方法（override def 名称(...)）",
+                        mln, mcl, self.filename, hint_for("stmt_start"))
+                node.is_override = True
             return node
 
         if t.type in (TOK_ID, TOK_KEY) and t.value in ("interface", "record", "namespace"):
@@ -1346,7 +1424,15 @@ class Parser:
                     break
             self._opt_colon()
             bd = self._parse_block()
-            return ClassDef(cn, bn, bd, ln, cl, impls)
+            node = ClassDef(cn, bn, bd, ln, cl, impls)
+            if kind == "interface":
+                node.is_interface = True
+                for st in bd:
+                    if isinstance(st, Def):
+                        st.is_abstract = True
+            else:
+                node.is_namespace = True
+            return node
 
         if t.type == TOK_KEY and t.value == "class":
             ln, cl = t.line, t.col

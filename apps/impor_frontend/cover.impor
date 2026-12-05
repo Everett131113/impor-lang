@@ -1,0 +1,190 @@
+// apps/impor_frontend/cover.impor — 属性 / 样式 / 事件覆盖真机核对（纯 .impor）
+//
+// 跑法（仓库根）：python Impor.py run apps/impor_frontend/cover.impor
+//
+// 核对：innerText / placeholder / href / src / class / 内联自定义样式 /
+// 显示隐藏 / 禁用态 / 元素存在性，以及 input、click 事件载荷回传。
+
+import std.browser as br
+import std.ui as ui
+import std.json as json
+
+var ROOT = "C:\\Users\\41482\\Desktop\\总Impor文件\\ImporWorkAI\\Impor 5.2.0"
+var HOST = ROOT + "\\bindings\\webview2\\impor_webview_host.exe"
+var HDIR = ROOT + "\\bindings\\webview2"
+var PIPE = "impor_cover"
+var SHOT = "C:\\TempShots\\impor_cover.png"
+
+var C =-1
+var PASS = 0
+var FAIL = 0
+var LAST_E = nil
+
+def ok(name, cond, info) {
+    if cond {
+        set PASS = PASS + 1
+        print("[PASS] " + name + "  " + to_str(info))
+    } else {
+        set FAIL = FAIL + 1
+        print("[FAIL] " + name + "  " + to_str(info))
+    }
+    return 0
+}
+
+def start_host() {
+    var par = "--html ..\\..\\apps\\impor_frontend\\cover.html --title Impor-Cover --w 900 --h 640 --pipe " + PIPE + " --shot " + SHOT + " --shot-delay 10000"
+    var rc = ffi_call("C:/Windows/System32/shell32.dll", "ShellExecuteW",[0, "open", HOST, par, HDIR, 1], "int",["int", "str", "str", "str", "str", "int"])
+    print("宿主启动 rc=" + to_str(rc) + "（> 32 表示成功）")
+    return rc
+}
+
+def on_input(e) {
+    set LAST_E = e
+    return 0
+}
+
+def on_click(e) {
+    set LAST_E = e
+    return 0
+}
+
+def drain(routes, rounds) {
+    var j = 0
+    while j < rounds {
+        var d = br.dispatch(C, routes, 600)
+        if d == nil {
+            set j = rounds
+        }
+        set j = j + 1
+    }
+    return 0
+}
+
+def main() {
+    print("=== Impor 属性 / 样式 / 事件覆盖核对 ===")
+    start_host()
+    var tries = 0
+    while tries < 12 {
+        set C = br.connect(PIPE, 2000)
+        if br.valid(C) {
+            set tries = 12
+        } else {
+            print("等宿主管道… 第 " + to_str(tries + 1) + " 次")
+        }
+        set tries = tries + 1
+    }
+    if !br.valid(C) {
+        print("连不上宿主管道")
+        exit(2)
+    }
+    print("管道已连接 = " + to_str(C))
+    sleep(0.6)
+
+    // 1. innerText 写回读
+    ui.inner_text(C, "#cp-title", "标题被 Impor 改写")
+    var t = br.read_inner_text(C, "#cp-title", 1000)
+    ok("innerText 写回读", strfind(t, "标题被 Impor 改写") >= 0, t)
+
+    // 2. placeholder 写回读
+    ui.placeholder(C, "#cp-input", "新占位提示")
+    var ph = br.read_attr(C, "#cp-input", "placeholder", 1000)
+    ok("placeholder 写回读", ph == "新占位提示", ph)
+
+    // 3. href 写回读
+    ui.href(C, "#cp-link", "#cover-a")
+    var h = br.read_href(C, "#cp-link", 1000)
+    ok("href 写回读", h == "#cover-a", h)
+
+    // 4. src 写回读（data URI，getAttribute 原样返回）
+    ui.src(C, "#cp-img", "data:image/gif;base64,QUJD")
+    var s = br.read_src(C, "#cp-img", 1000)
+    ok("src 写回读", strfind(s, "base64,QUJD") >= 0, s)
+
+    // 5. class 写回读
+    ui.add_class(C, "#cp-box", "hl")
+    var class_name = br.read_class(C, "#cp-box", 1000)
+    ok("class 写回读", strfind(class_name, "hl") >= 0, class_name)
+
+    // 6. 内联自定义样式写回读（自定义属性不被浏览器规范化）
+    ui.css(C, "#cp-box", "--badge", "v1")
+    var cs = br.read_style(C, "#cp-box", "--badge", 1000)
+    ok("内联样式写回读", cs == "v1", cs)
+
+    // 7. 隐藏 / 显示
+    ui.hide(C, "#cp-box")
+    var hidden = br.read_style(C, "#cp-box", "display", 1000)
+    ui.show(C, "#cp-box")
+    var shown = br.read_style(C, "#cp-box", "display", 1000)
+    ok("hide 置 none", hidden == "none", hidden)
+    ok("show 清 display", shown == "", "display=[" + shown + "]")
+
+    // 8. 禁用态切换
+    ui.disabled(C, "#cp-input", true)
+    var dis1 = br.read_disabled(C, "#cp-input", 1000)
+    ui.disabled(C, "#cp-input", false)
+    var dis2 = br.read_disabled(C, "#cp-input", 1000)
+    ok("disabled 置 true", dis1 == true, to_str(dis1))
+    ok("disabled 清 false", dis2 == false, to_str(dis2))
+
+    // 9. 元素存在性
+    ok("exists 命中", br.exists(C, "#cp-box", 1000) == true, "#cp-box")
+    ok("exists 未命中", br.exists(C, "#no-such", 1000) == false, "#no-such")
+
+    // 10. input 事件：JS 派发 input，载荷带回输入框当前值
+    var routes = { "#cp-input": on_input, "#cp-btn": on_click }
+    br.on(C, "#cp-input", "input")
+    br.on(C, "#cp-btn", "click")
+    ui.value(C, "#cp-input", "键入的内容")
+    ui.eval_js(C, "var __e=document.querySelector('#cp-input');__e.dispatchEvent(new Event('input',{bubbles:true}));")
+    drain(routes, 8)
+    var got_input = false
+    var input_val = ""
+    if LAST_E != nil {
+        if to_str(json.get(LAST_E, "sel", "")) == "#cp-input" {
+            set got_input = true
+            set input_val = to_str(json.get(LAST_E, "value", ""))
+        }
+    }
+    ok("input 事件回传", got_input and input_val == "键入的内容", "value=" + input_val)
+
+    // 11. click 事件载荷：选择器 / 事件名 / 常用字段齐备
+    set LAST_E = nil
+    br.click(C, "#cp-btn")
+    drain(routes, 8)
+    var got_click = false
+    if LAST_E != nil {
+        if to_str(json.get(LAST_E, "sel", "")) == "#cp-btn" and to_str(json.get(LAST_E, "ev", "")) == "click" {
+            set got_click = true
+        }
+    }
+    var has_fields = false
+    if LAST_E != nil {
+        var keys = LAST_E.keys()
+        var k = 0
+        var want = 0
+        while k < len(keys) {
+            var key = to_str(keys[k])
+            if key == "placeholder" or key == "disabled" or key == "href" or key == "src" or key == "name" {
+                set want = want + 1
+            }
+            set k = k + 1
+        }
+        if want >= 4 {
+            set has_fields = true
+        }
+    }
+    ok("click 事件分发", got_click, "sel/ev 已核对")
+    ok("click 载荷含常用字段", has_fields, "字段数核对")
+
+    ui.append_text(C, "#log", "\n[Impor] 核对完成：PASS " + to_str(PASS) + " / FAIL " + to_str(FAIL))
+    print("")
+    print("== 结果：PASS " + to_str(PASS) + " / FAIL " + to_str(FAIL) + " ==")
+    print("截图：" + SHOT + "（宿主 10 秒后自己截）")
+    sleep(11.0)
+    br.close(C)
+    if FAIL > 0 {
+        exit(1)
+    }
+}
+
+main()

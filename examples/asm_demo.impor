@@ -1,0 +1,54 @@
+// examples/asm_demo.impor — asm 块示例（5.16.0）
+// 写法要点：指令的操作数直接写变量名；栈帧/收尾/标签由编译器负责。
+
+def add3(a, b) {
+    asm {
+        mov rax, a
+        add rax, b
+        set r, rax
+    }
+    return r
+}
+
+def sumto(n) {
+    asm {
+        mov rax, 0
+        mov rcx, 1
+    loop:
+        cmp rcx, n
+        jg done
+        add rax, rcx
+        inc rcx
+        jmp loop
+    done:
+        set s, rax
+    }
+    return s
+}
+
+def memops(k) {
+    asm {
+        mov rax, k
+        mov rbx, 8
+        imul rax, rbx
+        set out, rax
+    }
+    return out
+}
+
+var base = 100
+def globmagic(d) {
+    asm {
+        mov rax, base
+        add rax, d
+        set base, rax
+        set r2, rax
+    }
+    return r2
+}
+
+print(add3(7, 8))
+print(sumto(100))
+print(memops(6))
+print(globmagic(5))
+print(base)

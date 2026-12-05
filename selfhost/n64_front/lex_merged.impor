@@ -1,0 +1,269 @@
+// n64_lexer.impor — 精简词法分析器（T3 自举前端第 1 件）
+// 输入源码字符串，输出 token list，每个 token 编码为 "type~value"：
+//   0=ID  1=KEY  2=NUM  3=STR  4=OP  5=NEWLINE  9=EOF
+// 严格落在 native64 可编译子集内：不用按位运算、不用切片、不依赖 dict miss，
+// 成员判断一律走线性 contains。
+
+// ---------- 全局状态 ----------
+var g_src = ""
+var g_pos = 0
+var g_n = 0
+var g_toks = []
+
+// 关键字表（线性查找，避免 dict miss）
+var g_keywords = ["var", "def", "return", "if", "else", "elif", "while",
+                  "break", "continue", "for", "in", "true", "false",
+                  "and", "or", "not", "print"]
+
+// ---------- 通用线性查找 ----------
+def contains(xs, x) {
+    var i = 0
+    while i < len(xs) {
+        if xs[i] == x { return true }
+        set i = i + 1
+    }
+    return false
+}
+
+// 子串查找（返回首次出现位置，未找到返回 -1）
+def index_from(hay, needle, start) {
+    var hl = len(hay)
+    var nl = len(needle)
+    var i = start
+    while i <= hl - nl {
+        if strcut(hay, i, i + nl) == needle { return i }
+        set i = i + 1
+    }
+    return -1
+}
+
+// ---------- token 访问器 ----------
+def tok_type_at(i) {
+    // 首字符是数字字符，ord-48 得到类型码
+    return ord(strcut(g_toks[i], 0, 1)) - 48
+}
+
+def tok_val_at(i) {
+    var row = g_toks[i]
+    var p = index_from(row, "~", 0)
+    return strcut(row, p + 1, len(row))
+}
+
+// ---------- 字符分类 ----------
+def is_digit(k) {
+    return k >= 48 and k <= 57
+}
+
+def is_alpha(k) {
+    return (k >= 65 and k <= 90) or (k >= 97 and k <= 122)
+}
+
+def is_id_start(k) {
+    return is_alpha(k) or k == 95
+}
+
+def is_id_cont(k) {
+    return is_alpha(k) or is_digit(k) or k == 95
+}
+
+// ---------- 读当前字符 ----------
+def cur_ch() {
+    return strcut(g_src, g_pos, g_pos + 1)
+}
+
+def cur_code() {
+    return ord(cur_ch())
+}
+
+def peek_code() {
+    if g_pos + 1 >= g_n { return -1 }
+    return ord(strcut(g_src, g_pos + 1, g_pos + 2))
+}
+
+def push_token(ty, val) {
+    // 用 chr 把类型码转成单字符再拼接
+    g_toks.append(chr(ty + 48) + "~" + val)
+}
+
+// 合并换行：上一个 token 已是 NEWLINE 则不再重复添加
+def push_newline() {
+    if len(g_toks) == 0 { return 0 }
+    if tok_type_at(len(g_toks) - 1) == 5 { return 0 }
+    push_token(5, "")
+    return 0
+}
+
+// ---------- 标识符 / 关键字 ----------
+def lex_ident() {
+    var start = g_pos
+    while g_pos < g_n and is_id_cont(cur_code()) {
+        set g_pos = g_pos + 1
+    }
+    var word = strcut(g_src, start, g_pos)
+    if contains(g_keywords, word) {
+        push_token(1, word)
+    } else {
+        push_token(0, word)
+    }
+}
+
+// ---------- 数字（十进制整数，预留小数）----------
+def lex_number() {
+    var start = g_pos
+    while g_pos < g_n and is_digit(cur_code()) {
+        set g_pos = g_pos + 1
+    }
+    var is_float = false
+    if g_pos < g_n and cur_code() == 46 {
+        if g_pos + 1 < g_n and is_digit(peek_code()) {
+            set is_float = true
+            set g_pos = g_pos + 1
+            while g_pos < g_n and is_digit(cur_code()) {
+                set g_pos = g_pos + 1
+            }
+        }
+    }
+    push_token(2, strcut(g_src, start, g_pos))
+}
+
+// ---------- 字符串（源码层转义在此还原成真实字符）----------
+def lex_string() {
+    set g_pos = g_pos + 1   // 跳过开引号
+    var out = ""
+    while g_pos < g_n {
+        var k = cur_code()
+        if k == 34 {
+            set g_pos = g_pos + 1   // 闭引号
+            push_token(3, out)
+            return 0
+        }
+        if k == 92 {
+            // 反斜杠转义
+            set g_pos = g_pos + 1
+            if g_pos >= g_n { break }
+            var e = cur_code()
+            if e == 110 { set out = out + chr(10) }
+            if e == 116 { set out = out + chr(9) }
+            if e == 114 { set out = out + chr(13) }
+            if e == 34 { set out = out + chr(34) }
+            if e == 92 { set out = out + chr(92) }
+            if not (e == 110 or e == 116 or e == 114 or
+                    e == 34 or e == 92) {
+                set out = out + cur_ch()
+            }
+            set g_pos = g_pos + 1
+        } else {
+            set out = out + cur_ch()
+            set g_pos = g_pos + 1
+        }
+    }
+    // 未闭合字符串：照常产出已解析部分
+    push_token(3, out)
+}
+
+// ---------- 操作符（先试双字符）----------
+def lex_op() {
+    var k = cur_code()
+    var k2 = peek_code()
+    // 等号类
+    if k == 61 {
+        if k2 == 61 { set g_pos = g_pos + 2; push_token(4, "=="); return 0 }
+        set g_pos = g_pos + 1; push_token(4, "="); return 0
+    }
+    if k == 33 {
+        if k2 == 61 { set g_pos = g_pos + 2; push_token(4, "!="); return 0 }
+        set g_pos = g_pos + 1; push_token(4, "!"); return 0
+    }
+    if k == 60 {
+        if k2 == 61 { set g_pos = g_pos + 2; push_token(4, "<="); return 0 }
+        set g_pos = g_pos + 1; push_token(4, "<"); return 0
+    }
+    if k == 62 {
+        if k2 == 61 { set g_pos = g_pos + 2; push_token(4, ">="); return 0 }
+        set g_pos = g_pos + 1; push_token(4, ">"); return 0
+    }
+    if k == 38 {
+        if k2 == 38 { set g_pos = g_pos + 2; push_token(4, "&&"); return 0 }
+        set g_pos = g_pos + 1; push_token(4, "&"); return 0
+    }
+    if k == 124 {
+        if k2 == 124 { set g_pos = g_pos + 2; push_token(4, "||"); return 0 }
+        set g_pos = g_pos + 1; push_token(4, "|"); return 0
+    }
+    // 复合赋值
+    if (k == 43 or k == 45 or k == 42 or k == 47 or k == 37) and k2 == 61 {
+        var two = cur_ch() + "="
+        set g_pos = g_pos + 2
+        push_token(4, two)
+        return 0
+    }
+    // 单字符操作符
+    set g_pos = g_pos + 1
+    push_token(4, cur_ch_old(k))
+    return 0
+}
+
+// 码点转单字符（语义同 chr，单独命名便于阅读）
+def cur_ch_old(k) {
+    return chr(k)
+}
+
+// ---------- 主入口 ----------
+def lex(src) {
+    set g_src = src
+    set g_pos = 0
+    set g_n = len(src)
+    set g_toks = []
+    while g_pos < g_n {
+        var k = cur_code()
+        if k == 32 or k == 9 or k == 13 {
+            set g_pos = g_pos + 1
+        } else if k == 10 {
+            push_newline()
+            set g_pos = g_pos + 1
+        } else if k == 47 and peek_code() == 47 {
+            // 行注释：跳到行尾，不消费换行
+            while g_pos < g_n and cur_code() != 10 {
+                set g_pos = g_pos + 1
+            }
+        } else if k == 34 {
+            lex_string()
+        } else if is_digit(k) {
+            lex_number()
+        } else if is_id_start(k) {
+            lex_ident()
+        } else {
+            lex_op()
+        }
+    }
+    // 结尾若残留 NEWLINE 先去掉，再放 EOF
+    if len(g_toks) > 0 and tok_type_at(len(g_toks) - 1) == 5 {
+        set g_toks = remove_last(g_toks)
+    }
+    push_token(9, "")
+    return g_toks
+}
+
+// 去掉最后一个元素（子集无 pop，用重建）
+def remove_last(xs) {
+    var out = []
+    var i = 0
+    while i < len(xs) - 1 {
+        out.append(xs[i])
+        set i = i + 1
+    }
+    return out
+}
+
+var cases = ["var x = 42", "if x >= 3 && y != 0 { print(x) }", "var s = \"a\\nb~c\"", "def add(a, b) { return a + b }", "while i <= 10 { set i = i + 1 }", "var lst = [1, 2, 3]", "var d = {\"k\": 5}", "x += 5"]
+var ci = 0
+while ci < len(cases) {
+  print("CASE " + to_str(ci) + ": " + cases[ci])
+  var toks = lex(cases[ci])
+  var ti = 0
+  while ti < len(toks) {
+    print("  [" + to_str(ti) + "] " + toks[ti])
+    set ti = ti + 1
+  }
+  set ci = ci + 1
+}

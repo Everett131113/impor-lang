@@ -1,0 +1,4 @@
+gen2 loaded at 0x140000000 entry rva 0x1de85
+0
+C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\selfhost\n64_recover\gen2_veh2.py:129: RuntimeWarning: memory leak in callback function.
+  rc = ctypes.cast(base + entry, ctypes.CFUNCTYPE(ctypes.c_int64))()

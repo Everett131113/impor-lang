@@ -1,0 +1,86 @@
+// tools/native/ipm.impor — Impor 原生包管理器（命令行）
+// 用法：
+//   ipm init <name>                                在当前目录生成 impor.pkg
+//   ipm add <alias> <path>                         追加一条依赖
+//   ipm list                                       打印清单
+//   ipm build <n64c.exe> <entry.impor> <out.exe>   调用编译器构建
+//
+// 清单 impor.pkg 逐行 key=value：
+//   name=app
+//   version=0.1.0
+//   dep=lib|../lib/lib.impor
+//
+// 依赖解析交给编译器的 import（文本包含）完成，本工具只负责清单与构建调度。
+
+import "_text.impor"
+
+var PKG = "impor.pkg"
+
+def cmd_init(name) {
+    filewrite(PKG, "name=" + name + "\nversion=0.1.0\n")
+    print("created " + PKG + " for " + name)
+    return 0
+}
+
+def cmd_add(alias, path) {
+    if not fileexists(PKG) {
+        print("error: impor.pkg not found, run: ipm init <name>")
+        exit(5)
+    }
+    var old = fileread(PKG)
+    filewrite(PKG, old + "dep=" + alias + "|" + path + "\n")
+    print("added dep " + alias + " -> " + path)
+    return 0
+}
+
+def cmd_list() {
+    if not fileexists(PKG) {
+        print("error: impor.pkg not found")
+        exit(5)
+    }
+    var lines = split_lines(fileread(PKG))
+    var i = 0
+    while i < len(lines) {
+        var ln = trim(lines[i])
+        if len(ln) > 0 {
+            print("  " + ln)
+        }
+        set i = i + 1
+    }
+    return 0
+}
+
+def cmd_build(cc, entry, out) {
+    if not fileexists(cc) {
+        print("error: compiler not found: " + cc)
+        exit(5)
+    }
+    if not fileexists(entry) {
+        print("error: entry not found: " + entry)
+        exit(5)
+    }
+    var cmd = "\"" + cc + "\" \"" + entry + "\" \"" + out + "\""
+    var rc = runwait(cmd)
+    if rc == 0 and fileexists(out) {
+        print("built " + out)
+        return 0
+    }
+    print("build failed rc=" + to_str(rc))
+    exit(4)
+}
+
+def main_cli() {
+    var a = args()
+    if len(a) < 1 {
+        print("usage: ipm init <name> | add <alias> <path> | list | build <cc> <entry> <out>")
+        return 0
+    }
+    var sub = a[0]
+    if sub == "init" { return cmd_init(a[1]) }
+    if sub == "add" { return cmd_add(a[1], a[2]) }
+    if sub == "list" { return cmd_list() }
+    if sub == "build" { return cmd_build(a[1], a[2], a[3]) }    print("unknown command: " + sub)
+    exit(2)
+}
+
+main_cli()

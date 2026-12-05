@@ -1,0 +1,82 @@
+// tools/native/_text.impor — 文本工具（各命令行工具共用，通过 import 文本包含）
+// 仅使用 native64 可编译子集：不用切片、不用按位运算、成员判断走线性查找。
+
+def contains_str(xs, x) {
+    var i = 0
+    while i < len(xs) {
+        if str_eq(xs[i], x) { return true }
+        set i = i + 1
+    }
+    return false
+}
+
+def index_of(hay, needle) {
+    var hl = len(hay)
+    var nl = len(needle)
+    if nl == 0 { return 0 }
+    if nl > hl { return -1 }
+    var i = 0
+    while i <= hl - nl {
+        if strcut(hay, i, i + nl) == needle { return i }
+        set i = i + 1
+    }
+    return -1
+}
+
+def trim(s) {
+    var a = 0
+    var b = len(s)
+    while a < b {
+        var c = ord(strcut(s, a, a + 1))
+        if c == 32 or c == 9 or c == 13 {
+            set a = a + 1
+        } else {
+            break
+        }
+    }
+    while b > a {
+        var c2 = ord(strcut(s, b - 1, b))
+        if c2 == 32 or c2 == 9 or c2 == 13 {
+            set b = b - 1
+        } else {
+            break
+        }
+    }
+    return strcut(s, a, b)
+}
+
+def split_lines(s) {
+    var out = []
+    var start = 0
+    var i = 0
+    while i < len(s) {
+        if ord(strcut(s, i, i + 1)) == 10 {
+            out.append(strcut(s, start, i))
+            set start = i + 1
+        }
+        set i = i + 1
+    }
+    if start < len(s) {
+        out.append(strcut(s, start, len(s)))
+    }
+    return out
+}
+
+def join_lines(lines) {
+    var out = ""
+    var i = 0
+    while i < len(lines) {
+        if i > 0 { set out = out + "\n" }
+        set out = out + lines[i]
+        set i = i + 1
+    }
+    return out
+}
+
+def pad_left(n, width) {
+    var s = to_str(n)
+    while len(s) < width {
+        set s = " " + s
+    }
+    return s
+}

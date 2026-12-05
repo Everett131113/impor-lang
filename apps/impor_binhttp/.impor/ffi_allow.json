@@ -1,0 +1,1 @@
+{"allow":["kernel32.dll","ws2_32.dll","wsock32.dll","msvcrt.dll","impor_bind_socket.dll","impor_bind_ipc.dll"]}

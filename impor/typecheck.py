@@ -145,6 +145,7 @@ class TypeChecker:
             return self.issues
         self._src_lines = body.split("\n")
         self._collect(tree)
+        self._check_contracts(tree)
         env = {}
         if self.index:
             pre = {}
@@ -196,6 +197,100 @@ class TypeChecker:
                 else:
                     bound[tp] = lt
 
+    def _chain(self, name, seen=None):
+        """继承链（含自身），用于方法查找。"""
+        seen = seen if seen is not None else set()
+        out = []
+        cur = name
+        while cur and cur not in seen:
+            seen.add(cur)
+            info = self._classes.get(cur)
+            if not info:
+                break
+            out.append(cur)
+            cur = info.get("base", "")
+        return out
+
+    def _chain_has_method(self, name, meth):
+        for c in self._chain(name):
+            if meth in self._classes.get(c, {}).get("methods", {}):
+                return True
+        return False
+
+    def _check_contracts(self, tree):
+        """6.0 契约层：interface / implements / abstract / override / sealed。
+
+        全部是静态检查（与 private/protected 同一层），不改运行时语义：
+        类照样是字典，方法照样是函数，只是"写得不对"在建/构建前就被拦下来。
+        """
+        for name, info in self._classes.items():
+            line = info.get("lineno") or 1
+            base = info.get("base", "")
+
+            if info.get("is_interface"):
+                if info.get("fields"):
+                    self.issues.append(TypeIssue(
+                        line, 1, "interface-field",
+                        "interface %s 不能有字段（%s）；接口只声明方法签名"
+                        % (name, ", ".join(sorted(info["fields"])))))
+                for m in info["methods"]:
+                    if m not in info.get("abstract_methods", set()):
+                        self.issues.append(TypeIssue(
+                            line, 1, "interface-body",
+                            "interface %s 的 %s 不能带实现；接口成员只写签名（def %s()）"
+                            % (name, m, m)))
+
+            abstract = info.get("abstract_methods") or set()
+            if abstract and not info.get("is_abstract") and not info.get("is_interface"):
+                self.issues.append(TypeIssue(
+                    line, 1, "class-not-abstract",
+                    "%s 有抽象成员（%s），类本身要写成 abstract class %s"
+                    % (name, ", ".join(sorted(abstract)), name)))
+
+            if info.get("is_sealed"):
+                for other, oi in self._classes.items():
+                    if oi.get("base") == name:
+                        self.issues.append(TypeIssue(
+                            oi.get("lineno") or 1, 1, "sealed-extended",
+                            "%s 是 sealed 类，不能再被 %s 继承" % (name, other)))
+
+            for meth, mline, mcol in info.get("overrides") or []:
+                if not base or not self._chain_has_method(base, meth):
+                    self.issues.append(TypeIssue(
+                        mline, mcol, "override-missing",
+                        "%s.%s 标了 override，但基类里没有同名方法（写错名字就是这里报）"
+                        % (name, meth)))
+
+            for iface in info.get("interfaces") or []:
+                ii = self._classes.get(iface)
+                if not ii or not ii.get("is_interface"):
+                    self.issues.append(TypeIssue(
+                        line, 1, "implements-unknown",
+                        "%s implements %s，但 %s 不是本文件里声明过的 interface"
+                        % (name, iface, iface)))
+                    continue
+                missing = [m for m in ii["methods"] if not self._chain_has_method(name, m)]
+                if missing and not info.get("is_abstract"):
+                    self.issues.append(TypeIssue(
+                        line, 1, "implements-incomplete",
+                        "%s 声明 implements %s，但没有实现：%s"
+                        % (name, iface, ", ".join(sorted(missing)))))
+
+        for node in _iter_nodes(tree):
+            if not isinstance(node, NewInstance):
+                continue
+            i = self._classes.get(node.cls_name)
+            if not i:
+                continue
+            if i.get("is_interface"):
+                self.issues.append(TypeIssue(
+                    node.lineno, node.col or 1, "new-interface",
+                    "%s 是 interface，不能 new；new 一个实现它的类" % node.cls_name))
+            elif i.get("is_abstract"):
+                self.issues.append(TypeIssue(
+                    node.lineno, node.col or 1, "new-abstract",
+                    "%s 是抽象类，不能 new；new 它的具体子类" % node.cls_name))
+
     def _collect(self, node):
         """收集本文件函数签名与 enum 成员（跨文件仍交给 ProjectIndex）。"""
         if isinstance(node, (list, tuple)):
@@ -226,6 +321,20 @@ class TypeChecker:
             info = self._classes.setdefault(node.cls_name, {
                 "private": set(), "protected": set(), "base": normalize_type(node.base_name),
                 "fields": {}, "methods": {}})
+            # 6.0 契约层：接口 / 抽象 / 密封 / 覆写信息一并收集
+            info["interfaces"] = list(getattr(node, "interfaces", []) or [])
+            info["is_interface"] = bool(getattr(node, "is_interface", False))
+            info["is_abstract"] = bool(getattr(node, "is_abstract", False))
+            info["is_sealed"] = bool(getattr(node, "is_sealed", False))
+            info.setdefault("abstract_methods", set())
+            info.setdefault("overrides", [])
+            info["lineno"] = node.lineno
+            for st in node.body:
+                if isinstance(st, Def):
+                    if getattr(st, "is_abstract", False):
+                        info["abstract_methods"].add(st.name)
+                    if getattr(st, "is_override", False):
+                        info["overrides"].append((st.name, st.lineno, st.col or 1))
             for st in node.body:
                 if isinstance(st, Def):
                     vis = getattr(st, "visibility", "")

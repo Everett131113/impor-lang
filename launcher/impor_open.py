@@ -71,6 +71,16 @@ def main():
     except OSError:
         pass
 
+    # 5.16.1：走快速启动（先亮窗口，再加载编辑器内核）。
+    # 注意用同目录的 impor_shell（不 import impor 包），否则光包初始化就要 0.7s。
+    # 老路径用 IMPOR_SLOW_BOOT=1 保留，排查启动问题时可以对照。
+    try:
+        import impor_shell
+        return impor_shell.main(files)
+    except Exception as exc:
+        print("Impor 启动提示：快速启动不可用（%s），改用普通启动。" % (exc,),
+              file=sys.stderr)
+
     if files:
         try:
             _patch_open_on_start(files)

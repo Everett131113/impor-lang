@@ -1,0 +1,50 @@
+enum Color
+    RED
+    GREEN
+    BLUE
+
+enum Size
+    S = 1
+    M = 3
+    L = 5
+
+exception MyErr
+exception XErr
+
+def sum5(a, b, c, d, e)
+    return a + b + c + d + e
+
+def boom(n)
+    if n > 0
+        raise MyErr("too big")
+    return n
+
+def mker()
+    def add4(a, b, c, d)
+        return a + b + c + d
+    return add4
+
+try
+    print(boom(1))
+catch MyErr e
+    print("outer caught: " + e.msg)
+finally
+    print("outer finally")
+
+try
+    try
+        raise XErr("boom")
+    catch MyErr e
+        print("never")
+    finally
+        print("inner-unmatched finally")
+catch XErr x
+    print("x caught: " + x.msg)
+
+print(sum5(1, 2, 3, 4, 5))
+print(Color.RED)
+print(Color.BLUE)
+print(Size.M)
+print(type(Color.RED))
+var f4 = mker()
+print(f4(1, 2, 3, 4))

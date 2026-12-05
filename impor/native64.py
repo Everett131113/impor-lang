@@ -32,7 +32,7 @@ NATIVE_BUILTINS = frozenset(
     {"len", "int", "str", "ord", "chr", "div", "range", "cstr_to_str",
      # 5.10.0：自举工具链系统内建（文件/进程/参数）
      "exit", "args", "to_num", "to_str", "strcut", "exedir", "fileexists",
-     "filemv", "fileread", "filewrite", "filewritebytes", "system"})
+     "filemv", "fileread", "filewrite", "filewritebytes", "system", "str_eq"})
 
 # 诊断导出（infer_types 内部描述，仅供调试脚本读取）
 _INFER_DBG = {}
@@ -543,11 +543,11 @@ def infer_types(module, ffi_ret=None):
                         new = (a[0], _builtin_ret_type(callee))
                         if callee == "range":
                             # range 返回整数列表，登记其元素类型为 int
-                            if merge_desc(a[0], T_INT, T_UNKNOWN):
+                            if merge_desc(fn.name, a[0], T_INT, T_UNKNOWN):
                                 changed = True
                         elif callee == "args":
                             # 命令行参数列表，元素均为字符串
-                            if merge_desc(a[0], T_STR, T_UNKNOWN):
+                            if merge_desc(fn.name, a[0], T_STR, T_UNKNOWN):
                                 changed = True
                     else:
                         new = (a[0], ret.get(callee, T_UNKNOWN))
@@ -2015,6 +2015,13 @@ class NativeEmitter:
             # 完整解析（自动 strip、符号、小数、指数），失败/溢出统一归零，返回整数。
             self._load_operand(aa[2], T_RCX, fn.name)
             a.call("__rt_int_str")
+            self._store_to(dst, T_RAX, fn.name)
+            return
+        if callee == "str_eq":
+            # str_eq(a, b)：RCX=a RDX=b，逐字节比较，RAX=0/1
+            self._load_operand(aa[2], T_RCX, fn.name)
+            self._load_operand(aa[3], T_RDX, fn.name)
+            a.call("__rt_str_eq")
             self._store_to(dst, T_RAX, fn.name)
             return
         if callee == "strcut":

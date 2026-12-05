@@ -1,0 +1,4 @@
+print("before")
+var rc = system("cmd /c echo hi_from_system")
+print("rc=" + str(rc))
+print("after")

@@ -1,0 +1,1 @@
+{"allow":["kernel32.dll","user32.dll","gdi32.dll","comdlg32.dll","shell32.dll","msvcrt.dll","ucrtbase.dll","winmm.dll","advapi32.dll","ole32.dll","shlwapi.dll"]}

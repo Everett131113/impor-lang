@@ -26,6 +26,7 @@ import threading
 import time
 import tkinter as tk
 from . import editor_pane, editor_dialogs, editor_groups, editor_panels, editor_runtime
+from . import editor_widgets
 from . import ai_assist, largefile
 from . import i18n
 from .editor_pane import EditorPane
@@ -625,48 +626,91 @@ class App(EditorGroupsMixin, PanelsMixin, RuntimeMixin):
         self._apply_workspace_trust()
         self._apply_workspace_title()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
-        self.root.after(60, lambda: enable_dwm(self.root))
+        if not getattr(self.root, "_impor_splash", False):
+            # 5.17.0：外壳建好就先亮窗口，剩下的内容边显示边补（不阻塞首帧）
+            self._reveal_shell()
+        self.root.after(30, lambda: enable_dwm(self.root))
         if self._progressive:
-            # 先把外壳交给 Tk 事件循环；等 splash 淡出、首帧真正绘制后，
-            # 再补齐底部面板/会话恢复/插件，避免 600ms 级的同步建控件挡住首帧。
-            self.root.after(420, self._finish_startup)
+            # 先把外壳交给 Tk 事件循环；首帧画完再分段补齐底部面板/会话恢复/插件，
+            # 避免 1.2s 级的同步建控件挡住首帧（原来固定等 420ms，纯属白等）。
+            self.root.after(16, self._finish_startup)
         else:
             self._finish_startup()
+
+    def _reveal_shell(self):
+        """把已经建好的外壳立刻显示出来（过场关闭时的快速路径）。
+
+        原路径要等 App + _finish_startup 全部建完才 deiconify，首帧会把整棵控件树
+        一次性刷出来（实测 2.7s，期间窗口根本不存在）。这里只刷已建好的部分，
+        其余交给 mainloop 分批绘制。
+        """
+        root = self.root
+        try:
+            root.deiconify()
+            root.update_idletasks()
+            enable_dwm(root)
+            root.lift()
+            root.focus_force()
+        except Exception:
+            note_swallowed("reveal shell")
+        root._impor_revealed = True
 
     def _finish_startup(self):
         if self._startup_done:
             return
         self._startup_done = True
-        self._ensure_bottom()
-        self._restore_session()
-        self._poll_queue()
-        self._tick_memory()
-        self._after_safe(30000, self._autosave_tick)
-        self._after_safe(3000, self._recovery_tick)
-        self._file_mtimes = {}
-        self._external_warned = set()
-        self.root.after(1200, self._watch_files)
-        try:
-            if self.plugins and self.workspace_trusted:
-                self.plugins.load()
-                self._refresh_plugin_ui()
-            elif self.plugins:
-                self.toast("受限模式：项目插件未加载，信任工作区后启用", "warn")
-        except Exception as exc:
-            self.toast("插件加载失败：" + str(exc)[:100])
-        if str(self.cfg.get("auto_update", "1")) != "0":
-            self.root.after(7000, self._auto_update_check)
-        if getattr(self, "screen_reader", False):
-            self.root.after(900, self.open_uia_bridge)
-        try:
-            self.keymap = Keymap(self)
-            self.keymap.install()
-            if self.keymap.errors:
-                self.root.after(1500, lambda: self.toast(
-                    "键位配置：" + self.keymap.errors[0], "warn"))
-        except Exception as exc:
-            self.keymap = None
-            self.toast("键位配置加载失败：" + str(exc)[:100], "warn")
+        self._startup_stage = 0
+        # 5.17.0：收尾拆成 4 段，段与段之间回一次事件循环。
+        # 原来一口气做 1.2s，窗口虽已显示但点不动，体感比现在还慢。
+        if self._progressive:
+            self.root.after(1, self._startup_step)
+        else:
+            while self._startup_step():
+                pass
+
+    def _startup_step(self):
+        """执行一段启动收尾；返回 False 表示全部做完。"""
+        stage = getattr(self, "_startup_stage", 0)
+        self._startup_stage = stage + 1
+        if stage == 0:
+            self._ensure_bottom()
+        elif stage == 1:
+            self._restore_session()
+        elif stage == 2:
+            self._poll_queue()
+            self._tick_memory()
+            self._after_safe(30000, self._autosave_tick)
+            self._after_safe(3000, self._recovery_tick)
+            self._file_mtimes = {}
+            self._external_warned = set()
+            self.root.after(1200, self._watch_files)
+        elif stage == 3:
+            try:
+                if self.plugins and self.workspace_trusted:
+                    self.plugins.load()
+                    self._refresh_plugin_ui()
+                elif self.plugins:
+                    self.toast("受限模式：项目插件未加载，信任工作区后启用", "warn")
+            except Exception as exc:
+                self.toast("插件加载失败：" + str(exc)[:100])
+            if str(self.cfg.get("auto_update", "1")) != "0":
+                self.root.after(7000, self._auto_update_check)
+            if getattr(self, "screen_reader", False):
+                self.root.after(900, self.open_uia_bridge)
+            try:
+                self.keymap = Keymap(self)
+                self.keymap.install()
+                if self.keymap.errors:
+                    self.root.after(1500, lambda: self.toast(
+                        "键位配置：" + self.keymap.errors[0], "warn"))
+            except Exception as exc:
+                self.keymap = None
+                self.toast("键位配置加载失败：" + str(exc)[:100], "warn")
+        else:
+            return False
+        if self._progressive:
+            self.root.after(1, self._startup_step)
+        return True
 
     def _refresh_plugin_ui(self):
         if not self.plugins:
@@ -6701,7 +6745,11 @@ def _reveal_root(root):
     root.after(400, lambda: enable_dwm(root))
 
 
-_split_modules = (editor_pane, editor_dialogs, editor_groups, editor_panels, editor_runtime)
+_split_modules = (editor_pane, editor_dialogs, editor_groups, editor_panels, editor_runtime,
+                  editor_widgets)
+# 5.17.0：editor_widgets 一起注入。Minimap.redraw_map 里用到了 FLOW_WORDS，
+# 之前没注入，每次 <Configure> 都抛 NameError → 每个窗口事件写一次 crash.log（约 120ms/次），
+# 启动时窗口映射会连发好几个 Configure，白白拖慢首帧。
 _split_ns = {k: v for k, v in globals().items() if k != "__builtins__"}
 for _m in _split_modules:
     _m.__dict__.update(_split_ns)
@@ -6884,7 +6932,13 @@ def _editor_crash_drill(app, root, marker):
     root.after(90000, root.destroy)
 
 
-def main():
+def main(root=None):
+    """图形编辑器入口。
+
+    root 由 fastboot 预先建好并显示时，直接接管它（省掉 1.3s 的空白等待）；
+    不传就自己建，行为与旧版一致。
+    """
+    pre_made = root is not None
     enable_dpi_awareness()
     # 4.7.3：非 Tk 回调（后台线程 / 主线程兜底）的崩溃也进 crash.log
     try:
@@ -6892,11 +6946,12 @@ def main():
         install_crash_hooks()
     except Exception:
         pass
-    try:
-        root = tk.Tk()
-    except Exception as e:
-        print(f"错误：无法创建窗口（{e}）。请安装 tkinter：conda install tk")
-        return 1
+    if not pre_made:
+        try:
+            root = tk.Tk()
+        except Exception as e:
+            print(f"错误：无法创建窗口（{e}）。请安装 tkinter：conda install tk")
+            return 1
     # 4.1：Tk 回调里的异常不再只打一行 traceback 就消失——写 crash.log，留现场。
     from .stability import write_crash_log
 
@@ -6930,13 +6985,16 @@ def main():
         root.after(900, lambda: result.__setitem__("code", _editor_smoke(app, root)))
         root.mainloop()
         return int(result["code"] or 0)
-    # v3.6：先玩过场再进主界面（IMPOR_NO_SPLASH=1 可跳过）
-    root.withdraw()
+    # v3.6：先玩过场再进主界面；5.17.0 起过场默认关闭（IMPOR_SPLASH=1 可开）
+    if not pre_made:
+        root.withdraw()
     from .splash import show_splash
-    splash = show_splash(root)
-    App(root)
+    splash = None if pre_made else show_splash(root)   # 内部按开关决定：关时立即返回 None
+    root._impor_splash = splash is not None
+    App(root)                            # 无过场时，App 自己会在建好外壳后立刻显示窗口
     if splash is None:
-        _reveal_root(root)
+        if not getattr(root, "_impor_revealed", False):
+            _reveal_root(root)
     else:
         splash.set_on_done(lambda: _reveal_root(root))
         splash.start_animation()

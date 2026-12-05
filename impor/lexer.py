@@ -99,9 +99,16 @@ UNIMPLEMENTED_SOFT_KEYWORDS = frozenset({"async", "await", "defer"})
 # 但编辑器必须把它染成关键字色，否则用户看不出这是语法。
 HIGHLIGHT_KEYWORDS = frozenset(KEYWORDS | IMPLEMENTED_SOFT_KEYWORDS)
 # 预留但无运行时语义的保留字：出现即拒绝，避免“写了像支持”的静默接受。
+# 6.0：interface / implements / abstract / override / sealed 已落地（契约层）；
+#      6.0.1：namespace / with / yield 也已落地；仅 final 仍属预留。
 UNIMPLEMENTED_RESERVED_KEYWORDS = frozenset({
-    "interface", "namespace", "abstract", "override", "implements", "sealed",
-    "final", "yield", "with",
+    "final",
+})
+# 6.0：已实现语义的保留字（供高亮/文档/ability matrix 使用）
+IMPLEMENTED_RESERVED_KEYWORDS = frozenset({
+    "interface", "implements", "abstract", "override", "sealed",
+    "public", "private", "protected",
+    "namespace", "with", "yield",
 })
 UNIMPLEMENTED_KEYWORDS = UNIMPLEMENTED_SOFT_KEYWORDS | UNIMPLEMENTED_RESERVED_KEYWORDS
 from .builtin_manifest import ALL_BUILTINS
@@ -299,6 +306,18 @@ def _scan_line(tokens, s, line_no):
                 buf.append(s[i]); i += 1
             word = "".join(buf)
             src_word = word
+            # v5.16.0：asm 汇编块只有 native64 后端（n64c）实现。
+            # 这里先于“历史写法”判定，避免把块内标签 loop: 误报成“loop 已删除”。
+            if word == "asm":
+                k = i
+                while k < n and s[k] in " \t":
+                    k += 1
+                if k < n and s[k] == "{":
+                    raise ImporSyntaxError(
+                        "asm 汇编块只由 native64 后端（n64c）编译，解释器与 C 后端不实现",
+                        line_no, col0,
+                        hint="用 n64c 编译：n64c 源.impor 产物.exe",
+                    )
             if word in REMOVED_KEYWORDS:
                 fixed = {
                     "func": "def", "loop": "while true", "local": "var",

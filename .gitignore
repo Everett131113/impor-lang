@@ -92,6 +92,3 @@ Impor(I++) 3.6.*/
 !examples/ffi/.impor/ffi_allow.json
 
 examples/quickstart/sample.copy.txt
-
-# 压测运行采样与日志（产物，不入库）
-apps/impor_bench/_bench/

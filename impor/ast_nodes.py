@@ -455,3 +455,22 @@ class MatchNode(AST):
         self.enum_members = []
         self.lineno = lineno
         self.col = col
+
+class WithNode(AST):
+    """with 表达式 as 名字：块体执行完毕后保证收尾（__exit__ 或 close）。"""
+    def __init__(self, expr, name, body, lineno=0, col=0):
+        super().__init__()
+        self.expr = expr
+        self.name = name
+        self.body = body
+        self.lineno = lineno
+        self.col = col
+
+
+class YieldNode(AST):
+    """yield 值：把值交出去。6.0 实现为即时收集（不是惰性流）。"""
+    def __init__(self, expr, lineno=0, col=0):
+        super().__init__()
+        self.expr = expr
+        self.lineno = lineno
+        self.col = col

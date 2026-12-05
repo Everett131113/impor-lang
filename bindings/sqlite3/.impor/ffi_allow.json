@@ -1,0 +1,5 @@
+{
+  "allow": [
+    "impor_bind_sqlite3.dll"
+  ]
+}

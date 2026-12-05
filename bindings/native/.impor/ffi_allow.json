@@ -1,0 +1,1 @@
+{"allow":["impor_native.dll","impor_bind_webview2.dll","kernel32.dll","user32.dll","gdi32.dll","comdlg32.dll","shell32.dll"]}

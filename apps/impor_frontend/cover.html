@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Impor 属性样式事件覆盖</title>
+<style>
+  body { margin: 0; background: #0f1420; color: #e8eefc; font-family: "Segoe UI", sans-serif; padding: 28px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: #93a3c0; font-size: 12px; margin-bottom: 18px; }
+  .card { background: #151d2e; border: 1px solid #24324a; border-radius: 12px; padding: 16px; max-width: 720px; }
+  .row { display: flex; align-items: center; gap: 10px; margin: 8px 0; font-size: 13px; }
+  input { flex: 1; background: #0f172a; border: 1px solid #2f405c; border-radius: 8px; padding: 9px 12px; color: #e8eefc; font-size: 13px; }
+  button { background: #2563eb; color: #fff; border: 0; border-radius: 8px; padding: 9px 16px; font-size: 13px; cursor: pointer; }
+  #cp-box { background: #1b2537; border: 1px solid #24324a; border-radius: 8px; padding: 10px 12px; }
+  #log { margin-top: 14px; font-family: Consolas, monospace; font-size: 12px; color: #94a3b8; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+  <h1 id="cp-title">属性 / 样式 / 事件覆盖核对页</h1>
+  <div class="sub">常用属性、内联样式、表单态与事件载荷都由 .impor 写回、再从 DOM 读回比对</div>
+  <div class="card">
+    <div class="row">
+      <input id="cp-input" type="text" placeholder="原始占位">
+      <button id="cp-btn">点我回传事件</button>
+    </div>
+    <div class="row"><a id="cp-link" href="#origin">原始链接</a></div>
+    <div class="row"><img id="cp-img" alt="像素图" src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></div>
+    <div id="cp-box">样式与类名核对块</div>
+    <div id="log">[页面] 等待 Impor 第一条指令…</div>
+  </div>
+</body>
+</html>

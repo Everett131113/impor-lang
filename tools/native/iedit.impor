@@ -1,0 +1,129 @@
+// tools/native/iedit.impor — Impor 原生编辑器（命令行批处理版）
+// 用法：
+//   iedit <file> show                     带行号显示
+//   iedit <file> append <text>            末尾追加一行
+//   iedit <file> insert <n> <text>        在第 n 行前插入（n 从 1 起）
+//   iedit <file> set <n> <text>           替换第 n 行
+//   iedit <file> del <n>                  删除第 n 行
+//   iedit <file> find <text>              打印包含该串的行号
+//
+// 所有写操作直接落盘，行号越界时报错并退出 2。
+
+import "_text.impor"
+
+def load_lines(path) {
+    if not fileexists(path) {
+        print("error: file not found: " + path)
+        exit(5)
+    }
+    return split_lines(fileread(path))
+}
+
+def save_lines(path, lines) {
+    filewrite(path, join_lines(lines) + "\n")
+    return 0
+}
+
+def need_index(lines, n) {
+    if n < 1 or n > len(lines) {
+        print("error: line " + to_str(n) + " out of range 1.." + to_str(len(lines)))
+        exit(2)
+    }
+    return 0
+}
+
+def op_show(path) {
+    var lines = load_lines(path)
+    var i = 0
+    while i < len(lines) {
+        print(pad_left(i + 1, 4) + "  " + lines[i])
+        set i = i + 1
+    }
+    print("(" + to_str(len(lines)) + " lines)")
+    return 0
+}
+
+def op_append(path, text) {
+    var lines = load_lines(path)
+    lines.append(text)
+    save_lines(path, lines)
+    print("appended line " + to_str(len(lines)))
+    return 0
+}
+
+def op_insert(path, n, text) {
+    var lines = load_lines(path)
+    if n < 1 or n > len(lines) + 1 {
+        print("error: line " + to_str(n) + " out of range 1.." + to_str(len(lines) + 1))
+        exit(2)
+    }
+    var out = []
+    var i = 0
+    while i < len(lines) {
+        if i == n - 1 { out.append(text) }
+        out.append(lines[i])
+        set i = i + 1
+    }
+    if n == len(lines) + 1 { out.append(text) }
+    save_lines(path, out)
+    print("inserted at line " + to_str(n))
+    return 0
+}
+
+def op_set(path, n, text) {
+    var lines = load_lines(path)
+    need_index(lines, n)
+    set lines[n - 1] = text
+    save_lines(path, lines)
+    print("line " + to_str(n) + " replaced")
+    return 0
+}
+
+def op_del(path, n) {
+    var lines = load_lines(path)
+    need_index(lines, n)
+    var out = []
+    var i = 0
+    while i < len(lines) {
+        if i != n - 1 { out.append(lines[i]) }
+        set i = i + 1
+    }
+    save_lines(path, out)
+    print("line " + to_str(n) + " deleted")
+    return 0
+}
+
+def op_find(path, text) {
+    var lines = load_lines(path)
+    var hit = 0
+    var i = 0
+    while i < len(lines) {
+        if index_of(lines[i], text) >= 0 {
+            print(to_str(i + 1) + ": " + lines[i])
+            set hit = hit + 1
+        }
+        set i = i + 1
+    }
+    print("(" + to_str(hit) + " hits)")
+    return 0
+}
+
+def main_cli() {
+    var a = args()
+    if len(a) < 2 {
+        print("usage: iedit <file> show|append|insert|set|del|find ...")
+        return 0
+    }
+    var path = a[0]
+    var sub = a[1]
+    if sub == "show" { return op_show(path) }
+    if sub == "append" { return op_append(path, a[2]) }
+    if sub == "insert" { return op_insert(path, to_num(a[2]), a[3]) }
+    if sub == "set" { return op_set(path, to_num(a[2]), a[3]) }
+    if sub == "del" { return op_del(path, to_num(a[2])) }
+    if sub == "find" { return op_find(path, a[2]) }
+    print("unknown command: " + sub)
+    exit(2)
+}
+
+main_cli()

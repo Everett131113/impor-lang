@@ -1,0 +1,13 @@
+SLOT108 fn=link_exe_imp name=t998 nslots=293
+SLOT108 fn=build_pe_output name=t1359 nslots=155
+SLOT108 fn=rt_bump_alloc name=t1972 nslots=124
+SLOT108 fn=rt_list_append name=t2307 nslots=112
+SLOT108 fn=rt_dict_store name=t2607 nslots=130
+SLOT108 fn=rt_args name=t3181 nslots=266
+SLOT108 fn=rt_fileread name=t3438 nslots=123
+SLOT108 fn=rt_filewritebytes name=t3552 nslots=158
+SLOT108 fn=emit_row name=t3717 nslots=169
+SLOT108 fn=lex_op name=t4249 nslots=133
+SLOT108 fn=parse_for name=t5254 nslots=111
+SLOT108 fn=__main name=params nslots=251
+wrote C:\Users\41482\Desktop\总Impor文件\ImporWorkAI\Impor 5.2.0\selfhost\n64_front\tmp_gen2.exe

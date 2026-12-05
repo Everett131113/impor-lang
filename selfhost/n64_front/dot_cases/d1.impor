@@ -1,0 +1,3 @@
+var xs = []
+xs.append(1)
+print(len(xs))

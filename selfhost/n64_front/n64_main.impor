@@ -1,0 +1,170 @@
+// n64_main.impor — n64c 命令行入口
+// 用法：n64c <source.impor> [output.exe]
+// 链路：import 展开 -> fileread -> lex -> parse_program -> codegen_main -> filewritebytes
+//
+// import 采用“文本包含”实现：把 `import "path"` 行原地替换成被包含文件的全文，
+// 因此多文件编译与单文件共用同一套前端，不需要额外的模块表。
+//
+// 退出码分类：
+//   0 成功 / 1 内部 / 2 词法语法 / 3 语义（未定义函数）/ 4 代码生成与链接 /
+//   5 无法打开源文件 / 6 import 解析错误 / 9 运行时容器越界
+
+// 最后一个路径分隔符之前的部分
+def dirname_of(p) {
+    var i = len(p) - 1
+    while i >= 0 {
+        var c = ord(strcut(p, i, i + 1))
+        if c == 47 or c == 92 { return strcut(p, 0, i) }
+        set i = i - 1
+    }
+    return ""
+}
+
+def has_sep(p) {
+    var i = 0
+    while i < len(p) {
+        var c = ord(strcut(p, i, i + 1))
+        if c == 47 or c == 92 { return true }
+        set i = i + 1
+    }
+    return false
+}
+
+def strip_lead(s) {
+    var i = 0
+    while i < len(s) {
+        var c = ord(strcut(s, i, i + 1))
+        if c == 32 or c == 9 { set i = i + 1 } else { return strcut(s, i, len(s)) }
+    }
+    return ""
+}
+
+def starts_with(s, pre) {
+    if len(s) < len(pre) { return false }
+    return strcut(s, 0, len(pre)) == pre
+}
+
+// 取一行里第一对双引号之间的内容
+def extract_path(line) {
+    var a = -1
+    var b = -1
+    var i = 0
+    while i < len(line) {
+        if ord(strcut(line, i, i + 1)) == 34 {
+            if a < 0 { set a = i } else { if b < 0 { set b = i } }
+        }
+        set i = i + 1
+    }
+    if a < 0 or b < 0 { return "" }
+    return strcut(line, a + 1, b)
+}
+
+// 递归展开 import
+def expand_one(infile, depth) {
+    if depth > 8 {
+        print("error: import nesting too deep at " + infile)
+        exit(6)
+    }
+    if not fileexists(infile) {
+        print("error: cannot open source file: " + infile)
+        exit(5)
+    }
+    var src = fileread(infile)
+    var base = dirname_of(infile)
+    // 分块缓冲：每 BLK 行落一次 parts，最后再线性合并，
+    // 避免 out = out + line 这种逐行拼接带来的 O(n^2) 拷贝。
+    var parts = []
+    var buf = ""
+    var cnt = 0
+    var i = 0
+    var n = len(src)
+    while i < n {
+        var j = i
+        while j < n and ord(strcut(src, j, j + 1)) != 10 {
+            set j = j + 1
+        }
+        var line = strcut(src, i, j)
+        var t = strip_lead(line)
+        if starts_with(t, "import ") {
+            var path0 = extract_path(t)
+            if path0 == "" {
+                print("error: bad import syntax in " + infile + ": " + t)
+                exit(6)
+            }
+            var full = path0
+            if not has_sep(path0) {
+                if base == "" { set full = path0 } else { set full = base + "/" + path0 }
+            }
+            var sub = expand_one(full, depth + 1)
+            set buf = buf + sub + "\n"
+        } else {
+            set buf = buf + line + "\n"
+        }
+        set cnt = cnt + 1
+        if cnt >= 128 {
+            parts.append(buf)
+            set buf = ""
+            set cnt = 0
+        }
+        set i = j + 1
+    }
+    if cnt > 0 { parts.append(buf) }
+    var out = ""
+    var pi = 0
+    while pi < len(parts) {
+        set out = out + parts[pi]
+        set pi = pi + 1
+    }
+    return out
+}
+
+def main_cli() {
+    var argv = args()
+    if len(argv) < 1 {
+        print("usage: n64c <source.impor> [output.exe]")
+        print("       n64c --bench <reps> <source.impor> [output.exe]  (同进程重复编译，用于测纯编译内核耗时)")
+        return 0
+    }
+    // --bench：跳过进程启动与 shell 开销，把“纯编译内核”重复 N 次，
+    // 便于用 (T(N)-T(1))/(N-1) 得到单次内核耗时。
+    if str_eq(argv[0], "--bench") {
+        if len(argv) < 3 {
+            print("usage: n64c --bench <reps> <source.impor> [output.exe]")
+            return 0
+        }
+        var reps = to_num(argv[1])
+        var bsrc = expand_one(argv[2], 0)
+        var k = 0
+        var pe2 = []
+        while k < reps {
+            lex(bsrc)
+            var nir2 = parse_program()
+            check_calls()
+            set pe2 = codegen_main(nir2)
+            set k = k + 1
+        }
+        if len(argv) >= 4 {
+            filewritebytes(argv[3], pe2)
+        }
+        print("bench done reps=" + to_str(reps) + " imgbytes=" + to_str(len(pe2)))
+        return 0
+    }
+    var infile = argv[0]
+    var outfile = infile + ".exe"
+    if len(argv) >= 2 {
+        set outfile = argv[1]
+    }
+    var src = expand_one(infile, 0)
+    lex(src)
+    var nir = parse_program()
+    check_calls()
+    var pe = codegen_main(nir)
+    if len(pe) == 0 {
+        print("error: code generation produced an empty image")
+        exit(4)
+    }
+    filewritebytes(outfile, pe)
+    return 0
+}
+
+main_cli()

@@ -1,0 +1,13 @@
+code 0xc0000094 exaddr 0x14000fce6 rip 0x14000fce6
+   rax 0xfffffffffffffff5
+   rcx 0xfffffffffffffff5
+   rdx 0xffffffffffffffff
+   rbx 0x20
+   rbp 0x29d69edc70
+   rsi 0xb9
+   rdi 0x17819283ed0
+   r8 0xb9
+   r9 0x2ee0
+   r10 0xfffffffffffffff5
+   r11 0x0
+   rsp 0x29d69edbe0

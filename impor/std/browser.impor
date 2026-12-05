@@ -255,6 +255,56 @@ export def read_dataset(c, sel, name, timeout_ms) {
     return to_str(json.get(m, "v", ""))
 }
 
+// 读可见文本 innerText
+export def read_inner_text(c, sel, timeout_ms) {
+    var m = _ask(c, "(" + _q(sel) + "||{}).innerText", timeout_ms)
+    if m == nil {
+        return ""
+    }
+    return to_str(json.get(m, "v", ""))
+}
+
+// 读内联样式某个属性（inline style，非计算样式）
+export def read_style(c, sel, prop, timeout_ms) {
+    var m = _ask(c, "(((" + _q(sel) + "||{}).style)||{}).getPropertyValue(" + _jsq(prop) + ")", timeout_ms)
+    if m == nil {
+        return ""
+    }
+    return to_str(json.get(m, "v", ""))
+}
+
+// 读 class 属性字符串（className）
+export def read_class(c, sel, timeout_ms) {
+    var m = _ask(c, "(" + _q(sel) + "||{}).className", timeout_ms)
+    if m == nil {
+        return ""
+    }
+    return to_str(json.get(m, "v", ""))
+}
+
+// 读禁用态（布尔）
+export def read_disabled(c, sel, timeout_ms) {
+    var m = _ask(c, "(" + _q(sel) + "||{}).disabled", timeout_ms)
+    if m == nil {
+        return false
+    }
+    return to_str(json.get(m, "v", "")) == "true"
+}
+
+// 读链接 href / 媒体 src（便捷封装，内部走属性读回）
+export def read_href(c, sel, timeout_ms) {
+    return read_attr(c, sel, "href", timeout_ms)
+}
+
+export def read_src(c, sel, timeout_ms) {
+    return read_attr(c, sel, "src", timeout_ms)
+}
+
+// 选择器是否命中至少一个元素
+export def exists(c, sel, timeout_ms) {
+    return count(c, sel, timeout_ms) > 0
+}
+
 // 批量读一组输入框的值：一次回包，返回 { 选择器: 值 }，对齐后端 values(req, names)
 export def values(c, sels, timeout_ms) {
     var arr = "["

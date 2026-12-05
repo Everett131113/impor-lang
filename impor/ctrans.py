@@ -156,6 +156,8 @@ UNSUPPORTED_BUILTINS_HINT = (
 _UNSUP_NODE = {
     "Defer": "defer 延迟块（C 后端暂不支持；请用 impor run / impor compile）",
     "ExceptionDef": "自定义异常 异常",
+    "YieldNode": "yield 取值序列（原生后端暂不支持；用 impor run 跑，或改成回调传值）",
+    "WithNode": "with 收尾块（原生后端暂不支持；等价写法是 try / finally 里手动 close）",
 }
 
 
@@ -1199,6 +1201,11 @@ class CGen:
                 self._fn_writes[s.name] = w
                 self._collect_closures_for(s)
             elif isinstance(s, ClassDef):
+                # 6.0：namespace 不是类，原生后端没有对应物，明确拒绝而不是报“未定义变量”
+                if getattr(s, "is_namespace", False):
+                    raise UnsupportedFeature(
+                        "namespace 命名空间（原生后端暂不支持；请用 impor run 运行，"
+                        "或把它拆成独立模块文件）", s.lineno, s.col)
                 # 类：收集方法（作为带 (Obj*, Val*) 签名的方法函数）与字段初始化
                 if in_func:
                     raise UnsupportedFeature("C 后端暂不支持嵌套类", s.lineno, s.col)

@@ -1,0 +1,3 @@
+d_pe1.exe main_rva=0x1595 rc=1 out=b'42\n'
+d_pe3.exe main_rva=0x1595 rc=1 out=b'42\n'
+d_pe2.exe main_rva=0x1595 rc=1 out=b'42\n'

@@ -1,0 +1,17 @@
+var u = ffi_open("user32.dll")
+var k = ffi_open("kernel32.dll")
+var w = ffi_call(u, "GetSystemMetrics", [0], "int", ["int"])
+var h = ffi_call(k, "GetModuleHandleA", [null], "ptr", ["cstr"])
+print("屏幕宽", w)
+print("模块句柄", h)
+var b = ffi_alloc(64)
+ffi_write_str_at(b, "hello ffi")
+print("回读", ffi_read_str_at(b))
+ffi_free(b)
+var t = ffi_call(k, "GetTickCount", [], "int", [])
+print("系统滴答", t)
+ffi_call(k, "Sleep", [100], "void", ["int"])
+print("void 返回 ok")
+var ya = 1
+print("done", ya)
+

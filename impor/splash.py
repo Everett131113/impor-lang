@@ -35,9 +35,28 @@ BAR_W, BAR_H = 420, 4
 
 
 def splash_enabled():
-    """环境变量 IMPOR_NO_SPLASH=1 / true 时跳过过场。"""
-    v = (os.environ.get("IMPOR_NO_SPLASH") or "").strip().lower()
-    return v not in ("1", "true", "yes", "on")
+    """是否播过场。
+
+    5.17.0 起**默认不播**——过场本身要 0.9s 建窗口 + 0.6s 停留淡出，
+    是启动耗时里最大的一块（详细数据见 Impor启动优化报告.md）。
+
+    - `IMPOR_SPLASH=1`：强制播
+    - `IMPOR_NO_SPLASH=1`：强制不播
+    - 都没设时看 `~/.impor_studio.json` 的 `"splash": 1`
+    """
+    on = (os.environ.get("IMPOR_SPLASH") or "").strip().lower()
+    if on in ("1", "true", "yes", "on"):
+        return True
+    off = (os.environ.get("IMPOR_NO_SPLASH") or "").strip().lower()
+    if off in ("1", "true", "yes", "on"):
+        return False
+    try:
+        import json
+        cfg_path = os.path.join(os.path.expanduser("~"), ".impor_studio.json")
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            return str(json.load(f).get("splash", 0)) not in ("0", "", "False", "false")
+    except Exception:
+        return False
 
 
 def _font(size, weight="normal", family=None):

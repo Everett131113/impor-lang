@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "version": "5.14.0",
+  "version": "5.17.0",
   "obligation": "冻结公开面；半年内不删除、不改义。变更必须修改本文件并提交 docs/rfc/NNNN-*.md。",
   "keywords": [
     "abstract",

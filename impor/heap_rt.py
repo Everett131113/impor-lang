@@ -51,7 +51,7 @@ G_LOS_COUNT = G_LOS + G_LOS_SLOTS * 8   # 当前存活槽数（数组前部紧�
 G_TOTAL = G_LOS_COUNT + 8  # 全局区总大小
 
 GC_MAX_SEGS = 512
-GC_SEG_SIZE = 1 << 16      # 64 KiB
+GC_SEG_SIZE = 1 << 20      # 1 MiB（原 64 KiB：段数为历史峰值，碎块易触顶 512）
 # mark 栈须容纳最坏情况下同时待标记的对象：最大段堆 32 MiB / 最小块 32 B
 # 约 100 万个对象，取 4 MiB 余量。栈满时绝不能静默丢弃（否则存活对象被误回收）。
 MARK_STACK_BYTES = 1 << 22
@@ -62,7 +62,7 @@ MARK_BIT = 1 << 63
 # 诊断门控：仅 gc_count <= GC_KEEP_AFTER 的 GC 真正回收，之后的当存活。
 # 阶段3 中 gc_count > GC_KEEP_AFTER 即走存活路径。
 #   =0：全部不回收；=1：仅第1次回收；=99：全部回收（当前会崩）。
-GC_KEEP_AFTER = 2
+GC_KEEP_AFTER = 999999
 TAG_MASK = 0xFF
 
 TAG_RAW = 0
@@ -343,17 +343,20 @@ class HeapRt:
         # 诊断：记录从空闲链复用的块（32字节/条：block, tag, need, gc_count）
         a.lea_rip(R8, "__reuse_n")
         a.load(R9, R8, 0)
-        a.lea_rip(R11, "__reuse")
-        a.store_idx(RDI, R11, R9, 8, 0)
+        a.alu_ri("cmp", R9, 512)
+        a.jcc("jae", "__reuse_skip")
+        a.lea_rip(R10, "__reuse")
+        a.store_idx(RDI, R10, R9, 8, 0)
         a.load(R11, RBP, L2)
-        a.store_idx(R11, R11, R9, 8, 8)
+        a.store_idx(R11, R10, R9, 8, 8)
         a.load(R11, RBP, L3)
-        a.store_idx(R11, R11, R9, 8, 16)
+        a.store_idx(R11, R10, R9, 8, 16)
         a.lea_rip(R11, "__gc_count")
         a.load(R11, R11, 0)
-        a.store_idx(R11, R11, R9, 8, 24)
+        a.store_idx(R11, R10, R9, 8, 24)
         a.alu_ri("add", R9, 1)
         a.store(R9, R8, 0)
+        a.label("__reuse_skip")
         a.load(R11, RBP, L2)
         a.store(R11, RDI, 8)                     # 写 tag
         self._gbase()
@@ -683,6 +686,8 @@ class HeapRt:
         a.jcc("jne", "__gc1_next")
         a.lea_rip(R9, "__fbmiss_n")
         a.load(R11, R9, 0)
+        a.alu_ri("cmp", R11, 512)
+        a.jcc("jae", "__fbmiss_skip")
         a.lea_rip(RCX, "__fbmiss")
         a.load(R8, RBX, 0)
         a.store_idx(R8, RCX, R11, 8, 0)
@@ -691,6 +696,7 @@ class HeapRt:
         a.alu_ri("add", R11, 1)
         a.lea_rip(R9, "__fbmiss_n")
         a.store(R11, R9, 0)
+        a.label("__fbmiss_skip")
         a.label("__gc1_next")
         a.alu_ri("add", RBX, 8)
         a.jmp("__gc1_l")
@@ -717,6 +723,8 @@ class HeapRt:
         # 阶段2 处理 trace：每条16字节 [block, tag]，用 scale=8、index=2n
         a.lea_rip(R8, "__trace_n")
         a.load(R9, R8, 0)                   # n
+        a.alu_ri("cmp", R9, 2048)
+        a.jcc("jae", "__trace_skip")
         a.mov_rr(RAX, R9)
         a.alu_rr("add", RAX, RAX)            # 2n
         a.mov_rr(R9, RAX)
@@ -727,6 +735,7 @@ class HeapRt:
         a.load(RAX, R9, 0)
         a.alu_ri("add", RAX, 1)
         a.store(RAX, R9, 0)
+        a.label("__trace_skip")
         a.alu_ri("cmp", R11, TAG_LIST)
         a.jcc("jne", "__gc2_check_dict")   # 非 list：再判断是否 dict
         # list：先保 elems 数组，再遍历元素
@@ -741,6 +750,8 @@ class HeapRt:
         # ltrace：每条24字节 [list, elems, fbresult]，index=3n，scale=8
         a.lea_rip(R8, "__ltrace_n")
         a.load(R11, R8, 0)                    # n
+        a.alu_ri("cmp", R11, 341)
+        a.jcc("jae", "__ltrace_skip")
         a.mov_rr(R9, R11)
         a.alu_rr("add", R9, R9)               # 2n
         a.alu_rr("add", R9, R11)              # 3n
@@ -752,16 +763,20 @@ class HeapRt:
         a.load(R11, R8, 0)
         a.alu_ri("add", R11, 1)
         a.store(R11, R8, 0)
+        a.label("__ltrace_skip")
         a.load(RCX, RBP, L6)                  # RCX = fbresult
         a.call("__rt_mark_push")
         a.jmp("__gc2_elems_ok")
         a.label("__gc2_elems_miss")
         a.lea_rip(R8, "__miss_n")
         a.load(R9, R8, 0)
+        a.alu_ri("cmp", R9, 512)
+        a.jcc("jae", "__miss_skip")
         a.lea_rip(R11, "__miss_buf")
         a.store_idx(RSI, R11, R9, 8, 0)
         a.alu_ri("add", R9, 1)
         a.store(R9, R8, 0)
+        a.label("__miss_skip")
         a.label("__gc2_elems_ok")
         a.load(RBX, RDI, 16)               # len
         a.xor_rr(R11, R11)
@@ -975,7 +990,7 @@ class HeapRt:
         # ===== 第2次 GC 快照：块布局 + 全部根（供 Python 独立标记对拍） =====
         a.lea_rip(R11, "__gc_count")
         a.load(R11, R11, 0)
-        a.mov_imm32(R8, 2)
+        a.mov_imm32(R8, 999999)
         a.alu_rr("cmp", R11, R8)
         a.jcc("jne", "__snap2_skip")
         # ---- 块布局：每段线性走块，记录 [block, hdr8]（16字节/条） ----
@@ -1000,6 +1015,12 @@ class HeapRt:
         a.alu_rr("add", R8, R9)
         a.store(R8, RBP, L4)                   # seg end
         a.label("__s2_blk_l")
+        # 容量边界：cursor(L1) 到达数组末尾则只推进 blk、不写入
+        a.lea_rip(R8, "__snap2")
+        a.alu_ri("add", R8, 32768)
+        a.load(R9, RBP, L1)
+        a.alu_rr("cmp", R9, R8)
+        a.jcc("jae", "__s2_blk_full")
         a.load(R11, RBP, L3)
         a.load(R8, RBP, L4)
         a.alu_rr("cmp", R11, R8)
@@ -1022,6 +1043,14 @@ class HeapRt:
         a.alu_rr("and", R9, R8)
         a.alu_rr("add", R11, R9)
         a.store(R11, RBP, L3)                  # blk += size
+        a.jmp("__s2_blk_l")
+        a.label("__s2_blk_full")
+        a.load(R11, RBP, L3)
+        a.load(R9, R11, 0)
+        a.mov_imm64(R8, ~FREE_BIT & 0xFFFFFFFFFFFFFFFF)
+        a.alu_rr("and", R9, R8)
+        a.alu_rr("add", R11, R9)
+        a.store(R11, RBP, L3)                  # 满：只推进 blk，不写入
         a.jmp("__s2_blk_l")
         a.label("__s2_seg_next")
         a.load(R11, RBP, L2)
@@ -1070,6 +1099,11 @@ class HeapRt:
             a.load(R11, RBP, L7)
             a.test_rr(R11, R11)
             a.jcc("je", "__s2_g_done")
+            a.lea_rip(R8, "__snap2_r")
+            a.alu_ri("add", R8, 32768)
+            a.load(R11, RBP, L5)
+            a.alu_rr("cmp", R11, R8)
+            a.jcc("jae", "__s2_g_done")
             a.load(R8, RBP, L6)
             a.load(R9, R8, 0)
             a.load(R11, RBP, L5)
@@ -1092,6 +1126,12 @@ class HeapRt:
         a.load(R11, RBP, L6)
         a.alu_rr("cmp", R11, R8)
         a.jcc("jge", "__s2_st_done")
+        a.lea_rip(R8, "__snap2_r")
+        a.alu_ri("add", R8, 32768)
+        a.load(R11, RBP, L5)
+        a.alu_rr("cmp", R11, R8)
+        a.jcc("jae", "__s2_st_done")
+        a.load(R11, RBP, L6)
         a.load(R9, R11, 0)
         a.load(R8, RBP, L5)
         a.store(R9, R8, 0)
@@ -1177,11 +1217,14 @@ class HeapRt:
         a.jcc("jne", "__fr2_skip")
         a.lea_rip(R8, "__freed2_n")
         a.load(R9, R8, 0)
+        a.alu_ri("cmp", R9, 1024)
+        a.jcc("jae", "__freed2_skip")
         a.lea_rip(R11, "__freed2")
         a.store_idx(RSI, R11, R9, 8, 0)
         a.alu_ri("add", R9, 1)
         a.lea_rip(R8, "__freed2_n")
         a.store(R9, R8, 0)
+        a.label("__freed2_skip")
         a.label("__fr2_skip")
         a.mov_rr(RDI, RSI)
         a.alu_rr("add", RDI, RBX)          # nxt = block + size
@@ -1300,6 +1343,8 @@ class HeapRt:
             a.jcc("je", label_next)
             a.lea_rip(R8, "__dangling_n")
             a.load(R9, R8, 0)                    # n
+            a.alu_ri("cmp", R9, 512)
+            a.jcc("jae", label_next)
             a.mov_rr(R11, R9)
             a.alu_rr("add", R11, R11)            # 2n
             a.lea_rip(R8, "__dangling")
@@ -1369,19 +1414,22 @@ class HeapRt:
         a.label("__rt_list_new")
         self._prologue()
         a.store(RCX, RBP, L1)                   # cap
-        a.mov_imm32(RCX, LIST_BYTES)
-        a.mov_imm32(RDX, TAG_LIST)
-        a.call("__rt_gc_alloc")
-        a.store(RAX, RBP, L2)                   # list
+        # 先建 elems（TAG_RAW，GC 阶段2 不遍历），消除半构造 list 暴露给 GC 的窗口。
         a.load(RCX, RBP, L1)
         a.shift_imm("shl", RCX, 3)
         a.mov_imm32(RDX, TAG_RAW)
         a.call("__rt_gc_alloc")                 # elems
-        a.load(RBX, RBP, L2)
+        a.store(RAX, RBP, L2)                   # L2 暂存 elems
+        # 再建 list 块，返回后立即完整初始化（中间无 gc_alloc）。
+        a.mov_imm32(RCX, LIST_BYTES)
+        a.mov_imm32(RDX, TAG_LIST)
+        a.call("__rt_gc_alloc")
+        a.mov_rr(RBX, RAX)
         a.load(R11, RBP, L1)
         a.store(R11, RBX, LIST_LEN)
         a.store(R11, RBX, LIST_CAP)
-        a.store(RAX, RBX, LIST_ELEMS)
+        a.load(R11, RBP, L2)
+        a.store(R11, RBX, LIST_ELEMS)
         a.mov_rr(RAX, RBX)
         self._epilogue()
 
@@ -1592,10 +1640,10 @@ class HeapRt:
         a.mov_imm32(RCX, DICT_MIN_CAP)
         a.label("__dn_capok")
         a.store(RCX, RBP, L1)                    # cap
-        a.mov_imm32(RCX, DICT_BYTES)
-        a.mov_imm32(RDX, TAG_DICT)
-        a.call("__rt_gc_alloc")                  # dict 块
-        a.store(RAX, RBP, L2)
+        # 先分配并清零 slots（TAG_RAW，GC 阶段2 不遍历其子字段）。
+        # 旧实现先建 dict 块、再建 slots，第二次 gc_alloc 若触发 GC，半构造
+        # dict（tag=3 但 COUNT/CAP/SLOTS 未初始化）会被保守栈扫描标记并遍历，
+        # 垃圾 SLOTS 指针导致越界。先建 RAW slots 即可消除该半构造窗口。
         a.load(RCX, RBP, L1)
         a.mov_imm32(R11, SLOT_BYTES)
         a.imul_rr(RCX, R11)                      # cap*24
@@ -1608,7 +1656,11 @@ class HeapRt:
         a.mov_imm32(R11, 3)
         a.imul_rr(RCX, R11)
         a.rep_stosq()
-        a.load(RBX, RBP, L2)
+        # 再分配 dict 块，返回后立即完整初始化（中间无 gc_alloc，不存在半构造）。
+        a.mov_imm32(RCX, DICT_BYTES)
+        a.mov_imm32(RDX, TAG_DICT)
+        a.call("__rt_gc_alloc")                  # dict 块
+        a.mov_rr(RBX, RAX)
         a.xor_rr(R11, R11)
         a.store(R11, RBX, DICT_COUNT)
         a.load(R11, RBP, L1)

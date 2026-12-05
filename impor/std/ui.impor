@@ -195,6 +195,52 @@ export def append_text(c, sel, value) {
     return _send(c, _with(sel, "var t=document.createTextNode(" + _q(value) + ");e.appendChild(t);return 1;"))
 }
 
+// 写 innerText（受样式影响的可见文本；textContent 取原始文本）
+export def inner_text(c, sel, value) {
+    return _send(c, _with(sel, "e.innerText=" + _q(value) + ";return 1;"))
+}
+
+// 写表单占位提示
+export def placeholder(c, sel, value) {
+    return _send(c, _with(sel, "e.placeholder=" + _q(value) + ";return 1;"))
+}
+
+// 写链接 href / 媒体 src（走 setAttribute，值原样进属性）
+export def href(c, sel, value) {
+    return _send(c, _with(sel, "e.setAttribute(\"href\"," + _q(value) + ");return 1;"))
+}
+
+export def src(c, sel, value) {
+    return _send(c, _with(sel, "e.setAttribute(\"src\"," + _q(value) + ");return 1;"))
+}
+
+// 置 / 清 disabled（布尔禁用态）
+export def disabled(c, sel, on) {
+    var body = "e.removeAttribute(\"disabled\");return 1;"
+    if on {
+        set body = "e.setAttribute(\"disabled\",\"\");return 1;"
+    }
+    return _send(c, _with(sel, body))
+}
+
+// 显示 / 隐藏（inline display）
+export def show(c, sel) {
+    return _send(c, _with(sel, "e.style.display=\"\";return 1;"))
+}
+
+export def hide(c, sel) {
+    return _send(c, _with(sel, "e.style.display=\"none\";return 1;"))
+}
+
+// 聚焦 / 失焦动作
+export def focus(c, sel) {
+    return _send(c, _with(sel, "e.focus&&e.focus();return 1;"))
+}
+
+export def blur(c, sel) {
+    return _send(c, _with(sel, "e.blur&&e.blur();return 1;"))
+}
+
 // 直接执行任意 JS（高级口子；返回值拿不到，要结果请让页面 postMessage 回来）
 export def eval_js(c, code) {
     return _send(c, to_str(code))
@@ -215,6 +261,8 @@ export def on(c, sel, event) {
     arrappend(p, "window.chrome.webview.postMessage(JSON.stringify({k:'ev',sel:" + _q(sel) + ",ev:" + _q(event))
     arrappend(p, ",v:(t.dataset&&t.dataset.i!=null?t.dataset.i:\"\"),")
     arrappend(p, "value:(t.value!=null?t.value:\"\"),text:((t.textContent||\"\")+\"\").trim(),")
+    arrappend(p, "href:(t.getAttribute&&t.getAttribute('href')||\"\"),src:(t.getAttribute&&t.getAttribute('src')||\"\"),")
+    arrappend(p, "name:(t.name||\"\"),disabled:!!t.disabled,placeholder:(t.placeholder||\"\"),")
     arrappend(p, "checked:!!t.checked,data:d}));});return 1;})()")
     return _send(c, strjoin(p, ""))
 }
@@ -287,6 +335,15 @@ export remove_attr
 export css
 export remove
 export append_text
+export inner_text
+export placeholder
+export href
+export src
+export disabled
+export show
+export hide
+export focus
+export blur
 export eval_js
 export local_set
 export local_remove

@@ -1,0 +1,1355 @@
+// n64_parser.impor — 精简递归下降解析器（T3 自举前端第 2 件）
+// 消费 lexer 的 g_toks，产出 NIR 文本。本版先覆盖核心子集：
+//   int 算术(+ - * %)、比较、and/or/not、一元负、var/set 赋值、
+//   if/else/elif、while、break/continue、def/return/调用、print(int)。
+// 严格在可编译子集内：成员判断用线性 contains，不用 dict miss。
+
+// ---------- 全局状态 ----------
+var g_pos = 0
+var g_tmp_n = 0
+var g_lab_n = 0
+var g_fn_nir = []       // 函数定义段 NIR 行
+var g_main_nir = []     // 主代码段 NIR 行
+var g_cur = []          // 当前输出段（指向上面两者之一）
+var g_cur_fn = "__main" // 当前函数名（标签前缀用）
+
+// 循环标签栈：每层循环唯一 break/cont，避免同名标签重复定义互相覆盖
+var g_loop_brk = []
+var g_loop_cont = []
+def cur_break_label() { return g_loop_brk[len(g_loop_brk) - 1] }
+def cur_cont_label() { return g_loop_cont[len(g_loop_cont) - 1] }
+
+// 类型表（线性并行 list）
+var g_ty_names = []
+var g_ty_vals = []
+// 类型表的哈希分桶索引：512 个桶，桶内放名字/类型两条平行表。
+// 名字数量随函数数线性增长，线性全表扫描会退化成 O(n^2)，分桶后单次查找只扫桶内少量元素。
+var g_ty_bk = []
+var g_ty_bv = []
+
+// 结构体表：名字 / 字段名 / 默认值（默认值以 NIR 常量文本 "I~0" 形式保存）
+var g_struct_names = []
+var g_class_meth = []
+var g_struct_fields = []
+var g_struct_defs = []
+
+// 枚举表：名字 / 成员名 / 成员值
+var g_enum_names = []
+var g_enum_mems = []
+var g_enum_vals = []
+
+def struct_index(name) {
+    var i = 0
+    while i < len(g_struct_names) {
+        if str_eq(g_struct_names[i], name) { return i }
+        set i = i + 1
+    }
+    return -1
+}
+def struct_field_index(si, fname) {
+    if si < 0 { return -1 }
+    var fs = g_struct_fields[si]
+    var i = 0
+    while i < len(fs) {
+        if str_eq(fs[i], fname) { return i }
+        set i = i + 1
+    }
+    return -1
+}
+def is_enum(name) {
+    var i = 0
+    while i < len(g_enum_names) {
+        if str_eq(g_enum_names[i], name) { return true }
+        set i = i + 1
+    }
+    return false
+}
+def enum_val(ename, mem) {
+    var i = 0
+    while i < len(g_enum_names) {
+        if str_eq(g_enum_names[i], ename) {
+            var ms = g_enum_mems[i]
+            var vs = g_enum_vals[i]
+            var j = 0
+            while j < len(ms) {
+                if str_eq(ms[j], mem) { return vs[j] }
+                set j = j + 1
+            }
+            return 0
+        }
+        set i = i + 1
+    }
+    return 0
+}
+// ---------- 诊断 ----------
+// 统一的错误出口：打印 "error: line N: msg"，按类别给出退出码
+def perr(msg, code) {
+    print("error: line " + to_str(line_at(g_pos)) + ": " + msg)
+    exit(code)
+    return 0
+}
+
+// 记录所有被调用但未定义的函数名，解析结束后统一校验
+var g_calls = []
+var g_fn_defs = []
+def note_call(name) {
+    if contains(g_fn_defs, name) { return 0 }
+    if contains(g_calls, name) { return 0 }
+    g_calls.append(name)
+    return 0
+}
+def check_calls() {
+    var i = 0
+    while i < len(g_calls) {
+        if not contains(g_fn_defs, g_calls[i]) {
+            print("error: undefined function: " + g_calls[i])
+            exit(3)
+        }
+        set i = i + 1
+    }
+    return 0
+}
+
+// 前瞻：下一个记号是否为某个操作符
+def peek_is_op(v) {
+    if g_pos + 1 >= len(g_toks) { return false }
+    return tok_type_at(g_pos + 1) == 4 and tok_val_at(g_pos + 1) == v
+}
+
+// ---------- 输出与命名 ----------
+def p_emit_row(line) {
+    g_cur.append(line)
+}
+
+def new_tmp() {
+    set g_tmp_n = g_tmp_n + 1
+    return "t" + to_str(g_tmp_n)
+}
+
+def new_label() {
+    set g_lab_n = g_lab_n + 1
+    return "L" + to_str(g_lab_n)
+}
+
+// ---------- token 游标 ----------
+def p_type() {
+    return tok_type_at(g_pos)
+}
+
+def p_val() {
+    return tok_val_at(g_pos)
+}
+
+def advance() {
+    set g_pos = g_pos + 1
+}
+
+def is_op(v) {
+    return p_type() == 4 and p_val() == v
+}
+
+def is_key(v) {
+    return p_type() == 1 and p_val() == v
+}
+
+def expect_op(v) {
+    if is_op(v) { advance(); return 0 }
+    perr("expected '" + v + "' but got '" + p_val() + "'", 2)
+    return 0
+}
+
+def expect_key(v) {
+    if is_key(v) { advance(); return 0 }
+    perr("expected keyword '" + v + "' but got '" + p_val() + "'", 2)
+    return 0
+}
+
+def skip_nl() {
+    while p_type() == 5 {
+        advance()
+    }
+}
+
+// ---------- 类型表 ----------
+def ty_hash(name) {
+    var h = 0
+    var i = 0
+    var ln = len(name)
+    while i < ln {
+        set h = h * 33 + ord(strcut(name, i, i + 1))
+        set h = h % 512
+        set i = i + 1
+    }
+    return h
+}
+
+def ty_init() {
+    set g_ty_bk = []
+    set g_ty_bv = []
+    var i = 0
+    while i < 512 {
+        g_ty_bk.append([])
+        g_ty_bv.append([])
+        set i = i + 1
+    }
+    return 0
+}
+
+def get_ty(name) {
+    if len(g_ty_bk) == 0 { ty_init() }
+    var h = ty_hash(name)
+    var ns = g_ty_bk[h]
+    var vs = g_ty_bv[h]
+    var i = 0
+    while i < len(ns) {
+        if str_eq(ns[i], name) { return vs[i] }
+        set i = i + 1
+    }
+    return "i"
+}
+
+def set_ty(name, ty) {
+    if len(g_ty_bk) == 0 { ty_init() }
+    var h = ty_hash(name)
+    var ns = g_ty_bk[h]
+    var vs = g_ty_bv[h]
+    var i = 0
+    while i < len(ns) {
+        if str_eq(ns[i], name) {
+            set vs[i] = ty
+            set g_ty_bv[h] = vs
+            return 0
+        }
+        set i = i + 1
+    }
+    ns.append(name)
+    vs.append(ty)
+    set g_ty_bk[h] = ns
+    set g_ty_bv[h] = vs
+    return 0
+}
+
+// ---------- 内建识别（NV 运行时，而非 CL 用户函数）----------
+var g_builtin_names = ["len", "ord", "chr", "strcut", "to_str", "to_num",
+                       "int", "str", "div", "exit", "range", "args", "exedir",
+                       "fileexists", "fileread", "filewrite", "filewritebytes",
+                       "system", "filemv", "str_eq", "type", "runwait"]
+def is_builtin(name) {
+    return contains(g_builtin_names, name)
+}
+
+// 点号方法名 -> 运行时例程名
+def method_rt(method) {
+    if method == "append" { return "list_append" }
+    if method == "get" { return "list_get" }
+    if method == "set" { return "list_store" }
+    if method == "len" { return "list_len" }
+    return method
+}
+
+// 内建调用发射：dst/name/参数 list
+def emit_builtin_call(dst, name, args) {
+    if name == "type" {
+        // type(x) 在解析期按静态类型折叠成类型名字符串
+        var at = get_ty(args[0])
+        var tn = "unknown"
+        if at == "i" { set tn = "int" }
+        if at == "f" { set tn = "float" }
+        if at == "s" { set tn = "string" }
+        if at == "b" { set tn = "bool" }
+        if at == "d" { set tn = "dict" }
+        if strcut(at, 0, 1) == "l" { set tn = "list" }
+        p_emit_row("CN~" + dst + "~S~" + tn)
+        set_ty(dst, "s")
+        return 0
+    }
+    if name == "len" {
+        // 统一 rt_len：运行时按 tag 分派 str/list/dict，不依赖静态类型
+        p_emit_row("NV~" + dst + "~len~" + args[0])
+        set_ty(dst, "i")
+        return 0
+    }
+    if name == "range" {
+        // range(n) 展开为内联循环构建的整数 list
+        var rn = args[0]
+        var idx = new_tmp()
+        var one = new_tmp()
+        var cond = new_tmp()
+        var inc = new_tmp()
+        var app = new_tmp()
+        var rg = new_label()
+        var rd = new_label()
+        p_emit_row("NV~" + dst + "~list_new")
+        p_emit_row("CN~" + idx + "~I~0")
+        p_emit_row("CN~" + one + "~I~1")
+        set_ty(idx, "i")
+        p_emit_row("LB~" + rg)
+        p_emit_row("BO~" + cond + "~<~" + idx + "~" + rn)
+        p_emit_row("JF~" + cond + "~" + rd)
+        p_emit_row("NV~" + app + "~list_append~" + dst + "~" + idx)
+        p_emit_row("BO~" + inc + "~+~" + idx + "~" + one)
+        p_emit_row("ST~" + idx + "~" + inc)
+        p_emit_row("JP~" + rg)
+        p_emit_row("LB~" + rd)
+        set_ty(dst, "li")
+        return 0
+    }
+    var line = "NV~" + dst + "~" + name
+    var bi = 0
+    while bi < len(args) {
+        set line = line + "~" + args[bi]
+        set bi = bi + 1
+    }
+    p_emit_row(line)
+    // 返回类型标注：字符串类 -> s，args -> 字符串 list，其余默认 i
+    var rty = "i"
+    if name == "strcut" or name == "chr" or name == "to_str" or name == "str" or name == "fileread" or name == "exedir" {
+        set rty = "s"
+    }
+    if name == "args" { set rty = "ls" }
+    set_ty(dst, rty)
+    return 0
+}
+
+// ---------- 字符串 NIR 转义（禁止裸 ~ 与换行）----------
+def esc_str(s) {
+    var out = ""
+    var i = 0
+    while i < len(s) {
+        var k = ord(strcut(s, i, i + 1))
+        if k == 92 { set out = out + "\\b" } else if k == 126 { set out = out + "\\w" } else if k == 10 { set out = out + "\\n" } else if k == 9 { set out = out + "\\t" } else if k == 13 { set out = out + "\\r" } else { set out = out + strcut(s, i, i + 1) }
+        set i = i + 1
+    }
+    return out
+}
+
+// ---------- 表达式（优先级从低到高）----------
+def parse_expr() {
+    return parse_or()
+}
+
+def parse_or() {
+    var l = parse_and()
+    while is_key("or") or is_op("||") {
+        advance()
+        skip_nl()
+        var lb = new_label()
+        var dst = new_tmp()
+        p_emit_row("JF~" + l + "~" + lb + "_r")
+        p_emit_row("CN~" + dst + "~I~1")
+        p_emit_row("JP~" + lb + "_e")
+        p_emit_row("LB~" + lb + "_r")
+        var r = parse_and()
+        p_emit_row("JF~" + r + "~" + lb + "_f")
+        p_emit_row("CN~" + dst + "~I~1")
+        p_emit_row("JP~" + lb + "_e")
+        p_emit_row("LB~" + lb + "_f")
+        p_emit_row("CN~" + dst + "~I~0")
+        p_emit_row("LB~" + lb + "_e")
+        set l = dst
+    }
+    return l
+}
+
+def parse_and() {
+    var l = parse_not()
+    while is_key("and") or is_op("&&") {
+        advance()
+        skip_nl()
+        var lb = new_label()
+        var dst = new_tmp()
+        p_emit_row("JF~" + l + "~" + lb + "_f")
+        var r = parse_not()
+        p_emit_row("JF~" + r + "~" + lb + "_f")
+        p_emit_row("CN~" + dst + "~I~1")
+        p_emit_row("JP~" + lb + "_e")
+        p_emit_row("LB~" + lb + "_f")
+        p_emit_row("CN~" + dst + "~I~0")
+        p_emit_row("LB~" + lb + "_e")
+        set l = dst
+    }
+    return l
+}
+
+def parse_not() {
+    if is_key("not") {
+        advance()
+        var s = parse_not()
+        var dst = new_tmp()
+        p_emit_row("UN~" + dst + "~not~" + s)
+        return dst
+    }
+    if is_op("!") {
+        advance()
+        var s2 = parse_not()
+        var dst2 = new_tmp()
+        p_emit_row("UN~" + dst2 + "~not~" + s2)
+        return dst2
+    }
+    return parse_cmp()
+}
+
+def parse_cmp() {
+    var l = parse_add()
+    while is_op("==") or is_op("!=") or is_op("<") or is_op(">") or is_op("<=") or is_op(">=") {
+        var op = p_val()
+        advance()
+        skip_nl()
+        var r = parse_add()
+        var dst = new_tmp()
+        p_emit_row("BO~" + dst + "~" + op + "~" + l + "~" + r)
+        set l = dst
+    }
+    return l
+}
+
+def parse_add() {
+    var l = parse_mul()
+    while is_op("+") or is_op("-") {
+        var op = p_val()
+        advance()
+        skip_nl()
+        var r = parse_mul()
+        var dst = new_tmp()
+        if op == "+" and (get_ty(l) == "s" or get_ty(r) == "s") {
+            p_emit_row("NV~" + dst + "~str_concat~" + l + "~" + r)
+            set_ty(dst, "s")
+        } else {
+            p_emit_row("BO~" + dst + "~" + op + "~" + l + "~" + r)
+        }
+        set l = dst
+    }
+    return l
+}
+
+def parse_mul() {
+    var l = parse_unary()
+    while is_op("*") or is_op("/") or is_op("%") {
+        var op = p_val()
+        advance()
+        skip_nl()
+        var r = parse_unary()
+        var dst = new_tmp()
+        // / 为浮点，本版整数后端先按 * 路径外的算术占位：
+        // 这里直接原样发射，后端本版只对 * % 有定义，/ 后续增强。
+        p_emit_row("BO~" + dst + "~" + op + "~" + l + "~" + r)
+        set l = dst
+    }
+    return l
+}
+
+def parse_unary() {
+    if is_op("-") {
+        advance()
+        var s = parse_unary()
+        var dst = new_tmp()
+        p_emit_row("UN~" + dst + "~-~" + s)
+        return dst
+    }
+    return parse_postfix()
+}
+
+// 后缀：[索引]、(调用)、.方法，可链式
+def parse_postfix() {
+    var v = parse_primary()
+    var c1 = is_op("[")
+    var c2 = is_op("(")
+    var c3 = is_op(".")
+    while c1 or c2 or c3 {
+        if c2 {
+            set v = parse_call_tail(v)
+        }
+        if c3 {
+            set v = parse_dot_tail(v)
+        }
+        if c1 {
+            set v = parse_index_tail(v)
+        }
+        set c1 = is_op("[")
+        set c2 = is_op("(")
+        set c3 = is_op(".")
+    }
+    return v
+}
+
+// 索引尾：obj 已读，当前在 [ ；dict 走 dict_get，其余走 list_get
+def parse_index_tail(obj) {
+    advance()  // [
+    skip_nl()
+    var idx = parse_expr()
+    expect_op("]")
+    var dst = new_tmp()
+    var oty = get_ty(obj)
+    var kty = get_ty(idx)
+    // list 用整数索引、dict 用字符串 key：对象已知是 d，或索引为字符串，都走 dict_get。
+    // 后者覆盖单遍推断下前向容器类型未知（默认 i）的情况，避免把 dict 误当 list 读坏 elems。
+    if oty == "d" or kty == "s" {
+        p_emit_row("NV~" + dst + "~dict_get~" + obj + "~" + idx)
+        set_ty(dst, "i")
+    } else {
+        p_emit_row("NV~" + dst + "~list_get~" + obj + "~" + idx)
+        var ety = "i"
+        if len(oty) >= 2 { set ety = strcut(oty, 1, 2) }
+        set_ty(dst, ety)
+    }
+    return dst
+}
+
+def has_dot(s) {
+    var i = 0
+    while i < len(s) {
+        if strcut(s, i, i + 1) == "." { return true }
+        if strcut(s, i, i + 1) == "e" { return true }
+        if strcut(s, i, i + 1) == "E" { return true }
+        set i = i + 1
+    }
+    return false
+}
+
+def parse_primary() {
+    var ty = p_type()
+    // 数字（含小数点的是浮点字面量）
+    if ty == 2 {
+        var v = p_val()
+        advance()
+        var dst = new_tmp()
+        if has_dot(v) {
+            p_emit_row("CN~" + dst + "~F~" + v)
+            set_ty(dst, "f")
+        } else {
+            p_emit_row("CN~" + dst + "~I~" + v)
+            set_ty(dst, "i")
+        }
+        return dst
+    }
+    // 字符串
+    if ty == 3 {
+        var raw = p_val()
+        advance()
+        var dst2 = new_tmp()
+        p_emit_row("CN~" + dst2 + "~S~" + esc_str(raw))
+        set_ty(dst2, "s")
+        return dst2
+    }
+    // true / false
+    if is_key("true") {
+        advance()
+        var d3 = new_tmp()
+        p_emit_row("CN~" + d3 + "~I~1")
+        set_ty(d3, "b")
+        return d3
+    }
+    if is_key("false") {
+        advance()
+        var d4 = new_tmp()
+        p_emit_row("CN~" + d4 + "~I~0")
+        set_ty(d4, "b")
+        return d4
+    }
+    // new StructName(args)：实例化为字段顺序的 list
+    if is_key("new") {
+        advance()
+        var sname = p_val()
+        advance()
+        expect_op("(")
+        var nargs = []
+        skip_nl()
+        if not is_op(")") {
+            nargs.append(parse_expr())
+            while is_op(",") {
+                advance()
+                skip_nl()
+                nargs.append(parse_expr())
+            }
+        }
+        expect_op(")")
+        var ndst = new_tmp()
+        p_emit_row("NV~" + ndst + "~list_new")
+        var si = struct_index(sname)
+        var nf = 0
+        if si >= 0 { set nf = len(g_struct_fields[si]) }
+        var fi = 0
+        while fi < nf {
+            var fval = "0"
+            if fi < len(nargs) {
+                set fval = nargs[fi]
+            } else {
+                var dv = g_struct_defs[si][fi]
+                var dt = new_tmp()
+                p_emit_row("CN~" + dt + "~" + dv)
+                set fval = dt
+            }
+            var ap = new_tmp()
+            p_emit_row("NV~" + ap + "~list_append~" + ndst + "~" + fval)
+            set fi = fi + 1
+        }
+        set_ty(ndst, sname)
+        return ndst
+    }
+    // list 字面量
+    if is_op("[") {
+        return parse_list_lit()
+    }
+    // dict 字面量
+    if is_op("{") {
+        return parse_dict_lit()
+    }
+    // 括号
+    if is_op("(") {
+        advance()
+        var inner = parse_expr()
+        expect_op(")")
+        return inner
+    }
+    // 标识符：变量名（后缀 [ ] ( ) . 交给 parse_postfix）
+    if ty == 0 or ty == 1 {
+        var name = p_val()
+        advance()
+        return name
+    }
+    // 兜底：消费一个 token 避免死循环
+    advance()
+    return "0"
+}
+
+// list 字面量：[a, b, ...]，发射 list_new + 逐个 list_append
+def parse_list_lit() {
+    advance()  // [
+    var dst = new_tmp()
+    p_emit_row("NV~" + dst + "~list_new")
+    var elems = []
+    skip_nl()
+    if not is_op("]") {
+        var e0 = parse_expr()
+        var a0 = new_tmp()
+        p_emit_row("NV~" + a0 + "~list_append~" + dst + "~" + e0)
+        elems.append(e0)
+        while is_op(",") {
+            advance()
+            skip_nl()
+            var e = parse_expr()
+            var a = new_tmp()
+            p_emit_row("NV~" + a + "~list_append~" + dst + "~" + e)
+            elems.append(e)
+        }
+    }
+    expect_op("]")
+    var lty = "l"
+    if len(elems) > 0 { set lty = "l" + get_ty(elems[0]) }
+    set_ty(dst, lty)
+    return dst
+}
+
+// dict 字面量：{} 或 {"k": v, ...}，发射 dict_new + 逐个 dict_store
+def parse_dict_lit() {
+    advance()  // {
+    var dst = new_tmp()
+    p_emit_row("NV~" + dst + "~dict_new")
+    skip_nl()
+    if not is_op("}") {
+        var k0 = parse_expr()
+        expect_op(":")
+        var v0 = parse_expr()
+        var s0 = new_tmp()
+        p_emit_row("NV~" + s0 + "~dict_store~" + dst + "~" + k0 + "~" + v0)
+        while is_op(",") {
+            advance()
+            skip_nl()
+            var kk = parse_expr()
+            expect_op(":")
+            var vv = parse_expr()
+            var ss = new_tmp()
+            p_emit_row("NV~" + ss + "~dict_store~" + dst + "~" + kk + "~" + vv)
+        }
+    }
+    expect_op("}")
+    set_ty(dst, "d")
+    return dst
+}
+
+// 调用尾：name 已读，当前在 (
+def parse_call_tail(name) {
+    advance()  // (
+    var args = []
+    skip_nl()
+    if not is_op(")") {
+        args.append(parse_expr())
+        while is_op(",") {
+            advance()
+            skip_nl()
+            args.append(parse_expr())
+        }
+    }
+    expect_op(")")
+    var dst = new_tmp()
+    if is_builtin(name) {
+        emit_builtin_call(dst, name, args)
+        return dst
+    }
+    var line = "CL~" + dst + "~" + name
+    var i = 0
+    while i < len(args) {
+        set line = line + "~" + args[i]
+        set i = i + 1
+    }
+    p_emit_row(line)
+    return dst
+}
+
+// 点号尾：obj 已读，当前在 . ；处理 obj.method(args)
+def parse_dot_tail(obj) {
+    advance()  // .
+    var method = p_val()
+    advance()
+    if is_op("(") {
+        advance()  // (
+        var args = []
+        skip_nl()
+        if not is_op(")") {
+            args.append(parse_expr())
+            while is_op(",") {
+                advance()
+                skip_nl()
+                args.append(parse_expr())
+            }
+        }
+        expect_op(")")
+        if contains(g_class_meth, get_ty(obj) + "_" + method) {
+            var md = new_tmp()
+            var mline = "CL~" + md + "~" + get_ty(obj) + "_" + method + "~" + obj
+            var mii = 0
+            while mii < len(args) {
+                set mline = mline + "~" + args[mii]
+                set mii = mii + 1
+            }
+            p_emit_row(mline)
+            set_ty(md, "i")
+            return md
+        }
+        var dst = new_tmp()
+        var rt = method_rt(method)
+        var line = "NV~" + dst + "~" + rt + "~" + obj
+        var di = 0
+        while di < len(args) {
+            set line = line + "~" + args[di]
+            set di = di + 1
+        }
+        p_emit_row(line)
+        // append：按被追加元素类型升级容器（s->ls 字符串 list，d->ld dict list）
+        if rt == "list_append" {
+            var vty0 = get_ty(args[0])
+            if vty0 == "s" { set_ty(obj, "ls") }
+            if vty0 == "d" { set_ty(obj, "ld") }
+        }
+        return dst
+    }
+    // 枚举命名空间：Color.RED 在解析期折叠成整数常量
+    if is_enum(obj) {
+        var ev = enum_val(obj, method)
+        var ed = new_tmp()
+        p_emit_row("CN~" + ed + "~I~" + to_str(ev))
+        set_ty(ed, "i")
+        return ed
+    }
+    // 结构字段：obj 的静态类型是某个 struct
+    var si = struct_index(get_ty(obj))
+    if si >= 0 {
+        var fidx = struct_field_index(si, method)
+        if fidx >= 0 {
+            var it = new_tmp()
+            p_emit_row("CN~" + it + "~I~" + to_str(fidx))
+            var fd = new_tmp()
+            p_emit_row("NV~" + fd + "~list_get~" + obj + "~" + it)
+            // 字段类型：默认值文本前缀给出（I/F/S）
+            var dv2 = g_struct_defs[si][fidx]
+            var fty = "i"
+            if strcut(dv2, 0, 1) == "F" { set fty = "f" }
+            if strcut(dv2, 0, 1) == "S" { set fty = "s" }
+            set_ty(fd, fty)
+            return fd
+        }
+    }
+    return obj
+}
+
+// ---------- 语句 ----------
+def parse_stmt() {
+    skip_nl()
+    if is_key("struct") { return parse_struct() }
+    if is_key("enum") { return parse_enum() }
+    if is_key("match") { return parse_match() }
+    if is_key("switch") { return parse_match() }
+    if is_key("class") { return parse_class() }
+    if is_key("asm") { return parse_asm() }
+    if is_key("var") { return parse_var() }
+    if is_key("set") { return parse_set() }
+    if is_key("if") { return parse_if() }
+    if is_key("while") { return parse_while() }
+    if is_key("for") { return parse_for() }
+    if is_key("break") { advance(); p_emit_row("JP~" + cur_break_label()); return 0 }
+    if is_key("continue") { advance(); p_emit_row("JP~" + cur_cont_label()); return 0 }
+    if is_key("return") { return parse_return() }
+    var pv = p_val()
+    if is_key("print") { return parse_print() }
+    if is_op("{") { return parse_brace_stmts() }
+    if p_type() == 9 { return 0 }
+    if p_type() == 0 and peek_is_op("=") { return parse_expr_stmt() }
+    if p_type() == 0 and not (peek_is_op("(") or peek_is_op("[") or peek_is_op(".") or peek_is_op("+=") or peek_is_op("-=")) {
+        perr("unexpected statement starting at '" + p_val() + "'", 2)
+    }
+    // 赋值 / 表达式 / 复合赋值
+    return parse_expr_stmt()
+}
+
+def parse_var() {
+    advance()  // var
+    var name = p_val()
+    advance()
+    expect_op("=")
+    var val = parse_expr()
+    p_emit_row("DCL~" + name + "~" + val)
+    set_ty(name, get_ty(val))
+    return 0
+}
+
+def parse_set() {
+    advance()  // set
+    var obj = p_val()
+    advance()
+    if is_op(".") {
+        advance()
+        var fld = p_val()
+        advance()
+        expect_op("=")
+        var val = parse_expr()
+        var si3 = struct_index(get_ty(obj))
+        if si3 >= 0 {
+            var fi3 = struct_field_index(si3, fld)
+            if fi3 >= 0 {
+                var it3 = new_tmp()
+                p_emit_row("CN~" + it3 + "~I~" + to_str(fi3))
+                var rs3 = new_tmp()
+                p_emit_row("NV~" + rs3 + "~list_store~" + obj + "~" + it3 + "~" + val)
+            }
+        }
+        return 0
+    }
+    if is_op("[") {
+        advance()  // [
+        skip_nl()
+        var idx = parse_expr()
+        expect_op("]")
+        expect_op("=")
+        var val = parse_expr()
+        var dst = new_tmp()
+        if get_ty(obj) == "d" {
+            p_emit_row("NV~" + dst + "~dict_store~" + obj + "~" + idx + "~" + val)
+        } else {
+            p_emit_row("NV~" + dst + "~list_store~" + obj + "~" + idx + "~" + val)
+        }
+        return 0
+    }
+    expect_op("=")
+    var val = parse_expr()
+    p_emit_row("ST~" + obj + "~" + val)
+    return 0
+}
+
+def parse_expr_stmt() {
+    var name = parse_expr()
+    // 复合赋值
+    if is_op("+=") or is_op("-=") or is_op("*=") or is_op("/=") or is_op("%=") {
+        var op = p_val()
+        advance()
+        var r = parse_expr()
+        var base_op = strcut(op, 0, 1)
+        var dst = new_tmp()
+        p_emit_row("BO~" + dst + "~" + base_op + "~" + name + "~" + r)
+        p_emit_row("ST~" + name + "~" + dst)
+        return 0
+    }
+    // 普通赋值 name = expr
+    if is_op("=") {
+        advance()
+        var val = parse_expr()
+        p_emit_row("ST~" + name + "~" + val)
+        return 0
+    }
+    return 0
+}
+
+def parse_return() {
+    advance()  // return
+    if p_type() == 5 or p_type() == 9 {
+        p_emit_row("RT~0")
+        return 0
+    }
+    var val = parse_expr()
+    p_emit_row("RT~" + val)
+    return 0
+}
+
+def parse_print() {
+    advance()  // print
+    expect_op("(")
+    skip_nl()
+    var val = parse_expr()
+    if is_op(",") {
+        // 多参数：逐个不换行输出，参数之间补空格，最后换行
+        p_emit_row("PRW~" + val)
+        while is_op(",") {
+            advance()
+            skip_nl()
+            var sp = new_tmp()
+            p_emit_row("CN~" + sp + "~S~ ")
+            p_emit_row("PRW~" + sp)
+            var nx = parse_expr()
+            p_emit_row("PRW~" + nx)
+        }
+        expect_op(")")
+        p_emit_row("PN")
+        return 0
+    }
+    expect_op(")")
+    p_emit_row("PR~" + val)
+    return 0
+}
+
+// ---------- asm 块：把指令原样收进 NIR（一行一条） ----------
+// 前端只负责拼装文本，指令语义与编码全部交给 codegen 的 emit_asm。
+// 这样 asm 永远和编译器自己的发射器走同一套编码，不会出现第三份汇编器。
+def parse_asm() {
+    advance()  // asm
+    skip_nl()
+    expect_op("{")
+    skip_nl()
+    while not is_op("}") {
+        if p_type() == 9 { perr("unterminated asm block", 2) }
+        var line = ""
+        var prev = ""
+        while p_type() != 5 and not is_op("}") and p_type() != 9 {
+            var v = p_val()
+            var sep = " "
+            if len(line) == 0 { set sep = "" }
+            if v == "," or v == ":" or v == "]" { set sep = "" }
+            if prev == "[" { set sep = "" }
+            set line = line + sep + v
+            set prev = v
+            advance()
+        }
+        if len(line) > 0 { p_emit_row("AS~" + line) }
+        skip_nl()
+    }
+    expect_op("}")
+    return 0
+}
+
+// if/elif/else
+def parse_if() {
+    advance()  // if
+    var end_label = new_label()
+    return parse_if_branch(end_label)
+}
+
+def parse_if_branch(end_label) {
+    var cond = parse_expr()
+    var false_label = new_label()
+    p_emit_row("JF~" + cond + "~" + false_label)
+    parse_brace_stmts()
+    p_emit_row("JP~" + end_label)
+    p_emit_row("LB~" + false_label)
+    skip_nl()
+    if is_key("elif") {
+        advance()
+        return parse_if_branch(end_label)
+    }
+    if is_key("else") {
+        advance()
+        skip_nl()
+        if is_key("if") {
+            advance()
+            return parse_if_branch(end_label)
+        }
+        parse_brace_stmts()
+    }
+    p_emit_row("LB~" + end_label)
+    return 0
+}
+
+def parse_while() {
+    var guard_label = new_label()
+    var done_label = new_label()
+    var cont_label = new_label()
+    advance()  // while
+    g_loop_brk.append(done_label)
+    g_loop_cont.append(cont_label)
+    p_emit_row("LB~" + guard_label)
+    var cond = parse_expr()
+    p_emit_row("JF~" + cond + "~" + done_label)
+    parse_brace_stmts()
+    p_emit_row("LB~" + cont_label)
+    p_emit_row("JP~" + guard_label)
+    p_emit_row("LB~" + done_label)
+    set g_loop_brk = remove_last(g_loop_brk)
+    set g_loop_cont = remove_last(g_loop_cont)
+    return 0
+}
+
+// for item in list { ... }：硬编码 list_len + list_get 展开为索引 while
+def parse_for() {
+    advance()  // for
+    var item = p_val()
+    advance()
+    expect_key("in")
+    var lst = parse_expr()
+    var n = new_tmp()
+    var i = new_tmp()
+    var one = new_tmp()
+    var cond = new_tmp()
+    var elem = new_tmp()
+    var inc = new_tmp()
+    var guard = new_label()
+    var done = new_label()
+    var contl = new_label()
+    g_loop_brk.append(done)
+    g_loop_cont.append(contl)
+    p_emit_row("NV~" + n + "~list_len~" + lst)
+    set_ty(n, "i")
+    p_emit_row("CN~" + i + "~I~0")
+    set_ty(i, "i")
+    p_emit_row("CN~" + one + "~I~1")
+    p_emit_row("LB~" + guard)
+    p_emit_row("BO~" + cond + "~<~" + i + "~" + n)
+    p_emit_row("JF~" + cond + "~" + done)
+    p_emit_row("NV~" + elem + "~list_get~" + lst + "~" + i)
+    p_emit_row("ST~" + item + "~" + elem)
+    parse_brace_stmts()
+    p_emit_row("LB~" + contl)
+    p_emit_row("BO~" + inc + "~+~" + i + "~" + one)
+    p_emit_row("ST~" + i + "~" + inc)
+    p_emit_row("JP~" + guard)
+    p_emit_row("LB~" + done)
+    set g_loop_brk = remove_last(g_loop_brk)
+    set g_loop_cont = remove_last(g_loop_cont)
+    return 0
+}
+
+// 花括号语句序列：当前在 {，消费到 }
+def parse_brace_stmts() {
+    skip_nl()
+    expect_op("{")
+    skip_nl()
+    while not is_op("}") {
+        if p_type() == 9 { break }
+        parse_stmt()
+        skip_nl()
+    }
+    expect_op("}")
+    return 0
+}
+
+// ---------- 函数定义 ----------
+def parse_def() {
+    advance()  // def
+    var name = p_val()
+    advance()
+    if not contains(g_fn_defs, name) { g_fn_defs.append(name) }
+    var params = []
+    expect_op("(")
+    skip_nl()
+    if not is_op(")") {
+        params.append(p_val())
+        advance()
+        while is_op(",") {
+            advance()
+            skip_nl()
+            params.append(p_val())
+            advance()
+        }
+    }
+    skip_nl()
+    expect_op(")")
+    // 函数段输出
+    var saved = g_cur
+    var saved_fn = g_cur_fn
+    set g_cur = g_fn_nir
+    set g_cur_fn = name
+    var header = "FN~" + name
+    var i = 0
+    while i < len(params) {
+        set header = header + "~" + params[i]
+        set i = i + 1
+    }
+    g_cur.append(header)
+    parse_brace_stmts()
+    g_cur.append("EN")
+    set g_cur = saved
+    set g_cur_fn = saved_fn
+    return 0
+}
+
+// ---------- struct / enum / match ----------
+def parse_struct() {
+    advance()  // struct
+    var sname = p_val()
+    advance()
+    var fields = []
+    var defs = []
+    skip_nl()
+    expect_op("{")
+    skip_nl()
+    while not is_op("}") and p_type() != 9 {
+        if is_key("var") {
+            advance()
+            var f = p_val()
+            advance()
+            var dv = "I~0"
+            if is_op("=") {
+                advance()
+                if p_type() == 2 {
+                    var raw = p_val()
+                    advance()
+                    if has_dot(raw) { set dv = "F~" + raw } else { set dv = "I~" + raw }
+                } else if p_type() == 3 {
+                    var rs = p_val()
+                    advance()
+                    set dv = "S~" + esc_str(rs)
+                } else {
+                    parse_expr()
+                }
+            }
+            fields.append(f)
+            defs.append(dv)
+        } else {
+            parse_stmt()
+        }
+        skip_nl()
+    }
+    expect_op("}")
+    g_struct_names.append(sname)
+    g_struct_fields.append(fields)
+    g_struct_defs.append(defs)
+    return 0
+}
+
+def parse_class_method(cname) {
+    advance()  // def
+    var mname = p_val()
+    advance()
+    var full = cname + "_" + mname
+    if not contains(g_fn_defs, full) { g_fn_defs.append(full) }
+    if not contains(g_class_meth, full) { g_class_meth.append(full) }
+    var params = ["self"]
+    expect_op("(")
+    skip_nl()
+    if not is_op(")") {
+        params.append(p_val())
+        advance()
+        while is_op(",") {
+            advance()
+            skip_nl()
+            params.append(p_val())
+            advance()
+        }
+    }
+    skip_nl()
+    expect_op(")")
+    var saved = g_cur
+    var saved_fn = g_cur_fn
+    set g_cur = g_fn_nir
+    set g_cur_fn = full
+    var header = "FN~" + full
+    var pi = 0
+    while pi < len(params) {
+        set header = header + "~" + params[pi]
+        set pi = pi + 1
+    }
+    g_cur.append(header)
+    set_ty("self", cname)
+    parse_brace_stmts()
+    set_ty("self", "")
+    g_cur.append("EN")
+    set g_cur = saved
+    set g_cur_fn = saved_fn
+    return 0
+}
+
+def parse_class() {
+    advance()  // class
+    var cname = p_val()
+    advance()
+    var cs = len(g_struct_names)
+    g_struct_names.append(cname)
+    g_struct_fields.append([])
+    g_struct_defs.append([])
+    var fields = []
+    var defs = []
+    skip_nl()
+    expect_op("{")
+    skip_nl()
+    while not is_op("}") and p_type() != 9 {
+        if is_key("var") {
+            advance()
+            var f = p_val()
+            advance()
+            var dv = "I~0"
+            if is_op("=") {
+                advance()
+                if p_type() == 2 {
+                    var raw = p_val()
+                    advance()
+                    if has_dot(raw) { set dv = "F~" + raw } else { set dv = "I~" + raw }
+                } else if p_type() == 3 {
+                    var rs = p_val()
+                    advance()
+                    set dv = "S~" + esc_str(rs)
+                } else {
+                    parse_expr()
+                }
+            }
+            fields.append(f)
+            defs.append(dv)
+            set g_struct_fields[cs] = fields
+            set g_struct_defs[cs] = defs
+        } else if is_key("def") {
+            parse_class_method(cname)
+        } else {
+            parse_stmt()
+        }
+        skip_nl()
+    }
+    expect_op("}")
+    set g_struct_fields[cs] = fields
+    set g_struct_defs[cs] = defs
+    return 0
+}
+
+def parse_enum() {
+    advance()  // enum
+    var en = p_val()
+    advance()
+    var mems = []
+    var vals = []
+    var next = 0
+    skip_nl()
+    expect_op("{")
+    skip_nl()
+    while not is_op("}") and p_type() != 9 {
+        var mn = p_val()
+        advance()
+        var mv = next
+        if is_op("=") {
+            advance()
+            if p_type() == 2 {
+                set mv = to_num(p_val())
+                advance()
+            } else {
+                parse_expr()
+            }
+        }
+        mems.append(mn)
+        vals.append(mv)
+        set next = mv + 1
+        if is_op(",") { advance() }
+        skip_nl()
+    }
+    expect_op("}")
+    g_enum_names.append(en)
+    g_enum_mems.append(mems)
+    g_enum_vals.append(vals)
+    return 0
+}
+
+// match 语句：按 case 常量比较，支持 case 变量名绑定与 default
+def parse_match() {
+    advance()  // match
+    var subj = parse_expr()
+    var endL = new_label()
+    skip_nl()
+    expect_op("{")
+    skip_nl()
+    while not is_op("}") and p_type() != 9 {
+        if is_key("case") {
+            advance()
+            skip_nl()
+            var bindName = ""
+            var patv = "0"
+            if p_type() == 0 and not peek_is_op(".") {
+                set bindName = p_val()
+                advance()
+            } else {
+                set patv = parse_expr()
+            }
+            var missL = new_label()
+            if bindName != "" {
+                p_emit_row("ST~" + bindName + "~" + subj)
+                parse_brace_stmts()
+                p_emit_row("JP~" + endL)
+            } else {
+                var cnd = new_tmp()
+                p_emit_row("BO~" + cnd + "~==~" + subj + "~" + patv)
+                p_emit_row("JF~" + cnd + "~" + missL)
+                parse_brace_stmts()
+                p_emit_row("JP~" + endL)
+                p_emit_row("LB~" + missL)
+            }
+        } else if is_key("default") {
+            advance()
+            skip_nl()
+            parse_brace_stmts()
+        } else {
+            parse_stmt()
+        }
+        skip_nl()
+    }
+    expect_op("}")
+    p_emit_row("LB~" + endL)
+    return 0
+}
+
+// ---------- 主入口 ----------
+def parse_program() {
+    set g_fn_nir = []
+    set g_main_nir = []
+    set g_fn_defs = []
+    set g_calls = []
+    set g_ty_names = []
+    set g_ty_vals = []
+    ty_init()
+    set g_struct_names = []
+    set g_struct_fields = []
+    set g_struct_defs = []
+    set g_class_meth = []
+    set g_enum_names = []
+    set g_enum_mems = []
+    set g_enum_vals = []
+    set g_tmp_n = 0
+    set g_lab_n = 0
+    set g_pos = 0
+    set g_cur = g_main_nir
+    set g_cur_fn = "__main"
+    g_main_nir.append("FN~__main")
+    while p_type() != 9 {
+        skip_nl()
+        if p_type() == 9 { break }
+        if is_key("def") {
+            parse_def()
+        } else {
+            parse_stmt()
+        }
+        skip_nl()
+    }
+    g_main_nir.append("EN")
+    var out = []
+    var fi = 0
+    while fi < len(g_fn_nir) {
+        out.append(g_fn_nir[fi])
+        set fi = fi + 1
+    }
+    var mi = 0
+    while mi < len(g_main_nir) {
+        out.append(g_main_nir[mi])
+        set mi = mi + 1
+    }
+    return out
+}

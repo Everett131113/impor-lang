@@ -72,7 +72,7 @@ def _fast_version() -> int:
     """不导入 lexer/parser/interpreter 的 version 快路径。"""
     root = os.path.dirname(os.path.abspath(__file__))
     print(f"Impor (I++) {__version__}")
-    print(f"  发布线: {__version__}（教学稳定线，语法已冻结；v6.x / 7.3.0 为历史实验线，不属于本发布）")
+    print(f"  发布线: {__version__}（5.17 起语法解冻：十一个面向对象关键字落地；v6.x / 7.3.0 为历史实验线，不属于本发布）")
     print(f"  平台: {sys.platform} | Python {sys.version.split()[0]}")
     tcc = os.path.join(root, "impor", "tcc", "win32", "tcc.exe")
     print("  C 后端: " + ("可用（tcc.exe）" if os.path.isfile(tcc) else "缺失"))

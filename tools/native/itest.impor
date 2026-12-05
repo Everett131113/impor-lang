@@ -1,0 +1,123 @@
+// tools/native/itest.impor — Impor 原生测试驱动
+// 用法：itest <n64c.exe> <tests.list>
+//
+// tests.list 每行：<case.impor>|<expected.txt>，以 # 开头的行忽略。
+// 对每个用例：编译 -> 运行（重定向 stdout+stderr）-> 与期望文件逐字节比较。
+// 退出码：0 全通过；1 有用例失败；5 清单或编译器缺失。
+
+import "_text.impor"
+
+// 归一化：逐行 trim（吃 CRLF 与行尾空白差异），去掉末尾空行后重连
+def normalize(txt) {
+    var lines = split_lines(txt)
+    var out = []
+    var i = 0
+    while i < len(lines) {
+        out.append(trim(lines[i]))
+        set i = i + 1
+    }
+    while len(out) > 0 {
+        if len(out[len(out) - 1]) == 0 {
+            set out = drop_last(out)
+        } else {
+            break
+        }
+    }
+    return join_lines(out)
+}
+
+def drop_last(xs) {
+    var out = []
+    var i = 0
+    while i < len(xs) - 1 {
+        out.append(xs[i])
+        set i = i + 1
+    }
+    return out
+}
+
+def run_case(cc, src, exp, idx) {
+    var exe = src + ".exe"
+    var out = src + ".out"
+    if fileexists(out) { filemv(out, out + ".old") }
+    var cc_cmd = "\"" + cc + "\" \"" + src + "\" \"" + exe + "\""
+    var rc = runwait(cc_cmd)
+    if rc != 0 or not fileexists(exe) {
+        print("[" + to_str(idx) + "] FAIL compile " + src + " rc=" + to_str(rc))
+        return 1
+    }
+    var run_cmd = "cmd /c \"" + exe + " > " + out + " 2>&1\""
+    var rc2 = runwait(run_cmd)
+    if not fileexists(out) {
+        print("[" + to_str(idx) + "] FAIL no output " + src)
+        return 1
+    }
+    var got = normalize(fileread(out))
+    if not fileexists(exp) {
+        print("[" + to_str(idx) + "] FAIL missing expected " + exp)
+        return 1
+    }
+    var want = normalize(fileread(exp))
+    if got == want {
+        print("[" + to_str(idx) + "] PASS " + src)
+        return 0
+    }
+    print("[" + to_str(idx) + "] FAIL " + src + " (rc=" + to_str(rc2) + ")")
+    var gl = split_lines(got)
+    var wl = split_lines(want)
+    var i = 0
+    while i < len(gl) and i < len(wl) {
+        if not str_eq(gl[i], wl[i]) {
+            print("    first diff line " + to_str(i + 1))
+            print("    got : " + gl[i])
+            print("    want: " + wl[i])
+            return 1
+        }
+        set i = i + 1
+    }
+    print("    length differs: got " + to_str(len(gl)) + " lines, want " + to_str(len(wl)))
+    return 1
+}
+
+def main_cli() {
+    var a = args()
+    if len(a) < 2 {
+        print("usage: itest <n64c.exe> <tests.list>")
+        return 0
+    }
+    var cc = a[0]
+    var list = a[1]
+    if not fileexists(cc) {
+        print("error: compiler not found: " + cc)
+        exit(5)
+    }
+    if not fileexists(list) {
+        print("error: test list not found: " + list)
+        exit(5)
+    }
+    var lines = split_lines(fileread(list))
+    var pass = 0
+    var fail = 0
+    var i = 0
+    while i < len(lines) {
+        var ln = trim(lines[i])
+        if len(ln) > 0 {
+            if strcut(ln, 0, 1) != "#" {
+                var bar = index_of(ln, "|")
+                if bar > 0 {
+                    var src = trim(strcut(ln, 0, bar))
+                    var exp = trim(strcut(ln, bar + 1, len(ln)))
+                    var r = run_case(cc, src, exp, i + 1)
+                    if r == 0 { set pass = pass + 1 } else { set fail = fail + 1 }
+                }
+            }
+        }
+        set i = i + 1
+    }
+    print("")
+    print("total " + to_str(pass + fail) + "  pass " + to_str(pass) + "  fail " + to_str(fail))
+    if fail > 0 { exit(1) }
+    return 0
+}
+
+main_cli()

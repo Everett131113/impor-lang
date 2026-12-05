@@ -1,0 +1,1 @@
+{"allow":["impor_bind_image.dll","impor_bind_sqlite3.dll","impor_bind_zlib.dll","impor_bind_http.dll","impor_bind_socket.dll","impor_bind_ipc.dll","impor_native.dll","msvcrt.dll","ws2_32.dll","kernel32.dll","user32.dll","gdi32.dll","shell32.dll","advapi32.dll","ucrtbase.dll","ntdll.dll","winmm.dll"]}

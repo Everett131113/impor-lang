@@ -257,6 +257,10 @@ _RULES = [
     (r"`print` 无括号|print 无括号",
      "print 是内建函数，不是语句关键字；无括号写法在 v4.0.0 已删除。继续放行会被拆成两条无副作用表达式，表现为 rc=0、零输出。",
      "改成唯一写法 print(表达式[, 表达式...])；例如 print(\"hello\") 或 print(x)。"),
+    (r"asm 汇编块",
+     "asm 是 v5.16.0 的汇编层，只由 native64 后端（n64c）实现；解释器和 C 后端不产出机器码，"
+     "所以不会把它翻译成 C。",
+     "换后端编译：n64c 源.impor 产物.exe；需要解释器调试时，先把 asm 块换成等价的普通 Impor 语句。"),
     (r"已删除的历史写法",
      "这个写法属于 v3.x 的兼容层，v4.0.0 已在词法/语法层物理删除，不再降级为其他 AST。",
      "按错误里的提示改成唯一写法：func → def、let/local → var、loop → while true、then → 冒号或大括号块、unless → if not、裸 print → print(...)。"),

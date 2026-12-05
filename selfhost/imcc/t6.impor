@@ -1,0 +1,27 @@
+def a(k)
+    var i = 0
+    var f = 0
+    while i < 3
+        print("f(" + str(k) + ") body i=" + str(i))
+        set i = i + 1
+    return i
+var x = a(1)
+if x == 3 { print("three") } else { print("bad") }
+var L = [3, 1, 2]
+arrappend(L, 5)
+print("len=" + str(len(L)) + " first=" + str(L[0]) + " last=" + str(L[3]))
+var D = {"a": 1, "b": 2}
+set D["c"] = 3
+set D["a"] = 10
+print("dict " + str(D["a"] + D["b"] + D["c"]) + " n=" + str(len(D)))
+print("has a=" + str(has_key(D, "a")) + " has z=" + str(has_key(D, "z")))
+for k in D
+    print("key " + k)
+var s = 0
+for v in L
+    set s = s + v
+print("sum=" + str(s))
+var parts = strsplit("a,b,c", ",")
+print("parts=" + str(len(parts)) + " p1=" + parts[1])
+if true { print("br1") }
+if false { print("br2") }

@@ -8,6 +8,55 @@ Impor (I++) 的版本变更记录。每条只列**用户可感知的变化**；�
 
 ## [未发布]
 
+### 5.16.0：asm 汇编层——Impor 变成汇编语言，但不必写得像汇编
+
+**唯一新增关键字 `asm`**（不新增同义写法，v3.5 语法冻结仍有效）。`asm { ... }` 是一个语句，
+块里写 x64 指令，可以放在函数体、`if` 分支、循环体或顶层 `__main`，也可以和高级语句交替混写。
+
+三条"不麻烦"的保证：
+
+- **变量名即操作数**：`mov rax, a` 直接读局部/全局变量，编译器按槽表或 `.data` 符号自动分派，
+  不用算 `[rbp-8*k]`。
+- **栈帧自动**：prologue/epilogue、参数落位、`add rsp`/`pop rbp` 全部生成；`ret` 就是"跳到本函数收尾"。
+- **标签自动隔离**：`loop:` 按函数加前缀，每个函数里都能叫同一个名字。
+
+指令面：`mov set lea` / `add sub and or xor cmp adc sbb` / `inc dec neg not` / `imul` / `shl shr` /
+`push pop` / `jmp` 与 `je jne jl jle jg jge jb jbe ja jae js jns jo jno jp jnp` / `call` / `ret` / `nop`；
+操作数支持寄存器（`rax`–`r15`）、立即数、变量、`[reg]` / `[reg ± disp]`、标签。
+
+验证：`examples/asm_demo.impor` 输出 `15 / 5050 / 48 / 105 / 105`；新编译器对 100 个 conformance
+用例的产物与旧版**逐字节一致**；新编译器自举 gen2 == gen3（287,232 B，`6776FC7B574C`）。
+
+已知边界：不支持 xmm 指令、`[reg+reg*scale]` 的 SIB 寻址；`call` 只按本机 ABI 传前 4 个参数。
+详见 `docs/asm-layer-5.16.0.md`。
+
+### 5.15.0：浮点、语法层、import、诊断、生态三件——自举从「内核」推到「整条链」
+
+这一版只做五件事，全部写在纯 `.impor` 里，不动 C 源、不加语法糖（v3.5 语法冻结仍有效）。
+
+**① 浮点（字面量 / 运算 / 打印）**：`3.14` 在编译器源码里不出现浮点常量——codegen 侧拆成
+`mov_imm32 + cvtsi2sd + divsd`，double 位型 8 字节，与整数共用栈槽，ABI 不变；比较走 `comisd + setcc`；
+打印走 `__rt_ftoa`（最多 6 位小数、裁尾零、整数值补 `.0`）。
+
+**② 语法层补齐 `for` / `switch` / `struct` / `enum` / `class`**：`range(n)` 内联成索引 while；
+多参 `print` 以单空格分隔；`struct` 支持 `new`/字段读写；`enum` 两种形态 + `Color.RED` 折叠；
+`match` 的 `case 常量` 与 `case v` 绑定；`switch` 是 `match` 的别名；`class` 的成员编译成
+`Class_method(self, ...)`，`obj.m(...)` 解析期定成直接调用，方法体内 `self` 有静态类型。
+
+**③ `import` 与模块解析**：词法前做文本包含式展开，相对当前文件目录、递归上限 8；缺文件 rc=5，
+`import` 语法错 rc=6。
+
+**④ 诊断**：`error: line N: 原因` + 退出码分类 0/2/3/4/5/6/9，不再靠 rc=7 猜。
+
+**⑤ 生态三件**：`tools/native` 下的 `ipm`（包管理）、`itest`（测试驱动）、`iedit`（命令行编辑器）
+全部用 Impor 写、由 `n64c` 编译。GUI 版 `Impor编辑器.exe` 仍是 PyInstaller 打包，**本轮未重写**，
+需要窗口/绘图绑定，如实记在这里。
+
+**破坏性变更**：`/` 一律是浮点除法（`7 / 2` 得 `3.5`），整除请用 `//`。
+
+**自举证据**：`n64c.exe` 已替换为由自己编出的 `s8_gen2`（256000 字节，SHA 前缀 `D0F142F43BBA`），
+gen2 与 gen3 字节完全相同；conformance **100/100**；import、诊断、`runwait` 实测符合预期。
+细节见 `docs/native64-5.15.0.md`。
 ### 5.13.0：后端能长期跑了，前端能读回 DOM 了——四件架构债一次清
 
 上一版之后我给出的结论是「后端只能算内测级、前端只是通路证明」。用户把四步原样贴回来并要求

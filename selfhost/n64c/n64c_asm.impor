@@ -7,6 +7,10 @@
 // ---------- 全局状态 ----------
 var g_code = []
 var g_labels = {}
+// 标签表的分桶索引：dict 的 get/set 在 native64 上是“键 list 线性扫描”，
+// 标签数上千后每次插入/查找都会退化成 O(n^2)。改成 512 个桶，桶内只比少量候选。
+var g_lab_bk = []
+var g_lab_bv = []
 var g_fix_start = []
 var g_fix_at = []
 var g_fix_target = []
@@ -34,6 +38,66 @@ def asm_reset() {
     set g_fix_ex = []
     set g_extern = []
     set g_label_names = []
+    set g_lab_bk = lab_bkt_new()
+    set g_lab_bv = lab_bkt_new()
+}
+
+// ---------- 标签表（哈希分桶，语义与 g_labels 字典一致：同名后写覆盖） ----------
+def lb_hash(name) {
+    var h = 0
+    var i = 0
+    var ln = len(name)
+    while i < ln {
+        set h = h * 33 + ord(strcut(name, i, i + 1))
+        set h = h % 512
+        set i = i + 1
+    }
+    return h
+}
+
+def lab_bkt_new() {
+    var a = []
+    var i = 0
+    while i < 512 {
+        a.append([])
+        set i = i + 1
+    }
+    return a
+}
+
+def lab_put(name, off) {
+    if len(g_lab_bk) == 0 { set g_lab_bk = lab_bkt_new(); set g_lab_bv = lab_bkt_new() }
+    var h = lb_hash(name)
+    var ns = g_lab_bk[h]
+    var vs = g_lab_bv[h]
+    var i = 0
+    while i < len(ns) {
+        if str_eq(ns[i], name) {
+            set vs[i] = off
+            set g_lab_bv[h] = vs
+            return 0
+        }
+        set i = i + 1
+    }
+    ns.append(name)
+    vs.append(off)
+    set g_lab_bk[h] = ns
+    set g_lab_bv[h] = vs
+    return 0
+}
+
+// 未命中返回 -1
+def lab_get(name) {
+    if len(g_lab_bk) == 0 { return -1 }
+    var h = lb_hash(name)
+    var ns = g_lab_bk[h]
+    var vs = g_lab_bv[h]
+    var i = 0
+    while i < len(ns) {
+        if str_eq(ns[i], name) { return vs[i] }
+        set i = i + 1
+    }
+    return -1
 }
 
 // 低 3 位（替代 x & 7）
@@ -124,22 +188,25 @@ def xor_rr(dst, src) {
 }
 
 // ---------- 小端字节追加（纯算术，支持负数补码） ----------
+// 逐字节小端发射，只用 256（安全小常量），避免 2^32 被 32 位立即数截断
 def append_le32(v) {
-    var q0 = v
-    g_code.append(q0 % 256)
-    var q1 = div(q0, 256)
-    g_code.append(q1 % 256)
-    var q2 = div(q1, 256)
-    g_code.append(q2 % 256)
-    var q3 = div(q2, 256)
-    g_code.append(q3 % 256)
+    var x = v
+    var i = 0
+    while i < 4 {
+        g_code.append(x % 256)
+        set x = div(x, 256)
+        set i = i + 1
+    }
 }
 
 def append_le64(v) {
-    var lo = v % 4294967296
-    var hi = div(v, 4294967296)
-    append_le32(lo)
-    append_le32(hi)
+    var x = v
+    var i = 0
+    while i < 8 {
+        g_code.append(x % 256)
+        set x = div(x, 256)
+        set i = i + 1
+    }
 }
 
 // ---------- 立即数 ----------
@@ -239,7 +306,8 @@ def load_byte(dst, base, disp) {
 }
 
 def store_byte(src, base, disp) {
-    emit_rex(false, src, 0, base)
+    // 字节操作强制 REX：reg low3=4/5/6/7 需 REX 才能选 SPL/BPL/SIL/DIL
+    emit_rex(true, src, 0, base)
     g_code.append(136)
     mem_modrm(src, base, disp)
 }
@@ -307,21 +375,26 @@ def load_byte_idx(dst, base, index, scale, disp) {
 }
 
 def store_byte_idx(src, base, index, scale, disp) {
-    emit_rex(false, src, index, base)
+    // 字节操作强制 REX（同 store_byte）
+    emit_rex(true, src, index, base)
     g_code.append(136)
     sib_modrm(src, base, index, scale, disp)
 }
 
 // ---------- 标签 / 外部符号 ----------
 def label(name) {
-    set g_labels[name] = here()
+    lab_put(name, here())
     g_label_names.append(name)
+}
+
+def has_label(name) {
+    return lab_get(name) >= 0
 }
 
 def add_extern(name) {
     var found = false
     for s in g_extern {
-        if s == name { set found = true }
+        if str_eq(s, name) { set found = true }
     }
     if !found {
         g_extern.append(name)
@@ -425,7 +498,7 @@ def contains_name(lst, v) {
     var j = 0
     var tot = len(lst)
     while j < tot {
-        if lst[j] == v { return true }
+        if str_eq(lst[j], v) { return true }
         set j = j + 1
     }
     return false
@@ -443,15 +516,10 @@ def finish() {
             if !contains_name(g_label_names, target) {
                 exit(7)
             }
-            var k = 0
-            var foundkey = target
-            while k < len(g_label_names) {
-                if g_label_names[k] == target {
-                    set foundkey = g_label_names[k]
-                }
-                set k = k + 1
+            var lab = lab_get(target)
+            if lab < 0 {
+                exit(7)
             }
-            var lab = g_labels[foundkey]
             var disp = lab - (at + length)
             if length == 1 {
                 if disp < -128 { exit(1) }

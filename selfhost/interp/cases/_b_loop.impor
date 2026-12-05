@@ -1,0 +1,6 @@
+var s = 0
+var i = 0
+while i < 100000
+    set s = s + i
+    set i = i + 1
+print(s)

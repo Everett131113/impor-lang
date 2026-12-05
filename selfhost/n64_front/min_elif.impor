@@ -1,0 +1,20 @@
+def f(k) {
+  while k < 10 {
+    if k == 1 {
+      set k = k + 1
+    } else if k == 2 and k == 2 {
+      while k < 5 and k == 2 {
+        set k = k + 1
+      }
+    } else if k == 3 {
+      set k = k
+    } else {
+      set k = k + 1
+    }
+    set k = k + 1
+  }
+  return k
+}
+def g() {
+  return 1
+}

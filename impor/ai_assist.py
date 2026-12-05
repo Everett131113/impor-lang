@@ -12,7 +12,8 @@ from __future__ import annotations
 import json
 import os
 import re
-import urllib.request
+# 5.17.0：urllib 只在真正发请求时导入。urllib.request 会连带拉起 email/http/socket
+# 一大串标准库，实测占编辑器启动 0.4s，而 AI 助手默认是关的。
 
 DEFAULT_ENDPOINT = "https://api.openai.com/v1/chat/completions"
 DEFAULT_MODEL = "gpt-4o-mini"
@@ -241,6 +242,7 @@ def _request_headers(cfg):
 
 def request_suggestion(cfg, action, code, filename="", language="impor", opener=None):
     """发出一次非流式请求；opener 可注入测试，默认 urllib.request.urlopen。"""
+    import urllib.request  # 5.17.0：按需导入，别拖慢启动
     cfg, messages, truncated = _prepare_request(cfg, action, code, filename, language)
     body = json.dumps({
         "model": cfg.get("model"),
@@ -328,6 +330,7 @@ def request_suggestion_stream(cfg, action, code, filename="", language="impor",
     """
     if cancel_event is not None and cancel_event.is_set():
         raise AICancelled("已取消")
+    import urllib.request  # 5.17.0：按需导入，别拖慢启动
     cfg, messages, truncated = _prepare_request(cfg, action, code, filename, language)
     body = json.dumps({
         "model": cfg.get("model"),

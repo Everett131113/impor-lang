@@ -1,0 +1,8 @@
+FN~__main
+NV~t1~list_new
+ST~xs~t1
+CN~t2~I~1
+NV~t3~list_append~xs~t2
+NV~t4~list_len~xs
+PR~t4
+EN

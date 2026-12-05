@@ -1,0 +1,6039 @@
+// n64c_asm.impor — Impor 版 x86-64 指令编码器（对照 x64asm.py 逐函数移植）
+// 用模块全局 g_code（int list）累积机器码字节，最后经 filewritebytes 输出。
+// 本子集前端不支持按位 & | ^ ~ 与移位 << >>，// 被注释占用，且只支持十进制数字；
+// 一律改用纯算术：div 内建做整数除法、% 取模（floor，非负）、* 乘、+ 合。
+// div 与 % 均为 floor 语义，故小端追加/回填天然支持负数补码。
+
+// ---------- 全局状态 ----------
+var g_code = []
+var g_labels = {}
+// 标签表的分桶索引：dict 的 get/set 在 native64 上是“键 list 线性扫描”，
+// 标签数上千后每次插入/查找都会退化成 O(n^2)。改成 512 个桶，桶内只比少量候选。
+var g_lab_bk = []
+var g_lab_bv = []
+var g_fix_start = []
+var g_fix_at = []
+var g_fix_target = []
+var g_fix_len = []
+var g_fix_ex = []
+var g_extern = []
+var g_label_names = []
+
+// ---------- 基础 ----------
+def e1(b) {
+    g_code.append(b)
+}
+
+def here() {
+    return len(g_code)
+}
+
+def asm_reset() {
+    set g_code = []
+    set g_labels = {}
+    set g_fix_start = []
+    set g_fix_at = []
+    set g_fix_target = []
+    set g_fix_len = []
+    set g_fix_ex = []
+    set g_extern = []
+    set g_label_names = []
+    set g_lab_bk = lab_bkt_new()
+    set g_lab_bv = lab_bkt_new()
+}
+
+// ---------- 标签表（哈希分桶，语义与 g_labels 字典一致：同名后写覆盖） ----------
+def lb_hash(name) {
+    var h = 0
+    var i = 0
+    var ln = len(name)
+    while i < ln {
+        set h = h * 33 + ord(strcut(name, i, i + 1))
+        set h = h % 512
+        set i = i + 1
+    }
+    return h
+}
+
+def lab_bkt_new() {
+    var a = []
+    var i = 0
+    while i < 512 {
+        a.append([])
+        set i = i + 1
+    }
+    return a
+}
+
+def lab_put(name, off) {
+    if len(g_lab_bk) == 0 { set g_lab_bk = lab_bkt_new(); set g_lab_bv = lab_bkt_new() }
+    var h = lb_hash(name)
+    var ns = g_lab_bk[h]
+    var vs = g_lab_bv[h]
+    var i = 0
+    while i < len(ns) {
+        if str_eq(ns[i], name) {
+            set vs[i] = off
+            set g_lab_bv[h] = vs
+            return 0
+        }
+        set i = i + 1
+    }
+    ns.append(name)
+    vs.append(off)
+    set g_lab_bk[h] = ns
+    set g_lab_bv[h] = vs
+    return 0
+}
+
+// 未命中返回 -1
+def lab_get(name) {
+    if len(g_lab_bk) == 0 { return -1 }
+    var h = lb_hash(name)
+    var ns = g_lab_bk[h]
+    var vs = g_lab_bv[h]
+    var i = 0
+    while i < len(ns) {
+        if str_eq(ns[i], name) { return vs[i] }
+        set i = i + 1
+    }
+    return -1
+}
+
+// 低 3 位（替代 x & 7）
+def low3(x) {
+    return x % 8
+}
+
+// REX 前缀（对照 x64asm _emit_rex / _rex）
+def emit_rex(w, r, x, b) {
+    var hr = r >= 8
+    var hx = x >= 8
+    var hb = b >= 8
+    var need = w
+    if hr { set need = true }
+    if hx { set need = true }
+    if hb { set need = true }
+    if need {
+        var v = 64
+        if w { set v = v + 8 }
+        if hr { set v = v + 4 }
+        if hx { set v = v + 2 }
+        if hb { set v = v + 1 }
+        g_code.append(v)
+    }
+}
+
+// ModR/M 寄存器-寄存器（对照 _modrm_rr）
+def modrm_rr(reg, rm) {
+    return 192 + low3(reg) * 8 + low3(rm)
+}
+
+// ALU /digit 编号（对照 _ALU_DIGIT）
+def alu_digit(op) {
+    if op == "add" { return 0 }
+    if op == "or" { return 1 }
+    if op == "adc" { return 2 }
+    if op == "sbb" { return 3 }
+    if op == "and" { return 4 }
+    if op == "sub" { return 5 }
+    if op == "xor" { return 6 }
+    return 7
+}
+
+// 条件码编号（对照 CC）
+def cc_bits(cond) {
+    if cond == "jo" { return 0 }
+    if cond == "jno" { return 1 }
+    if cond == "jb" { return 2 }
+    if cond == "jae" { return 3 }
+    if cond == "je" { return 4 }
+    if cond == "jne" { return 5 }
+    if cond == "jbe" { return 6 }
+    if cond == "ja" { return 7 }
+    if cond == "js" { return 8 }
+    if cond == "jns" { return 9 }
+    if cond == "jp" { return 10 }
+    if cond == "jnp" { return 11 }
+    if cond == "jl" { return 12 }
+    if cond == "jge" { return 13 }
+    if cond == "jle" { return 14 }
+    return 15
+}
+
+// scale 编码（对照 _SCALE_BITS）
+def scale_bits(scale) {
+    if scale == 1 { return 0 }
+    if scale == 2 { return 1 }
+    if scale == 4 { return 2 }
+    return 3
+}
+
+// ---------- 寄存器-寄存器 ----------
+def alu_rr(op, dst, src) {
+    var digit = alu_digit(op)
+    emit_rex(true, src, 0, dst)
+    g_code.append(1 + digit * 8)
+    g_code.append(modrm_rr(src, dst))
+}
+
+def mov_rr(dst, src) {
+    emit_rex(true, src, 0, dst)
+    g_code.append(137)
+    g_code.append(modrm_rr(src, dst))
+}
+
+def xor_rr(dst, src) {
+    alu_rr("xor", dst, src)
+}
+
+// ---------- 小端字节追加（纯算术，支持负数补码） ----------
+// 逐字节小端发射，只用 256（安全小常量），避免 2^32 被 32 位立即数截断
+def append_le32(v) {
+    var x = v
+    var i = 0
+    while i < 4 {
+        g_code.append(x % 256)
+        set x = div(x, 256)
+        set i = i + 1
+    }
+}
+
+def append_le64(v) {
+    var x = v
+    var i = 0
+    while i < 8 {
+        g_code.append(x % 256)
+        set x = div(x, 256)
+        set i = i + 1
+    }
+}
+
+// ---------- 立即数 ----------
+def mov_imm64(dst, value) {
+    emit_rex(true, 0, 0, dst)
+    g_code.append(184 + low3(dst))
+    append_le64(value)
+}
+
+def mov_imm32(dst, value) {
+    emit_rex(false, 0, 0, dst)
+    g_code.append(184 + low3(dst))
+    append_le32(value)
+}
+
+def is_i8(v) {
+    if v >= -128 {
+        if v <= 127 { return true }
+    }
+    return false
+}
+
+def alu_ri(op, dst, value) {
+    var digit = alu_digit(op)
+    if is_i8(value) {
+        emit_rex(true, 0, 0, dst)
+        g_code.append(131)
+        g_code.append(192 + digit * 8 + low3(dst))
+        g_code.append(value % 256)
+    } else {
+        emit_rex(true, 0, 0, dst)
+        g_code.append(129)
+        g_code.append(192 + digit * 8 + low3(dst))
+        append_le32(value)
+    }
+}
+
+// ---------- 内存 ModR/M（对照 _mem_modrm） ----------
+def mem_modrm(reg, base, disp) {
+    var b = low3(base)
+    var use_sib = b == 4
+    var mod = 0
+    if disp == 0 && b != 5 {
+        set mod = 0
+    } else {
+        if disp >= -128 && disp <= 127 {
+            set mod = 1
+        } else {
+            set mod = 2
+        }
+    }
+    var rmfield = b
+    if use_sib { set rmfield = 4 }
+    g_code.append(mod * 64 + low3(reg) * 8 + rmfield)
+    if use_sib {
+        g_code.append(32 + b)
+    }
+    if mod == 1 {
+        g_code.append(disp % 256)
+    }
+    if mod == 2 {
+        append_le32(disp)
+    }
+}
+
+def load(dst, base, disp) {
+    emit_rex(true, dst, 0, base)
+    g_code.append(139)
+    mem_modrm(dst, base, disp)
+}
+
+def store(src, base, disp) {
+    emit_rex(true, src, 0, base)
+    g_code.append(137)
+    mem_modrm(src, base, disp)
+}
+
+def alu_mem(op, src, base, disp) {
+    var digit = alu_digit(op)
+    emit_rex(true, src, 0, base)
+    g_code.append(1 + digit * 8)
+    mem_modrm(src, base, disp)
+}
+
+def store_imm32(base, disp, value) {
+    emit_rex(false, 0, 0, base)
+    g_code.append(199)
+    mem_modrm(0, base, disp)
+    append_le32(value)
+}
+
+def load_byte(dst, base, disp) {
+    emit_rex(true, dst, 0, base)
+    g_code.append(15)
+    g_code.append(182)
+    mem_modrm(dst, base, disp)
+}
+
+def store_byte(src, base, disp) {
+    // 字节操作强制 REX：reg low3=4/5/6/7 需 REX 才能选 SPL/BPL/SIL/DIL
+    emit_rex(true, src, 0, base)
+    g_code.append(136)
+    mem_modrm(src, base, disp)
+}
+
+def load_word16(dst, base, disp) {
+    emit_rex(true, dst, 0, base)
+    g_code.append(15)
+    g_code.append(183)
+    mem_modrm(dst, base, disp)
+}
+
+def store_word16(src, base, disp) {
+    g_code.append(102)
+    emit_rex(false, src, 0, base)
+    g_code.append(137)
+    mem_modrm(src, base, disp)
+}
+
+def lea_mem(dst, base, disp) {
+    emit_rex(true, dst, 0, base)
+    g_code.append(141)
+    mem_modrm(dst, base, disp)
+}
+
+// ---------- SIB 索引寻址（对照 _sib_modrm） ----------
+def sib_modrm(reg, base, index, scale, disp) {
+    var b = low3(base)
+    var mod = 0
+    if disp == 0 && b != 5 {
+        set mod = 0
+    } else {
+        if disp >= -128 && disp <= 127 {
+            set mod = 1
+        } else {
+            set mod = 2
+        }
+    }
+    g_code.append(mod * 64 + low3(reg) * 8 + 4)
+    g_code.append(scale_bits(scale) * 64 + low3(index) * 8 + b)
+    if mod == 1 {
+        g_code.append(disp % 256)
+    }
+    if mod == 2 {
+        append_le32(disp)
+    }
+}
+
+def load_idx(dst, base, index, scale, disp) {
+    emit_rex(true, dst, index, base)
+    g_code.append(139)
+    sib_modrm(dst, base, index, scale, disp)
+}
+
+def store_idx(src, base, index, scale, disp) {
+    emit_rex(true, src, index, base)
+    g_code.append(137)
+    sib_modrm(src, base, index, scale, disp)
+}
+
+def load_byte_idx(dst, base, index, scale, disp) {
+    emit_rex(true, dst, index, base)
+    g_code.append(15)
+    g_code.append(182)
+    sib_modrm(dst, base, index, scale, disp)
+}
+
+def store_byte_idx(src, base, index, scale, disp) {
+    // 字节操作强制 REX（同 store_byte）
+    emit_rex(true, src, index, base)
+    g_code.append(136)
+    sib_modrm(src, base, index, scale, disp)
+}
+
+// ---------- 标签 / 外部符号 ----------
+def label(name) {
+    lab_put(name, here())
+    g_label_names.append(name)
+}
+
+def has_label(name) {
+    return lab_get(name) >= 0
+}
+
+def add_extern(name) {
+    var found = false
+    for s in g_extern {
+        if str_eq(s, name) { set found = true }
+    }
+    if !found {
+        g_extern.append(name)
+    }
+}
+
+// ---------- 相对偏移控制流（对照 rel32 / call / jmp / jcc） ----------
+def rel32(opcode, target) {
+    var start = here()
+    for ob in opcode {
+        g_code.append(ob)
+    }
+    g_fix_start.append(start)
+    g_fix_at.append(here())
+    g_fix_target.append(target)
+    g_fix_len.append(4)
+    g_fix_ex.append(false)
+    g_code.append(0)
+    g_code.append(0)
+    g_code.append(0)
+    g_code.append(0)
+}
+
+def call(target) {
+    rel32([232], target)
+}
+
+def jmp(target) {
+    rel32([233], target)
+}
+
+def jcc(cond, target) {
+    rel32([15, 128 + cc_bits(cond)], target)
+}
+
+def loop_rel8(target) {
+    var start = here()
+    g_code.append(226)
+    g_fix_start.append(start)
+    g_fix_at.append(here())
+    g_fix_target.append(target)
+    g_fix_len.append(1)
+    g_fix_ex.append(false)
+    g_code.append(0)
+}
+
+// ---------- rip 相对（外部 IAT / 数据符号） ----------
+def rip_fixup(op0, op1, target) {
+    var start = here()
+    g_code.append(op0)
+    g_code.append(op1)
+    g_fix_start.append(start)
+    g_fix_at.append(here())
+    g_fix_target.append(target)
+    g_fix_len.append(4)
+    g_fix_ex.append(true)
+    add_extern(target)
+    g_code.append(0)
+    g_code.append(0)
+    g_code.append(0)
+    g_code.append(0)
+}
+
+def call_rip(target) {
+    rip_fixup(255, 21, target)
+}
+
+def jmp_rip(target) {
+    rip_fixup(255, 37, target)
+}
+
+def lea_rip(dst, target) {
+    var start = here()
+    emit_rex(true, dst, 0, 5)
+    g_code.append(141)
+    g_code.append(low3(dst) * 8 + 5)
+    g_fix_start.append(start)
+    g_fix_at.append(here())
+    g_fix_target.append(target)
+    g_fix_len.append(4)
+    g_fix_ex.append(true)
+    add_extern(target)
+    g_code.append(0)
+    g_code.append(0)
+    g_code.append(0)
+    g_code.append(0)
+}
+
+// ---------- 回填（对照 finish） ----------
+def patch32(at, disp) {
+    set g_code[at] = disp % 256
+    var q1 = div(disp, 256)
+    set g_code[at + 1] = q1 % 256
+    var q2 = div(q1, 256)
+    set g_code[at + 2] = q2 % 256
+    var q3 = div(q2, 256)
+    set g_code[at + 3] = q3 % 256
+}
+
+def contains_name(lst, v) {
+    var j = 0
+    var tot = len(lst)
+    while j < tot {
+        if str_eq(lst[j], v) { return true }
+        set j = j + 1
+    }
+    return false
+}
+
+def finish() {
+    var n = len(g_fix_at)
+    var i = 0
+    while i < n {
+        var is_ex = g_fix_ex[i]
+        if !is_ex {
+            var target = g_fix_target[i]
+            var at = g_fix_at[i]
+            var length = g_fix_len[i]
+            if !contains_name(g_label_names, target) {
+                exit(7)
+            }
+            var lab = lab_get(target)
+            if lab < 0 {
+                exit(7)
+            }
+            var disp = lab - (at + length)
+            if length == 1 {
+                if disp < -128 { exit(1) }
+                if disp > 127 { exit(1) }
+                set g_code[at] = disp % 256
+            } else {
+                patch32(at, disp)
+            }
+        }
+        set i = i + 1
+    }
+    return g_code
+}
+
+// ---------- 一元 / 乘除（对照 _one_rm / neg / idiv / mul 等） ----------
+def one_rm(digit, dst) {
+    emit_rex(true, 0, 0, dst)
+    g_code.append(247)
+    g_code.append(192 + digit * 8 + low3(dst))
+}
+
+def neg(dst) {
+    one_rm(3, dst)
+}
+
+def idiv(src) {
+    one_rm(7, src)
+}
+
+def udiv(src) {
+    one_rm(6, src)
+}
+
+def mul_rr(src) {
+    one_rm(4, src)
+}
+
+def imul_rr(dst, src) {
+    emit_rex(true, dst, 0, src)
+    g_code.append(15)
+    g_code.append(175)
+    g_code.append(modrm_rr(dst, src))
+}
+
+def bsr_rr(dst, src) {
+    emit_rex(true, dst, 0, src)
+    g_code.append(15)
+    g_code.append(189)
+    g_code.append(modrm_rr(dst, src))
+}
+
+def cqo() {
+    emit_rex(true, 0, 0, 0)
+    g_code.append(153)
+}
+
+// 移位 /digit（对照 _SHIFT_DIGIT）
+def shift_digit(op) {
+    if op == "shl" { return 4 }
+    if op == "shr" { return 5 }
+    return 7
+}
+
+def shift_cl(op, dst) {
+    var digit = shift_digit(op)
+    emit_rex(true, 0, 0, dst)
+    g_code.append(211)
+    g_code.append(192 + digit * 8 + low3(dst))
+}
+
+def shift_imm(op, dst, imm) {
+    var digit = shift_digit(op)
+    emit_rex(true, 0, 0, dst)
+    g_code.append(193)
+    g_code.append(192 + digit * 8 + low3(dst))
+    g_code.append(imm % 256)
+}
+
+def test_rr(dst, src) {
+    emit_rex(true, src, 0, dst)
+    g_code.append(133)
+    g_code.append(modrm_rr(src, dst))
+}
+
+def setcc(cond, dst) {
+    emit_rex(false, 0, 0, dst)
+    g_code.append(15)
+    g_code.append(144 + cc_bits(cond))
+    g_code.append(192 + low3(dst))
+}
+
+def movzx8(dst, src) {
+    emit_rex(true, dst, 0, src)
+    g_code.append(15)
+    g_code.append(182)
+    g_code.append(modrm_rr(dst, src))
+}
+
+// ---------- rep 串操作 ----------
+def rep_stosq() {
+    g_code.append(243)
+    g_code.append(72)
+    g_code.append(171)
+}
+
+def rep_movsq() {
+    g_code.append(243)
+    g_code.append(72)
+    g_code.append(165)
+}
+
+def rep_movsb() {
+    g_code.append(243)
+    g_code.append(164)
+}
+
+// ---------- SSE2 标量双精度（对照 _sse_rr / _sse_mem） ----------
+def sse_rr(prefix, opcode, dst, src, w) {
+    g_code.append(prefix)
+    emit_rex(w, dst, 0, src)
+    g_code.append(15)
+    g_code.append(opcode)
+    g_code.append(modrm_rr(dst, src))
+}
+
+def sse_mem(prefix, opcode, reg, base, disp, w) {
+    g_code.append(prefix)
+    emit_rex(w, reg, 0, base)
+    g_code.append(15)
+    g_code.append(opcode)
+    mem_modrm(reg, base, disp)
+}
+
+def movsd_rr(dst, src) {
+    sse_rr(242, 16, dst, src, false)
+}
+
+def movsd_load(dst, base, disp) {
+    sse_mem(242, 16, dst, base, disp, false)
+}
+
+def movsd_store(src, base, disp) {
+    sse_mem(242, 17, src, base, disp, false)
+}
+
+def addsd(dst, src) {
+    sse_rr(242, 88, dst, src, false)
+}
+
+def subsd(dst, src) {
+    sse_rr(242, 92, dst, src, false)
+}
+
+def mulsd(dst, src) {
+    sse_rr(242, 89, dst, src, false)
+}
+
+def divsd(dst, src) {
+    sse_rr(242, 94, dst, src, false)
+}
+
+def sqrtsd(dst, src) {
+    sse_rr(242, 81, dst, src, false)
+}
+
+def xorpd(dst, src) {
+    sse_rr(102, 87, dst, src, false)
+}
+
+def comisd(dst, src) {
+    sse_rr(102, 47, dst, src, false)
+}
+
+def cvtsi2sd(xmm, gpr) {
+    sse_rr(242, 42, xmm, gpr, true)
+}
+
+def cvttsd2si(gpr, xmm) {
+    sse_rr(242, 44, gpr, xmm, true)
+}
+
+def movsd_load_rip(xmm, target) {
+    var start = here()
+    g_code.append(242)
+    emit_rex(false, xmm, 0, 5)
+    g_code.append(15)
+    g_code.append(16)
+    g_code.append(low3(xmm) * 8 + 5)
+    g_fix_start.append(start)
+    g_fix_at.append(here())
+    g_fix_target.append(target)
+    g_fix_len.append(4)
+    g_fix_ex.append(true)
+    add_extern(target)
+    g_code.append(0)
+    g_code.append(0)
+    g_code.append(0)
+    g_code.append(0)
+}
+
+def movq_xmm_rr(xmm, gpr) {
+    sse_rr(102, 110, xmm, gpr, true)
+}
+
+def movq_rr_xmm(gpr, xmm) {
+    sse_rr(102, 126, xmm, gpr, true)
+}
+
+// ---------- 栈 / 控制 ----------
+def push(r) {
+    emit_rex(false, 0, 0, r)
+    g_code.append(80 + low3(r))
+}
+
+def pop(r) {
+    emit_rex(false, 0, 0, r)
+    g_code.append(88 + low3(r))
+}
+
+def sub_rsp(n) {
+    alu_ri("sub", 4, n)
+}
+
+def add_rsp(n) {
+    alu_ri("add", 4, n)
+}
+
+def nop() {
+    g_code.append(144)
+}
+
+def ret() {
+    g_code.append(195)
+}
+
+// n64c_pe.impor — Impor 版 PE32+ 链接器（对照 pe64.py 逐函数移植）
+// 依赖 n64c_asm.impor 的 g_code/g_labels/g_fix_*/g_extern 与 finish()。
+// 用 int list 当字节缓冲，dict 只做符号->RVA 存取（不迭代），for-in 只用于 list。
+// 全部多字节整数走小端算术追加，不依赖 struct。
+
+// ---------- 常量 ----------
+var PE_IMAGE_BASE = 5368709120
+var PE_SECTION_ALIGN = 4096
+var PE_FILE_ALIGN = 512
+var PE_TEXT_RVA = 4096
+
+// 节区标志
+var SCN_CNT_CODE = 32
+var SCN_MEM_EXEC = 536870912
+var SCN_MEM_READ = 1073741824
+var SCN_CNT_INIT = 64
+var SCN_MEM_WRITE = 2147483648
+
+// 运行期缓冲
+var g_rd = []
+var g_sym_rva = {}
+var g_iat_start = 0
+var g_iid_rva = 0
+var g_iat_total = 0
+var g_iid_size = 0
+
+// ---------- 通用工具 ----------
+def align_up(v, n) {
+    var rem = v % n
+    if rem == 0 { return v }
+    return v + n - rem
+}
+
+def le_put(buf, v, bytes_n) {
+    var q = v
+    var i = 0
+    while i < bytes_n {
+        buf.append(q % 256)
+        set q = div(q, 256)
+        set i = i + 1
+    }
+}
+
+def ascii_bytes(s) {
+    var bs = []
+    var n = len(s)
+    var i = 0
+    while i < n {
+        bs.append(ord(s[i]))
+        set i = i + 1
+    }
+    return bs
+}
+
+// ---------- rdata 缓冲 ----------
+def pe_reset() {
+    set g_rd = []
+    set g_sym_rva = {}
+    set g_iat_start = 0
+    set g_iid_rva = 0
+    set g_iat_total = 0
+    set g_iid_size = 0
+}
+
+def rd_align(n) {
+    while len(g_rd) % n != 0 {
+        g_rd.append(0)
+    }
+}
+
+def rd_add_list(bs) {
+    var off = len(g_rd)
+    for b in bs {
+        g_rd.append(b)
+    }
+    return off
+}
+
+def rd_add_zero(bytes_n) {
+    var i = 0
+    while i < bytes_n {
+        g_rd.append(0)
+        set i = i + 1
+    }
+}
+
+// ---------- 主链接流程 ----------
+// str_sym/str_val：字符串字面量（符号 list + 字节 list 的 list）
+// dll_list：dll 名 list；dll_funcs：每个 dll 的函数名 list 的 list
+// data_sym/data_val：可写 .data；entry：入口标签
+def link_exe_imp(str_sym, str_val, dll_list, dll_funcs,
+                 data_sym, data_val, entry) {
+    pe_reset()
+    // 1) 内部回填，得到代码（g_code 已被 finish 回填内部偏移）
+    set g_code = finish()
+    var code_len = len(g_code)
+    var text_raw = align_up(code_len, PE_FILE_ALIGN)
+    var text_mem = align_up(code_len, PE_SECTION_ALIGN)
+
+    // 2) rdata 布局
+    var rdata_rva = PE_TEXT_RVA + text_mem
+
+    // 2.1 字符串字面量：16 字节头(size/tag) + 串字节 + null，符号指向头+16
+    var si = 0
+    while si < len(str_sym) {
+        rd_align(16)
+        var hdr_off = len(g_rd)
+        var raw = str_val[si]
+        var data_bytes = len(raw) + 1
+        var need = align_up(data_bytes, 16) + 16
+        le_put(g_rd, need, 8)
+        le_put(g_rd, 2, 8)
+        var user_off = hdr_off + 16
+        for b in raw { g_rd.append(b) }
+        g_rd.append(0)
+        while (len(g_rd) - hdr_off) % 16 != 0 { g_rd.append(0) }
+        set g_sym_rva[str_sym[si]] = rdata_rva + user_off
+        set si = si + 1
+    }
+
+    // 2.2 IMAGE_IMPORT_BY_NAME
+    var di = 0
+    while di < len(dll_list) {
+        var funcs = dll_funcs[di]
+        var fi = 0
+        while fi < len(funcs) {
+            rd_align(2)
+            var bs = []
+            bs.append(0)
+            bs.append(0)
+            var nm = ascii_bytes(funcs[fi])
+            for c in nm { bs.append(c) }
+            bs.append(0)
+            var bn_off = rd_add_list(bs)
+            set g_sym_rva[("__bn_" + funcs[fi])] = rdata_rva + bn_off
+            set fi = fi + 1
+        }
+        set di = di + 1
+    }
+
+    // 2.3 DLL 名
+    var dn = 0
+    while dn < len(dll_list) {
+        var dbs = ascii_bytes(dll_list[dn])
+        dbs.append(0)
+        var doff = rd_add_list(dbs)
+        set g_sym_rva[("__dll_" + dll_list[dn])] = rdata_rva + doff
+        set dn = dn + 1
+    }
+
+    // 2.4 ILT（每 DLL：8 字节项 + 末尾 0）
+    var ilt_first = []
+    di = 0
+    while di < len(dll_list) {
+        rd_align(8)
+        ilt_first.append(rdata_rva + len(g_rd))
+        var funcs = dll_funcs[di]
+        var fi = 0
+        while fi < len(funcs) {
+            var bn_rva = g_sym_rva["__bn_" + funcs[fi]]
+            le_put(g_rd, bn_rva, 8)
+            set fi = fi + 1
+        }
+        le_put(g_rd, 0, 8)
+        set di = di + 1
+    }
+
+    // 2.5 IAT
+    di = 0
+    var first_done = false
+    while di < len(dll_list) {
+        rd_align(8)
+        var table_rva = rdata_rva + len(g_rd)
+        if !first_done {
+            set g_iat_start = table_rva
+            set first_done = true
+        }
+        var funcs = dll_funcs[di]
+        var fi = 0
+        while fi < len(funcs) {
+            var bn_rva = g_sym_rva["__bn_" + funcs[fi]]
+            set g_sym_rva[funcs[fi]] = rdata_rva + len(g_rd)
+            le_put(g_rd, bn_rva, 8)
+            set fi = fi + 1
+        }
+        le_put(g_rd, 0, 8)
+        set di = di + 1
+    }
+    set g_iat_total = (rdata_rva + len(g_rd)) - g_iat_start
+
+    // 2.6 IID 数组
+    rd_align(8)
+    set g_iid_rva = rdata_rva + len(g_rd)
+    di = 0
+    while di < len(dll_list) {
+        var funcs = dll_funcs[di]
+        var ilt_rva = ilt_first[di]
+        var dll_rva = g_sym_rva["__dll_" + dll_list[di]]
+        var iat_first_rva = g_sym_rva[funcs[0]]
+        le_put(g_rd, ilt_rva, 4)
+        le_put(g_rd, 0, 4)
+        le_put(g_rd, 0, 4)
+        le_put(g_rd, dll_rva, 4)
+        le_put(g_rd, iat_first_rva, 4)
+        set di = di + 1
+    }
+    rd_add_zero(20)
+    set g_iid_size = len(dll_list) * 20 + 20
+
+    var rdata_raw = align_up(len(g_rd), PE_FILE_ALIGN)
+    var rdata_mem = align_up(len(g_rd), PE_SECTION_ALIGN)
+
+    // 2.7 可写 .data
+    var has_data = len(data_sym) > 0
+    var data_rva = 0
+    var data_raw = 0
+    var data_mem = 0
+    var data_content = []
+    if has_data {
+        data_rva = rdata_rva + rdata_mem
+        var db = []
+        var di2 = 0
+        while di2 < len(data_sym) {
+            while len(db) % 8 != 0 { db.append(0) }
+            var doff2 = len(db)
+            var dv = data_val[di2]
+            for x in dv { db.append(x) }
+            set g_sym_rva[data_sym[di2]] = data_rva + doff2
+            set di2 = di2 + 1
+        }
+        data_content = db
+        data_raw = align_up(len(data_content), PE_FILE_ALIGN)
+        data_mem = align_up(len(data_content), PE_SECTION_ALIGN)
+    }
+
+    // 3) 回填外部 fixup（RIP 相对）
+    var fx = 0
+    while fx < len(g_fix_at) {
+        var is_ex = g_fix_ex[fx]
+        if is_ex {
+            var target = g_fix_target[fx]
+            var at = g_fix_at[fx]
+            var length = g_fix_len[fx]
+            var tgt = g_sym_rva[target]
+            var disp = tgt - (PE_TEXT_RVA + at + length)
+            patch32(at, disp)
+        }
+        set fx = fx + 1
+    }
+
+    // 4) 入口 RVA
+    var entry_rva = PE_TEXT_RVA + lab_get(entry)
+
+    // 5) 组装并返回完整 PE
+    return build_pe_output(text_raw, text_mem, rdata_rva, rdata_raw, rdata_mem,
+                           has_data, data_rva, data_raw, data_mem,
+                           data_content, entry_rva)
+}
+
+// ---------- 头部生成 ----------
+def section_header(h, name, vsize, rva, raw_size, raw_ptr, flags) {
+    var nb = ascii_bytes(name)
+    for c in nb { h.append(c) }
+    var i = len(nb)
+    while i < 8 {
+        h.append(0)
+        set i = i + 1
+    }
+    le_put(h, vsize, 4)
+    le_put(h, rva, 4)
+    le_put(h, raw_size, 4)
+    le_put(h, raw_ptr, 4)
+    le_put(h, 0, 4)
+    le_put(h, 0, 4)
+    le_put(h, 0, 2)
+    le_put(h, 0, 2)
+    le_put(h, flags, 4)
+}
+
+def optional_header(h, entry_rva, text_raw, rdata_raw, image_size, headers_size) {
+    le_put(h, 523, 2)
+    h.append(14)
+    h.append(0)
+    le_put(h, text_raw, 4)
+    le_put(h, rdata_raw, 4)
+    le_put(h, 0, 4)
+    le_put(h, entry_rva, 4)
+    le_put(h, PE_TEXT_RVA, 4)
+    le_put(h, PE_IMAGE_BASE, 8)
+    le_put(h, PE_SECTION_ALIGN, 4)
+    le_put(h, PE_FILE_ALIGN, 4)
+    le_put(h, 6, 2)
+    le_put(h, 0, 2)
+    le_put(h, 0, 2)
+    le_put(h, 0, 2)
+    le_put(h, 6, 2)
+    le_put(h, 0, 2)
+    le_put(h, 0, 4)
+    le_put(h, image_size, 4)
+    le_put(h, headers_size, 4)
+    le_put(h, 0, 4)
+    le_put(h, 3, 2)
+    le_put(h, 33024, 2)
+    le_put(h, 1048576, 8)
+    le_put(h, 4096, 8)
+    le_put(h, 1048576, 8)
+    le_put(h, 4096, 8)
+    le_put(h, 0, 4)
+    le_put(h, 16, 4)
+    var d = 0
+    while d < 16 {
+        var rv = 0
+        var sz = 0
+        if d == 1 {
+            set rv = g_iid_rva
+            set sz = g_iid_size
+        }
+        if d == 12 {
+            set rv = g_iat_start
+            set sz = g_iat_total
+        }
+        le_put(h, rv, 4)
+        le_put(h, sz, 4)
+        set d = d + 1
+    }
+}
+
+def build_pe_output(text_raw, text_mem, rdata_rva, rdata_raw, rdata_mem,
+                    has_data, data_rva, data_raw, data_mem,
+                    data_content, entry_rva) {
+    var num_sections = 2
+    if has_data { set num_sections = 3 }
+    var opt_size = 240
+    var headers_size = align_up(64 + 4 + 20 + opt_size + num_sections * 40,
+                               PE_FILE_ALIGN)
+    var size_of_image = rdata_rva + rdata_mem
+    if has_data { set size_of_image = data_rva + data_mem }
+
+    var h = []
+    var i = 0
+    while i < 64 {
+        h.append(0)
+        set i = i + 1
+    }
+    set h[0] = 77
+    set h[1] = 90
+    set h[60] = 64
+    h.append(80)
+    h.append(69)
+    h.append(0)
+    h.append(0)
+    le_put(h, 34404, 2)
+    le_put(h, num_sections, 2)
+    le_put(h, 0, 4)
+    le_put(h, 0, 4)
+    le_put(h, 0, 4)
+    le_put(h, opt_size, 2)
+    le_put(h, 34, 2)
+    optional_header(h, entry_rva, text_raw, rdata_raw, size_of_image, headers_size)
+    section_header(h, ".text", text_mem, PE_TEXT_RVA, text_raw, headers_size,
+                   SCN_CNT_CODE + SCN_MEM_EXEC + SCN_MEM_READ)
+    section_header(h, ".rdata", rdata_mem, rdata_rva, rdata_raw,
+                   headers_size + text_raw,
+                   SCN_CNT_INIT + SCN_MEM_READ + SCN_MEM_WRITE)
+    if has_data {
+        section_header(h, ".data", data_mem, data_rva, data_raw,
+                       headers_size + text_raw + rdata_raw,
+                       SCN_CNT_INIT + SCN_MEM_READ + SCN_MEM_WRITE)
+    }
+    while len(h) < headers_size {
+        h.append(0)
+    }
+
+    for b in g_code { h.append(b) }
+    var pad = text_raw - len(g_code)
+    i = 0
+    while i < pad {
+        h.append(0)
+        set i = i + 1
+    }
+    for b in g_rd { h.append(b) }
+    pad = rdata_raw - len(g_rd)
+    i = 0
+    while i < pad {
+        h.append(0)
+        set i = i + 1
+    }
+    if has_data {
+        for b in data_content { h.append(b) }
+        pad = data_raw - len(data_content)
+        i = 0
+        while i < pad {
+            h.append(0)
+            set i = i + 1
+        }
+    }
+    return h
+}
+
+// n64c_codegen.impor — Impor 版朴素栈式机器码生成器（对照 naive_ref.py）
+// 读取 .nir 文本（FN/CN/BO/... 行），为每个变量分配固定栈槽，调用 n64c_asm
+// 发射机器码，再经 n64c_pe.link_exe_imp 出 PE。不做寄存器分配，纯栈槽。
+
+// ---------- 寄存器编号（对照 x64asm REG） ----------
+var R_RCX = 1
+var R_RDX = 2
+var R_RSP = 4
+var R_RBP = 5
+var R_R8 = 8
+var R_R9 = 9
+var R_R10 = 10
+var R_R11 = 11
+var R_RSI = 6
+var R_RDI = 7
+
+// ---------- codegen 全局状态 ----------
+var g_slot = {}            // 当前函数 变量名 -> 槽号
+var g_nslots = 0
+var g_frame = 0
+var g_intbuf = 0
+var g_fltbuf = 0
+var g_str_sym = []         // 字符串常量符号（跨函数）
+var g_str_val = []         // 对应字节 list
+var g_str_n = 0
+var g_argregs = [1, 2, 8, 9]
+var g_global_names = []      // 模块级全局变量名清单（__main 里 DCL 声明）
+var g_local_names = []       // 当前函数局部名清单（参数 + 函数内 DCL）
+var g_cmp_n = 0              // 比较内联分支唯一标签计数
+var g_sc_n = 0               // 短路逻辑唯一标签计数
+var g_vty_names = []         // 当前函数 类型表 变量名
+var g_vty_vals = []          // 对应类型（i/s/ls/li/l/d）
+
+// ---------- 名字表的哈希分桶 ----------
+// 返回/参数/全局类型表都是“名字 -> 值”的全量累积表，条目数随函数数线性增长。
+// 直接线性扫描会退化成 O(n^2)；改为 512 个桶，桶内只存少量同名候选。
+def nm_hash(name) {
+    var h = 0
+    var i = 0
+    var ln = len(name)
+    while i < ln {
+        set h = h * 33 + ord(strcut(name, i, i + 1))
+        set h = h % 512
+        set i = i + 1
+    }
+    return h
+}
+
+def bkt_new() {
+    var a = []
+    var i = 0
+    while i < 512 {
+        a.append([])
+        set i = i + 1
+    }
+    return a
+}
+
+def vty_get(name) {
+    var i = list_index(g_vty_names, name)
+    if i < 0 { return gty_get(name) }
+    return g_vty_vals[i]
+}
+def vty_set(name, t) {
+    var i = list_index(g_vty_names, name)
+    if i < 0 {
+        g_vty_names.append(name)
+        g_vty_vals.append(t)
+    } else {
+        set g_vty_vals[i] = ty_merge(g_vty_vals[i], t)
+    }
+    gty_set(name, t)
+}
+// 是否字符串类型
+def is_str_ty(name) {
+    return vty_get(name) == "s"
+}
+
+// 函数返回类型表（跨函数，编译前预扫描；只区分是否字符串 s）
+var g_fret_names = []
+var g_fret_vals = []
+var g_fret_bk = []
+var g_fret_bv = []
+def fret_get(name) {
+    if len(g_fret_bk) == 0 { set g_fret_bk = bkt_new(); set g_fret_bv = bkt_new() }
+    var h = nm_hash(name)
+    var ns = g_fret_bk[h]
+    var vs = g_fret_bv[h]
+    var i = 0
+    while i < len(ns) {
+        if str_eq(ns[i], name) { return vs[i] }
+        set i = i + 1
+    }
+    return "i"
+}
+def fret_set(name, t) {
+    if len(g_fret_bk) == 0 { set g_fret_bk = bkt_new(); set g_fret_bv = bkt_new() }
+    var h = nm_hash(name)
+    var ns = g_fret_bk[h]
+    var vs = g_fret_bv[h]
+    var i = 0
+    while i < len(ns) {
+        if str_eq(ns[i], name) {
+            // 单调：s/ls/ld 不回退到 i
+            set vs[i] = ty_merge(vs[i], t)
+            set g_fret_bv[h] = vs
+            return 0
+        }
+        set i = i + 1
+    }
+    ns.append(name)
+    vs.append(t)
+    set g_fret_bk[h] = ns
+    set g_fret_bv[h] = vs
+    return 0
+}
+
+// 函数参数类型表（跨函数；g_pn_types 每个元素是该函数的参数类型 list，默认 i）
+var g_pn_fn = []
+var g_pn_types = []
+var g_pn_bk = []
+var g_pn_bv = []
+def pn_get(fn, idx) {
+    if len(g_pn_bk) == 0 { set g_pn_bk = bkt_new(); set g_pn_bv = bkt_new() }
+    var h = nm_hash(fn)
+    var ns = g_pn_bk[h]
+    var ts_all = g_pn_bv[h]
+    var i = 0
+    while i < len(ns) {
+        if str_eq(ns[i], fn) {
+            var ts0 = ts_all[i]
+            if idx >= len(ts0) { return "i" }
+            return ts0[idx]
+        }
+        set i = i + 1
+    }
+    return "i"
+}
+def pn_set(fn, idx, t) {
+    if len(g_pn_bk) == 0 { set g_pn_bk = bkt_new(); set g_pn_bv = bkt_new() }
+    var h = nm_hash(fn)
+    var ns = g_pn_bk[h]
+    var ts_all = g_pn_bv[h]
+    var i = 0
+    var ts = []
+    var found = false
+    while i < len(ns) {
+        if str_eq(ns[i], fn) {
+            set ts = ts_all[i]
+            set found = true
+        }
+        set i = i + 1
+    }
+    if not found {
+        ns.append(fn)
+        ts_all.append(ts)
+        set g_pn_bk[h] = ns
+    }
+    while len(ts) <= idx { ts.append("i") }
+    // 单调：s 不回退，f 次之（f 不能覆盖 s）
+    if t == "s" { set ts[idx] = "s" }
+    if t == "f" {
+        if ts[idx] != "s" { set ts[idx] = "f" }
+    }
+    var j = 0
+    while j < len(ns) {
+        if str_eq(ns[j], fn) { set ts_all[j] = ts }
+        set j = j + 1
+    }
+    set g_pn_bv[h] = ts_all
+    return 0
+}
+
+// 全局变量类型表（跨函数共享，模块级全局变量类型单调升级）
+var g_gty_names = []
+var g_gty_vals = []
+def bo_is_cmp(op) {
+    if op == "==" { return true }
+    if op == "!=" { return true }
+    if op == "<" { return true }
+    if op == ">" { return true }
+    if op == "<=" { return true }
+    if op == ">=" { return true }
+    return false
+}
+
+def ty_merge(o, n) {
+    if str_eq(o, n) { return o }
+    if o == "s" or n == "s" { return "s" }
+    if o == "f" or n == "f" { return "f" }
+    if o == "ds" or n == "ds" {
+        if (o == "d" or n == "d") { return "ds" }
+        if (o == "ds" or n == "ds") { return "ds" }
+    }
+    if o == "ls" or n == "ls" { return "ls" }
+    if o == "d" or n == "d" { return "d" }
+    if o == "li" or n == "li" { return "li" }
+    return n
+}
+var g_gty_bk = []
+var g_gty_bv = []
+def gty_get(name) {
+    if len(g_gty_bk) == 0 { set g_gty_bk = bkt_new(); set g_gty_bv = bkt_new() }
+    var h = nm_hash(name)
+    var ns = g_gty_bk[h]
+    var vs = g_gty_bv[h]
+    var i = 0
+    while i < len(ns) {
+        if str_eq(ns[i], name) { return vs[i] }
+        set i = i + 1
+    }
+    return "i"
+}
+def gty_set(name, t) {
+    if list_index(g_global_names, name) < 0 { return 0 }
+    if len(g_gty_bk) == 0 { set g_gty_bk = bkt_new(); set g_gty_bv = bkt_new() }
+    var h = nm_hash(name)
+    var ns = g_gty_bk[h]
+    var vs = g_gty_bv[h]
+    var i = 0
+    while i < len(ns) {
+        if str_eq(ns[i], name) {
+            set vs[i] = ty_merge(vs[i], t)
+            set g_gty_bv[h] = vs
+            return 0
+        }
+        set i = i + 1
+    }
+    ns.append(name)
+    vs.append(t)
+    set g_gty_bk[h] = ns
+    set g_gty_bv[h] = vs
+    return 0
+}
+
+// ---------- 通用 list 线性查找 ----------
+def list_index(xs, x) {
+    var i = 0
+    while i < len(xs) {
+        if str_eq(xs[i], x) { return i }
+        set i = i + 1
+    }
+    return -1
+}
+
+// 全局名：在全局清单且未被当前函数局部声明（参数/函数内 DCL）遮蔽
+def is_global_name(name) {
+    if list_index(g_global_names, name) < 0 { return false }
+    if list_index(g_local_names, name) >= 0 { return false }
+    return true
+}
+
+def global_sym(name) {
+    return "__g_" + name
+}
+
+def new_lbl(p) {
+    set g_sc_n = g_sc_n + 1
+    return p + to_str(g_sc_n)
+}
+
+// ---------- 字符串工具 ----------
+def index_from(hay, needle, start) {
+    var hl = len(hay)
+    var nl = len(needle)
+    var i = start
+    while i <= hl - nl {
+        if strcut(hay, i, i + nl) == needle { return i }
+        set i = i + 1
+    }
+    return -1
+}
+
+def split_by(s, sep) {
+    var out = []
+    var start = 0
+    while true {
+        var p = index_from(s, sep, start)
+        if p < 0 {
+            out.append(strcut(s, start, len(s)))
+            break
+        }
+        out.append(strcut(s, start, p))
+        start = p + len(sep)
+    }
+    return out
+}
+
+// ---------- 槽分配 ----------
+var g_slot_names = []
+def ensure_slot(name) {
+    if is_global_name(name) { return -1 }
+    var nm = g_slot_names_get(name)
+    if nm >= 0 { return nm }
+    set g_slot[name] = g_nslots
+    g_slot_names.append(name)
+    set g_nslots = g_nslots + 1
+    return g_nslots - 1
+}
+
+def g_slot_names_get(name) {
+    var i = 0
+    while i < len(g_slot_names) {
+        if str_eq(g_slot_names[i], name) { return i }
+        set i = i + 1
+    }
+    return -1
+}
+
+def slot_disp(name) {
+    return -8 * (g_slot[name] + 1)
+}
+
+// ---------- 字符串常量 ----------
+def intern_str(s) {
+    var sym = "__s_" + to_str(g_str_n)
+    g_str_sym.append(sym)
+    g_str_val.append(ascii_bytes(s))
+    set g_str_n = g_str_n + 1
+    return sym
+}
+
+// ---------- 帧布局（对照 _frame_layout） ----------
+def frame_layout(nslots) {
+    var raw = 8 * nslots + 256
+    # 注意：Impor 的 / 是浮点除法，整数向上对齐必须用 div 内建（// 不支持）
+    set g_frame = div(raw + 15, 16) * 16
+    set g_intbuf = 32 - g_frame
+    set g_fltbuf = g_intbuf + 96
+}
+
+// ---------- 加载/存储到栈槽 ----------
+def load_slot(name, reg) {
+    load(reg, R_RBP, slot_disp(name))
+}
+def store_slot(reg, name) {
+    store(reg, R_RBP, slot_disp(name))
+}
+
+// ---------- 变量访问分派：全局走 .data 固定符号，局部走 rbp 栈槽 ----------
+def load_var(name, reg) {
+    if is_global_name(name) {
+        lea_rip(reg, global_sym(name))
+        load(reg, reg, 0)
+    } else {
+        load_slot(name, reg)
+    }
+}
+def store_var(reg, name) {
+    if is_global_name(name) {
+        lea_rip(R_R11, global_sym(name))
+        store(reg, R_R11, 0)
+    } else {
+        store_slot(reg, name)
+    }
+}
+
+// ---------- 函数：两趟处理 ----------
+// 第一趟：重置槽，扫描 params + 指令行，收集全部变量（不发射）
+def fn_pass1(fname, params, rows) {
+    set g_slot = {}
+    set g_nslots = 0
+    set g_slot_names = []
+    set g_local_names = []
+    set g_vty_names = []
+    set g_vty_vals = []
+    var pi = 0
+    while pi < len(params) {
+        g_local_names.append(params[pi])
+        ensure_slot(params[pi])
+        vty_set(params[pi], pn_get(fname, pi))
+        set pi = pi + 1
+    }
+    var ri = 0
+    while ri < len(rows) {
+        var f = rows[ri]
+        infer_row(f)
+        if f[0] == "DCL" {
+            // __main 里的 DCL 是模块级全局声明，不登记为局部；其余函数内 DCL 为局部
+            if fname != "__main" {
+                if list_index(g_local_names, f[1]) < 0 { g_local_names.append(f[1]) }
+                ensure_slot(f[1])
+            }
+            ensure_slot(f[2])
+        } else {
+            collect_row(f)
+        }
+        set ri = ri + 1
+    }
+    frame_layout(g_nslots)
+}
+
+// 第二趟头部：发射 label/push rbp/mov rbp,rsp/sub rsp/参数落槽
+def fn_emit_header(name, params) {
+    label("fn_" + name)
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    sub_rsp(g_frame)
+    var i = 0
+    while i < len(params) {
+        if i < 4 {
+            store(g_argregs[i], R_RBP, slot_disp(params[i]))
+        } else {
+            load(R_R10, R_RBP, 16 + 8 * i)
+            store(R_R10, R_RBP, slot_disp(params[i]))
+        }
+        set i = i + 1
+    }
+}
+
+// 第二趟尾部：发射 epilogue
+def fn_emit_footer(name) {
+    label("__ep_" + name)
+    add_rsp(g_frame)
+    pop(R_RBP)
+    ret()
+}
+
+// 产生字符串结果的运行时名清单
+var g_str_rts = ["str_concat", "chr", "strcut", "to_str", "str", "fileread", "exedir"]
+def is_str_rt(rt) {
+    var i = 0
+    while i < len(g_str_rts) {
+        if str_eq(g_str_rts[i], rt) { return true }
+        set i = i + 1
+    }
+    return false
+}
+
+// 第一趟：按 NIR 行顺序推断每个变量类型（默认 i，明确产生字符串标 s）
+def infer_row(f) {
+    var t = f[0]
+    if t == "CN" {
+        if f[2] == "I" { vty_set(f[1], "i") } else if f[2] == "F" { vty_set(f[1], "f") } else { vty_set(f[1], "s") }
+    }
+    if t == "DCL" { vty_set(f[1], vty_get(f[2])) }
+    if t == "ST" { vty_set(f[1], vty_get(f[2])) }
+    if t == "BO" {
+        if bo_is_cmp(f[2]) { vty_set(f[1], "i") } else if f[2] == "/" { vty_set(f[1], "f") } else { vty_set(f[1], ty_merge(vty_get(f[3]), vty_get(f[4]))) }
+    }
+    if t == "UN" { vty_set(f[1], vty_get(f[3])) }
+    if t == "CL" { vty_set(f[1], fret_get(f[2])) }
+    if t == "NV" {
+        var rt = f[2]
+        var dst = f[1]
+        if is_str_rt(rt) { vty_set(dst, "s") }
+        if rt == "args" { vty_set(dst, "ls") }
+        if rt == "list_new" { vty_set(dst, "li") }
+        if rt == "dict_new" { vty_set(dst, "d") }
+        if rt == "list_append" {
+            // 按元素类型升级容器：s->ls、d->ld；NV~dst~list_append~list~value
+            var apt = vty_get(f[4])
+            if apt == "s" { vty_set(f[3], "ls") }
+            if apt == "d" { vty_set(f[3], "ld") }
+        }
+        if rt == "list_get" {
+            var cct = vty_get(f[3])
+            if cct == "ls" { vty_set(dst, "s") }
+            if cct == "ld" { vty_set(dst, "d") }
+            if cct != "ls" and cct != "ld" { vty_set(dst, "i") }
+        }
+        if rt == "dict_store" {
+            var dvt = vty_get(f[5])
+            if dvt == "s" { vty_set(f[3], "ds") }
+        }
+        if rt == "dict_get" {
+            var dct = vty_get(f[3])
+            if dct == "ds" { vty_set(dst, "s") }
+        }
+    }
+}
+
+// 局部类型表 helper（供函数返回类型分析使用，不污染全局 vty）
+def lty_get(ln, lv, name) {
+    var i = list_index(ln, name)
+    if i < 0 { return gty_get(name) }
+    return lv[i]
+}
+def lty_set(ln, lv, name, t) {
+    var i = list_index(ln, name)
+    if i < 0 {
+        ln.append(name)
+        lv.append(t)
+    } else {
+        set lv[i] = t
+    }
+    gty_set(name, t)
+}
+
+// 分析单个函数返回类型：局部跑一遍推断，CL 查全局 fret；任一 RT 源为字符串则返回 s
+def analyze_fn_ret(fname, params, rows) {
+    var ln = []
+    var lv = []
+    // 参数初始类型来自跨函数参数表
+    var ppi = 0
+    while ppi < len(params) {
+        lty_set(ln, lv, params[ppi], pn_get(fname, ppi))
+        set ppi = ppi + 1
+    }
+    var r = 0
+    while r < len(rows) {
+        var f = rows[r]
+        var t = f[0]
+        if t == "CN" {
+            if f[2] == "I" { lty_set(ln, lv, f[1], "i") } else if f[2] == "F" { lty_set(ln, lv, f[1], "f") } else { lty_set(ln, lv, f[1], "s") }
+        }
+        if t == "DCL" { lty_set(ln, lv, f[1], lty_get(ln, lv, f[2])) }
+        if t == "ST" { lty_set(ln, lv, f[1], lty_get(ln, lv, f[2])) }
+        if t == "BO" {
+            if bo_is_cmp(f[2]) { lty_set(ln, lv, f[1], "i") } else if f[2] == "/" { lty_set(ln, lv, f[1], "f") } else { lty_set(ln, lv, f[1], ty_merge(lty_get(ln, lv, f[3]), lty_get(ln, lv, f[4]))) }
+        }
+        if t == "UN" { lty_set(ln, lv, f[1], lty_get(ln, lv, f[3])) }
+        if t == "CL" {
+            var callee = f[2]
+            lty_set(ln, lv, f[1], fret_get(callee))
+            // 实参类型传播给 callee 的对应参数
+            var ai = 3
+            var pj = 0
+            while ai < len(f) {
+                pn_set(callee, pj, lty_get(ln, lv, f[ai]))
+                set ai = ai + 1
+                set pj = pj + 1
+            }
+        }
+        if t == "NV" {
+            var rt = f[2]
+            var dst = f[1]
+            if is_str_rt(rt) { lty_set(ln, lv, dst, "s") }
+            if rt == "args" { lty_set(ln, lv, dst, "ls") }
+            if rt == "list_new" { lty_set(ln, lv, dst, "li") }
+            if rt == "dict_new" { lty_set(ln, lv, dst, "d") }
+            if rt == "list_append" {
+                var lapt = lty_get(ln, lv, f[4])
+                if lapt == "s" { lty_set(ln, lv, f[3], "ls") }
+                if lapt == "d" { lty_set(ln, lv, f[3], "ld") }
+            }
+            if rt == "list_get" {
+                var lcct = lty_get(ln, lv, f[3])
+                if lcct == "ls" { lty_set(ln, lv, dst, "s") }
+                if lcct == "ld" { lty_set(ln, lv, dst, "d") }
+                if lcct != "ls" and lcct != "ld" { lty_set(ln, lv, dst, "i") }
+            }
+            if rt == "dict_store" {
+                var ldvt = lty_get(ln, lv, f[5])
+                if ldvt == "s" { lty_set(ln, lv, f[3], "ds") }
+            }
+            if rt == "dict_get" {
+                var ldct = lty_get(ln, lv, f[3])
+                if ldct == "ds" { lty_set(ln, lv, dst, "s") }
+            }
+        }
+        set r = r + 1
+    }
+    var ret = "i"
+    var q = 0
+    while q < len(rows) {
+        var g = rows[q]
+        if g[0] == "RT" {
+            set ret = ty_merge(ret, lty_get(ln, lv, g[1]))
+        }
+        set q = q + 1
+    }
+    return ret
+}
+
+// 迭代构建函数返回类型 + 参数类型表（单调收敛，6 轮覆盖调用链）
+def build_fret(blocks) {
+    set g_fret_names = []
+    set g_fret_vals = []
+    set g_pn_fn = []
+    set g_pn_types = []
+    set g_gty_names = []
+    set g_gty_vals = []
+    set g_fret_bk = bkt_new()
+    set g_fret_bv = bkt_new()
+    set g_pn_bk = bkt_new()
+    set g_pn_bv = bkt_new()
+    set g_gty_bk = bkt_new()
+    set g_gty_bv = bkt_new()
+    var round = 0
+    while round < 6 {
+        var bi = 0
+        while bi < len(blocks) {
+            var b = blocks[bi]
+            var bn = b["name"]
+            var bp = b["params"]
+            var br = b["rows"]
+            var rr = analyze_fn_ret(bn, bp, br)
+            fret_set(bn, rr)
+            set bi = bi + 1
+        }
+        set round = round + 1
+    }
+}
+
+// 第一趟：从一条指令行收集出现的变量名
+def collect_row(fields) {
+    var t = fields[0]
+    if t == "CN" {
+        ensure_slot(fields[1])
+    }
+    if t == "LD" {
+        ensure_slot(fields[1])
+        ensure_slot(fields[2])
+    }
+    if t == "ST" {
+        ensure_slot(fields[1])
+        ensure_slot(fields[2])
+    }
+    if t == "BO" {
+        ensure_slot(fields[1])
+        ensure_slot(fields[3])
+        ensure_slot(fields[4])
+    }
+    if t == "UN" {
+        ensure_slot(fields[1])
+        ensure_slot(fields[3])
+    }
+    if t == "JF" {
+        ensure_slot(fields[1])
+    }
+    if t == "CL" {
+        ensure_slot(fields[1])
+        var ai = 3
+        while ai < len(fields) {
+            ensure_slot(fields[ai])
+            set ai = ai + 1
+        }
+    }
+    if t == "NV" {
+        ensure_slot(fields[1])
+        var an = 3
+        while an < len(fields) {
+            ensure_slot(fields[an])
+            set an = an + 1
+        }
+    }
+    if t == "RT" {
+        ensure_slot(fields[1])
+    }
+    if t == "PR" {
+        ensure_slot(fields[1])
+    }
+    if t == "AS" {
+        asm_declare(fields[1])
+    }
+}
+
+// ---------- 指令发射 ----------
+def emit_label(fname, lname) {
+    label("__lb_" + fname + "_" + lname)
+}
+
+def emit_const_int(dst, val) {
+    ensure_slot(dst)
+    // 超出 32 位有符号范围的常量必须用 64 位 mov，否则 imm32 截断成错误值
+    if val > 2147483647 or val < -2147483648 {
+        mov_imm64(R_R10, val)
+    } else {
+        mov_imm32(R_R10, val)
+    }
+    store_var(R_R10, dst)
+}
+
+// NIR 字符串反转义：\b->\  \w->~  \n->换行  \t->tab  \r->回车
+def unesc_str(s) {
+    var out = ""
+    var i = 0
+    while i < len(s) {
+        var ch = strcut(s, i, i + 1)
+        if ord(ch) == 92 {
+            var k = ord(strcut(s, i + 1, i + 2))
+            if k == 98 { set out = out + chr(92) } else if k == 119 { set out = out + chr(126) } else if k == 110 { set out = out + chr(10) } else if k == 116 { set out = out + chr(9) } else if k == 114 { set out = out + chr(13) } else { set out = out + strcut(s, i + 1, i + 2) }
+            set i = i + 2
+        } else {
+            set out = out + ch
+            set i = i + 1
+        }
+    }
+    return out
+}
+
+def emit_const_str(dst, s) {
+    ensure_slot(dst)
+    var sym = intern_str(unesc_str(s))
+    lea_rip(R_R10, sym)
+    store_var(R_R10, dst)
+}
+
+def emit_load(dst, src) {
+    ensure_slot(dst)
+    load_var(src, R_R10)
+    store_var(R_R10, dst)
+}
+
+def emit_store(name, src) {
+    ensure_slot(name)
+    load_var(src, R_R10)
+    store_var(R_R10, name)
+}
+
+// DCL = 声明并赋初值（全局/局部由 store_var 自动分派）
+def emit_dcl(name, src) {
+    ensure_slot(name)
+    load_var(src, R_R10)
+    store_var(R_R10, name)
+}
+
+// ---------- 浮点（double 位型存 8 字节槽，ABI 不变）---------
+def is_flt_ty(name) {
+    return vty_get(name) == "f"
+}
+def load_flt(name, xmm) {
+    if is_global_name(name) {
+        lea_rip(R_R11, global_sym(name))
+        movsd_load(xmm, R_R11, 0)
+    } else {
+        movsd_load(xmm, R_RBP, slot_disp(name))
+    }
+}
+def store_flt(xmm, name) {
+    if is_global_name(name) {
+        lea_rip(R_R11, global_sym(name))
+        movsd_store(xmm, R_R11, 0)
+    } else {
+        movsd_store(xmm, R_RBP, slot_disp(name))
+    }
+}
+// 整数槽也能参与浮点运算：按需 cvtsi2sd
+def load_flt_any(name, xmm) {
+    if is_flt_ty(name) {
+        load_flt(name, xmm)
+    } else {
+        load_var(name, R_R10)
+        cvtsi2sd(xmm, R_R10)
+    }
+}
+def neg_flt(xmm) {
+    mov_imm32(R_R10, 0)
+    cvtsi2sd(1, R_R10)
+    subsd(1, xmm)
+    movsd_rr(xmm, 1)
+}
+
+// 字面量文本 -> double：拆整数位/小数位，用整数 + divsd 构造，编译器源码里不出现浮点
+def emit_float_const(dst, text) {
+    ensure_slot(dst)
+    var s = text
+    var neg = false
+    if len(s) > 0 {
+        if strcut(s, 0, 1) == "-" {
+            set neg = true
+            set s = strcut(s, 1, len(s))
+        }
+    }
+    var ip = ""
+    var fp = ""
+    var dot = false
+    var i = 0
+    while i < len(s) {
+        var ch = strcut(s, i, i + 1)
+        if ch == "." {
+            set dot = true
+        } else {
+            if dot { set fp = fp + ch } else { set ip = ip + ch }
+        }
+        set i = i + 1
+    }
+    var iv = 0
+    if len(ip) > 0 { set iv = to_num(ip) }
+    var fl = len(fp)
+    var fv = 0
+    if fl > 0 { set fv = to_num(fp) }
+    var p10 = 1
+    var k = 0
+    while k < fl {
+        set p10 = p10 * 10
+        set k = k + 1
+    }
+    mov_imm32(R_R10, iv)
+    cvtsi2sd(0, R_R10)
+    if fl > 0 {
+        mov_imm32(R_R10, fv)
+        cvtsi2sd(1, R_R10)
+        mov_imm32(R_R10, p10)
+        cvtsi2sd(2, R_R10)
+        divsd(1, 2)
+        addsd(0, 1)
+    }
+    if neg { neg_flt(0) }
+    store_flt(0, dst)
+}
+
+def emit_float_arith(dst, bop, l, r) {
+    load_flt_any(l, 0)
+    load_flt_any(r, 1)
+    if bop == "+" { addsd(0, 1) }
+    if bop == "-" { subsd(0, 1) }
+    if bop == "*" { mulsd(0, 1) }
+    if bop == "/" { divsd(0, 1) }
+    if bop == "//" { divsd(0, 1) }
+    if bop == "%" { divsd(0, 1) }
+    store_flt(0, dst)
+}
+
+def emit_float_cmp(dst, bop, l, r) {
+    load_flt_any(l, 0)
+    load_flt_any(r, 1)
+    var cc = "je"
+    if bop == "==" { set cc = "je" }
+    if bop == "!=" { set cc = "jne" }
+    if bop == "<" { set cc = "jb" }
+    if bop == ">" { set cc = "ja" }
+    if bop == "<=" { set cc = "jbe" }
+    if bop == ">=" { set cc = "jae" }
+    xor_rr(0, 0)
+    comisd(0, 1)
+    setcc(cc, 0)
+    store_var(0, dst)
+}
+
+def emit_print_float(s) {
+    load_flt(s, 0)
+    lea_mem(R_RDX, R_RBP, g_fltbuf)
+    call("__rt_ftoa")
+    lea_mem(R_RCX, R_RBP, g_fltbuf)
+    mov_rr(R_RDX, 0)
+    call("__rt_write")
+    mov_imm32(R_R10, 10)
+    store_byte(R_R10, R_RBP, g_fltbuf)
+    lea_mem(R_RCX, R_RBP, g_fltbuf)
+    mov_imm32(R_RDX, 1)
+    call("__rt_write")
+}
+
+def emit_binop_arith(dst, bop, l, r) {
+    ensure_slot(dst)
+    if is_flt_ty(l) or is_flt_ty(r) or bop == "/" {
+        emit_float_arith(dst, bop, l, r)
+        return 0
+    }
+    load_var(l, R_R10)
+    load_var(r, R_R11)
+    if bop == "+" {
+        alu_rr("add", R_R10, R_R11)
+    }
+    if bop == "-" {
+        alu_rr("sub", R_R10, R_R11)
+    }
+    if bop == "*" {
+        mov_rr(0, R_R10)
+        imul_rr(0, R_R11)
+        mov_rr(R_R10, 0)
+    }
+    if bop == "//" {
+        mov_rr(0, R_R10)
+        cqo()
+        idiv(R_R11)
+        mov_rr(R_R10, 0)
+    }
+    if bop == "%" {
+        mov_rr(0, R_R10)
+        cqo()
+        idiv(R_R11)
+        mov_rr(R_R10, R_RDX)
+    }
+    store_var(R_R10, dst)
+}
+
+def emit_binop_cmp(dst, bop, l, r) {
+    ensure_slot(dst)
+    if is_flt_ty(l) or is_flt_ty(r) {
+        emit_float_cmp(dst, bop, l, r)
+        return 0
+    }
+    if is_str_ty(l) or is_str_ty(r) {
+        // ---- 字符串：逐字节比较 ----
+        load_var(l, R_RCX)
+        load_var(r, R_RDX)
+        call("__rt_str_eq")
+        if bop == "!=" {
+            mov_imm32(R_RDX, 1)
+            alu_rr("sub", R_RDX, 0)
+            mov_rr(0, R_RDX)
+        }
+        store_var(0, dst)
+    } else {
+        // ---- 整数：直接比较 ----
+        load_var(l, R_R10)
+        load_var(r, R_R11)
+        var cc = "je"
+        if bop == "==" { set cc = "je" }
+        if bop == "!=" { set cc = "jne" }
+        if bop == "<" { set cc = "jl" }
+        if bop == ">" { set cc = "jg" }
+        if bop == "<=" { set cc = "jle" }
+        if bop == ">=" { set cc = "jge" }
+        xor_rr(0, 0)
+        alu_rr("cmp", R_R10, R_R11)
+        setcc(cc, 0)
+        store_var(0, dst)
+    }
+}
+
+def emit_binop_logic(dst, bop, l, r) {
+    ensure_slot(dst)
+    var lb = new_lbl("__sc")
+    load_var(l, R_R10)
+    test_rr(R_R10, R_R10)
+    if bop == "and" { jcc("je", lb + "_f") }
+    if bop == "or" { jcc("jne", lb + "_t") }
+    load_var(r, R_R11)
+    test_rr(R_R11, R_R11)
+    xor_rr(0, 0)
+    setcc("jne", 0)
+    store_var(0, dst)
+    jmp(lb + "_e")
+    label(lb + "_f")
+    xor_rr(0, 0)
+    store_var(0, dst)
+    jmp(lb + "_e")
+    label(lb + "_t")
+    mov_imm32(0, 1)
+    store_var(0, dst)
+    label(lb + "_e")
+}
+
+def emit_unop(dst, uop, s) {
+    ensure_slot(dst)
+    if is_flt_ty(s) {
+        load_flt(s, 0)
+        if uop == "-" { neg_flt(0) }
+        store_flt(0, dst)
+        return 0
+    }
+    load_var(s, R_R10)
+    if uop == "-" { neg(R_R10) }
+    if uop == "not" {
+        xor_rr(0, 0)
+        test_rr(R_R10, R_R10)
+        setcc("je", 0)
+        mov_rr(R_R10, 0)
+    }
+    store_var(R_R10, dst)
+}
+
+def emit_jump(fname, lname) {
+    jmp("__lb_" + fname + "_" + lname)
+}
+
+def emit_jfalse(fname, cond, lname) {
+    if is_flt_ty(cond) {
+        load_flt(cond, 0)
+        mov_imm32(R_R10, 0)
+        cvtsi2sd(1, R_R10)
+        comisd(0, 1)
+        jcc("je", "__lb_" + fname + "_" + lname)
+        return 0
+    }
+    load_var(cond, R_R10)
+    test_rr(R_R10, R_R10)
+    jcc("je", "__lb_" + fname + "_" + lname)
+}
+
+var g_used_calls = []
+
+def emit_call(fname, dst, callee, cargs) {
+    ensure_slot(dst)
+    g_used_calls.append(callee)
+    var i = 0
+    while i < len(cargs) {
+        if i < 4 {
+            load_var(cargs[i], g_argregs[i])
+        } else {
+            load_var(cargs[i], R_R10)
+            store(R_R10, R_RSP, 32 + 8 * (i - 4))
+        }
+        set i = i + 1
+    }
+    call("fn_" + callee)
+    store_var(0, dst)
+}
+
+def emit_nv(dst, rtname, nargs) {
+    ensure_slot(dst)
+    var i = 0
+    while i < len(nargs) {
+        if i < 4 {
+            load_var(nargs[i], g_argregs[i])
+        } else {
+            load_var(nargs[i], R_R10)
+            store(R_R10, R_RSP, 32 + 8 * (i - 4))
+        }
+        set i = i + 1
+    }
+    call("__rt_" + rtname)
+    store_var(0, dst)
+}
+
+def emit_return(fname, s) {
+    load_var(s, 0)
+    jmp("__ep_" + fname)
+}
+
+def emit_print_int(s) {
+    load_var(s, R_RCX)
+    lea_mem(R_RDX, R_RBP, g_intbuf)
+    call("__rt_int_to_str")
+    lea_mem(R_RCX, R_RBP, g_intbuf)
+    mov_rr(R_RDX, 0)
+    call("__rt_write")
+    mov_imm32(R_R10, 10)
+    store_byte(R_R10, R_RBP, g_intbuf)
+    lea_mem(R_RCX, R_RBP, g_intbuf)
+    mov_imm32(R_RDX, 1)
+    call("__rt_write")
+}
+
+def emit_print_val(s) {
+    if is_str_ty(s) {
+        emit_print_str(s)
+    } else if is_flt_ty(s) {
+        emit_print_float(s)
+    } else {
+        emit_print_int(s)
+    }
+}
+
+def emit_print_str(s) {
+    load_var(s, R_RCX)
+    call("__rt_strlen")
+    mov_rr(R_RDX, 0)
+    load_var(s, R_RCX)
+    call("__rt_write")
+    mov_imm32(R_R10, 10)
+    store_byte(R_R10, R_RBP, g_intbuf)
+    lea_mem(R_RCX, R_RBP, g_intbuf)
+    mov_imm32(R_RDX, 1)
+    call("__rt_write")
+}
+
+// ---------- 不换行打印（多参数 print 用） ----------
+def emit_print_int_w(s) {
+    load_var(s, R_RCX)
+    lea_mem(R_RDX, R_RBP, g_intbuf)
+    call("__rt_int_to_str")
+    lea_mem(R_RCX, R_RBP, g_intbuf)
+    mov_rr(R_RDX, 0)
+    call("__rt_write")
+}
+def emit_print_str_w(s) {
+    load_var(s, R_RCX)
+    call("__rt_strlen")
+    mov_rr(R_RDX, 0)
+    load_var(s, R_RCX)
+    call("__rt_write")
+}
+def emit_print_float_w(s) {
+    load_flt(s, 0)
+    lea_mem(R_RDX, R_RBP, g_fltbuf)
+    call("__rt_ftoa")
+    lea_mem(R_RCX, R_RBP, g_fltbuf)
+    mov_rr(R_RDX, 0)
+    call("__rt_write")
+}
+def emit_print_w(s) {
+    if is_str_ty(s) {
+        emit_print_str_w(s)
+    } else if is_flt_ty(s) {
+        emit_print_float_w(s)
+    } else {
+        emit_print_int_w(s)
+    }
+}
+def emit_newline() {
+    mov_imm32(R_R10, 10)
+    store_byte(R_R10, R_RBP, g_intbuf)
+    lea_mem(R_RCX, R_RBP, g_intbuf)
+    mov_imm32(R_RDX, 1)
+    call("__rt_write")
+}
+
+// ---------- 运行时例程（codegen 自己发射） ----------
+// 内存布局与 heap_rt 保持一致：块 = 16 字节 header（偏移0 size、偏移8 tag）+ 数据区。
+// T3 阶段先用极简 bump 分配（不回收，进程结束释放），mark-sweep GC 后续再补。
+var BUMP_BLOCK = 16777216
+
+// list 布局（对照 heap_rt）
+var LIST_LEN = 0
+var LIST_CAP = 8
+var LIST_ELEMS = 16
+var LIST_BYTES = 24
+var TAG_RAW = 0
+var TAG_LIST = 1
+var TAG_STR = 2
+var TAG_DICT = 3
+
+// 简化 dict（并行 keys/vals list，线性查找）
+var DICT_KEYS = 0
+var DICT_VALS = 8
+var DICT_S_BYTES = 16
+
+def emit_runtime() {
+    rt_bump_alloc()
+    rt_strlen()
+    rt_str_new()
+    rt_str_concat()
+    rt_str_eq()
+    rt_list_new()
+    rt_list_get()
+    rt_list_store()
+    rt_list_append()
+    rt_list_len()
+    rt_len()
+    rt_dict_new()
+    rt_dict_get()
+    rt_dict_store()
+    rt_dict_len()
+    rt_write()
+    rt_int_to_str()
+    rt_ftoa()
+    rt_ord()
+    rt_chr()
+    rt_strcut()
+    rt_to_str()
+    rt_div()
+    rt_exit()
+    rt_to_num()
+    rt_args()
+    rt_fileread()
+    rt_filewritebytes()
+    rt_filewrite()
+    rt_fileexists()
+    rt_filemv()
+    rt_system()
+    rt_runwait()
+}
+
+def rt_bump_alloc() {
+    label("__rt_bump_alloc")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    sub_rsp(48)
+    store(R_RCX, R_RBP, -8)            // data_bytes
+    store(R_RDX, R_RBP, -16)          // tag
+    // need = align16(data_bytes) + 16，用无符号 div/imul 实现 &~15
+    load(R_RCX, R_RBP, -8)
+    alu_ri("add", R_RCX, 15)
+    mov_rr(0, R_RCX)
+    xor_rr(R_RDX, R_RDX)
+    mov_imm32(R_R10, 16)
+    udiv(R_R10)                       // rax = (data_bytes+15)/16
+    mov_imm32(R_R11, 16)
+    imul_rr(0, R_R11)                 // rax *= 16
+    alu_ri("add", 0, 16)
+    mov_rr(R_R10, 0)
+    store(R_R10, R_RBP, -24)          // L3 = need
+    // cur + need > end 则开新块
+    lea_rip(R_R11, "__bump_globals")
+    load(R_R9, R_R11, 0)              // r9 = cur
+    load(R_R10, R_R11, 8)             // r10 = end
+    load(R_R8, R_RBP, -24)            // r8 = need
+    mov_rr(R_RCX, R_R9)
+    alu_rr("add", R_RCX, R_R8)        // rcx = cur + need
+    alu_rr("cmp", R_RCX, R_R10)
+    jcc("jbe", "__ba_ok")
+    xor_rr(R_RCX, R_RCX)
+    mov_imm32(R_RDX, BUMP_BLOCK)
+    mov_imm32(R_R8, 12288)            // MEM_COMMIT|RESERVE 0x3000
+    mov_imm32(R_R9, 4)                // PAGE_READWRITE
+    call_rip("VirtualAlloc")
+    test_rr(0, 0)
+    jcc("je", "__ba_oom")
+    lea_rip(R_R11, "__bump_globals")
+    store(0, R_R11, 0)                // cur = 新块 base
+    mov_rr(R_R10, 0)
+    alu_ri("add", R_R10, BUMP_BLOCK)
+    store(R_R10, R_R11, 8)            // end = base + 16MB
+    label("__ba_ok")
+    lea_rip(R_R11, "__bump_globals")
+    load(R_R9, R_R11, 0)              // r9 = block
+    load(R_R8, R_RBP, -24)            // r8 = need
+    mov_rr(R_R10, R_R9)
+    alu_rr("add", R_R10, R_R8)
+    store(R_R10, R_R11, 0)            // cur = block + need
+    store(R_R8, R_R9, 0)              // [block].size = need
+    load(R_R10, R_RBP, -16)
+    store(R_R10, R_R9, 8)             // [block].tag
+    mov_rr(0, R_R9)
+    alu_ri("add", 0, 16)              // rax = 数据区
+    raw1(201)
+    ret()
+    label("__ba_oom")
+    mov_imm32(R_RCX, 7)
+    call_rip("ExitProcess")
+}
+
+def rt_strlen() {
+    label("__rt_strlen")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    mov_rr(R_R10, R_RCX)            // 扫描指针
+    xor_rr(R_R11, R_R11)           // 计数
+    label("__sl_l")
+    load_byte(R_R8, R_R10, 0)
+    test_rr(R_R8, R_R8)
+    jcc("je", "__sl_d")
+    alu_ri("add", R_R10, 1)
+    alu_ri("add", R_R11, 1)
+    jmp("__sl_l")
+    label("__sl_d")
+    mov_rr(0, R_R11)
+    raw1(201)
+    ret()
+}
+
+def rt_str_new() {
+    label("__rt_str_new")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    push(R_RSI)
+    push(R_RDI)
+    sub_rsp(48)
+    store(R_RCX, R_RBP, -8)         // L1 src
+    call("__rt_strlen")
+    store(0, R_RBP, -16)           // L2 len
+    load(R_RCX, R_RBP, -16)
+    alu_ri("add", R_RCX, 1)
+    mov_imm32(R_RDX, 2)            // TAG_STR
+    call("__rt_bump_alloc")
+    store(0, R_RBP, -24)           // L3 dst
+    load(R_RSI, R_RBP, -8)
+    load(R_RDI, R_RBP, -24)
+    load(R_RCX, R_RBP, -16)
+    rep_movsb()
+    load(R_RDI, R_RBP, -24)
+    load(R_R9, R_RBP, -16)
+    xor_rr(R_R8, R_R8)
+    store_byte_idx(R_R8, R_RDI, R_R9, 1, 0)
+    load(0, R_RBP, -24)
+    add_rsp(48)
+    pop(R_RDI)
+    pop(R_RSI)
+    raw1(201)
+    ret()
+}
+
+// str_concat(a, b)：拼接两个字符串，返回新字符串
+def rt_str_concat() {
+    label("__rt_str_concat")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    push(R_RSI)
+    push(R_RDI)
+    sub_rsp(64)
+    store(R_RCX, R_RBP, -8)          // a
+    store(R_RDX, R_RBP, -16)         // b
+    load(R_RCX, R_RBP, -8)
+    call("__rt_strlen")
+    store(0, R_RBP, -24)             // la
+    load(R_RCX, R_RBP, -16)
+    call("__rt_strlen")
+    store(0, R_RBP, -32)             // lb
+    load(R_R10, R_RBP, -24)
+    load(R_R11, R_RBP, -32)
+    alu_rr("add", R_R10, R_R11)
+    store(R_R10, R_RBP, -40)         // total
+    mov_rr(R_RCX, R_R10)
+    alu_ri("add", R_RCX, 1)
+    mov_imm32(R_RDX, 2)
+    call("__rt_bump_alloc")
+    store(0, R_RBP, -48)             // dst
+    load(R_RSI, R_RBP, -8)
+    load(R_RDI, R_RBP, -48)
+    load(R_RCX, R_RBP, -24)
+    rep_movsb()
+    load(R_RSI, R_RBP, -16)
+    load(R_RDI, R_RBP, -48)
+    load(R_R10, R_RBP, -24)
+    alu_rr("add", R_RDI, R_R10)
+    load(R_RCX, R_RBP, -32)
+    rep_movsb()
+    load(R_RDI, R_RBP, -48)
+    load(R_R9, R_RBP, -40)
+    xor_rr(R_R8, R_R8)
+    store_byte_idx(R_R8, R_RDI, R_R9, 1, 0)
+    load(0, R_RBP, -48)
+    add_rsp(64)
+    pop(R_RDI)
+    pop(R_RSI)
+    raw1(201)
+    ret()
+}
+
+def rt_list_new() {
+    label("__rt_list_new")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    sub_rsp(48)
+    // 无参：固定初始 cap=0，elems 先占 0 字节 RAW；首次 append 时扩容到 4
+    mov_imm32(R_RCX, LIST_BYTES)
+    mov_imm32(R_RDX, TAG_LIST)
+    call("__rt_bump_alloc")
+    store(0, R_RBP, -16)
+    mov_imm32(R_RCX, 0)
+    mov_imm32(R_RDX, TAG_RAW)
+    call("__rt_bump_alloc")
+    store(0, R_RBP, -24)
+    load(R_R10, R_RBP, -16)
+    xor_rr(R_R9, R_R9)
+    store(R_R9, R_R10, LIST_LEN)
+    store(R_R9, R_R10, LIST_CAP)
+    load(R_R11, R_RBP, -24)
+    store(R_R11, R_R10, LIST_ELEMS)
+    mov_rr(0, R_R10)
+    raw1(201)
+    ret()
+}
+
+def rt_list_get() {
+    label("__rt_list_get")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    push(R_RSI)
+    push(R_RDI)
+    sub_rsp(48)
+    store(R_RCX, R_RBP, -8)
+    store(R_RDX, R_RBP, -16)
+    // 按下标取字符：函数参数没有静态类型，s[i] 也会落到 list_get 上。
+    // 先看对象头 tag，字符串(tag=2)走单字符路径，其余维持 list 语义。
+    load(R_R11, R_RCX, -8)
+    mov_imm32(R_R10, TAG_STR)
+    alu_rr("cmp", R_R11, R_R10)
+    jcc("je", "__lg_str")
+    load(R_R11, R_RCX, LIST_LEN)
+    load(R_R9, R_RBP, -16)
+    alu_rr("cmp", R_R9, R_R11)
+    jcc("jae", "__lg_bad")
+    test_rr(R_R9, R_R9)
+    jcc("js", "__lg_bad")
+    load(R_RSI, R_RCX, LIST_ELEMS)
+    mov_rr(R_R8, R_R9)
+    mov_imm32(R_R10, 8)
+    imul_rr(R_R8, R_R10)
+    load_idx(0, R_RSI, R_R8, 1, 0)
+    add_rsp(48)
+    pop(R_RDI)
+    pop(R_RSI)
+    raw1(201)
+    ret()
+    label("__lg_str")
+    load(R_RCX, R_RBP, -8)
+    call("__rt_strlen")
+    store(0, R_RBP, -24)
+    load(R_R9, R_RBP, -16)
+    load(R_R10, R_RBP, -24)
+    alu_rr("cmp", R_R9, R_R10)
+    jcc("jae", "__lg_bad")
+    test_rr(R_R9, R_R9)
+    jcc("js", "__lg_bad")
+    mov_imm32(R_RCX, 2)
+    mov_imm32(R_RDX, TAG_STR)
+    call("__rt_bump_alloc")
+    store(0, R_RBP, -32)
+    load(R_RSI, R_RBP, -8)
+    load(R_R9, R_RBP, -16)
+    load_byte_idx(R_R10, R_RSI, R_R9, 1, 0)
+    load(R_RDI, R_RBP, -32)
+    store_byte(R_R10, R_RDI, 0)
+    xor_rr(R_R10, R_R10)
+    store_byte(R_R10, R_RDI, 1)
+    load(0, R_RBP, -32)
+    add_rsp(48)
+    pop(R_RDI)
+    pop(R_RSI)
+    raw1(201)
+    ret()
+    label("__lg_bad")
+    mov_imm32(R_RCX, 9)
+    call_rip("ExitProcess")
+}
+
+def rt_list_store() {
+    label("__rt_list_store")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    push(R_RSI)
+    sub_rsp(48)
+    store(R_R8, R_RBP, -8)
+    load(R_R11, R_RCX, LIST_LEN)
+    alu_rr("cmp", R_RDX, R_R11)
+    jcc("jae", "__ls_bad")
+    test_rr(R_RDX, R_RDX)
+    jcc("js", "__ls_bad")
+    load(R_RSI, R_RCX, LIST_ELEMS)
+    mov_rr(R_R9, R_RDX)
+    mov_imm32(R_R10, 8)
+    imul_rr(R_R9, R_R10)
+    load(R_R8, R_RBP, -8)
+    store_idx(R_R8, R_RSI, R_R9, 1, 0)
+    add_rsp(48)
+    pop(R_RSI)
+    raw1(201)
+    ret()
+    label("__ls_bad")
+    mov_imm32(R_RCX, 9)
+    call_rip("ExitProcess")
+}
+
+def rt_list_append() {
+    label("__rt_list_append")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    push(R_RSI)
+    push(R_RDI)
+    sub_rsp(48)
+    store(R_RDX, R_RBP, -8)
+    store(R_RCX, R_RBP, -16)
+    load(R_R11, R_RCX, LIST_LEN)
+    load(R_R9, R_RCX, LIST_CAP)
+    alu_rr("cmp", R_R11, R_R9)
+    jcc("jl", "__la_nogrow")
+    mov_rr(R_R8, R_R9)
+    mov_imm32(R_R10, 2)
+    imul_rr(R_R8, R_R10)
+    mov_imm32(R_R11, 4)
+    alu_rr("cmp", R_R8, R_R11)
+    jcc("jge", "__la_capok")
+    mov_imm32(R_R8, 4)
+    label("__la_capok")
+    store(R_R8, R_RBP, -24)
+    mov_rr(R_RCX, R_R8)
+    mov_imm32(R_R10, 8)
+    imul_rr(R_RCX, R_R10)
+    mov_imm32(R_RDX, TAG_RAW)
+    call("__rt_bump_alloc")
+    store(0, R_RBP, -32)
+    load(R_R10, R_RBP, -16)
+    load(R_RSI, R_R10, LIST_ELEMS)
+    load(R_RDI, R_RBP, -32)
+    load(R_RCX, R_R10, LIST_CAP)
+    rep_movsq()
+    load(R_R10, R_RBP, -16)
+    load(R_R11, R_RBP, -24)
+    store(R_R11, R_R10, LIST_CAP)
+    load(R_R11, R_RBP, -32)
+    store(R_R11, R_R10, LIST_ELEMS)
+    label("__la_nogrow")
+    load(R_R10, R_RBP, -16)
+    load(R_R11, R_R10, LIST_LEN)
+    load(R_RSI, R_R10, LIST_ELEMS)
+    mov_rr(R_R9, R_R11)
+    mov_imm32(R_R8, 8)
+    imul_rr(R_R9, R_R8)
+    load(R_R8, R_RBP, -8)
+    store_idx(R_R8, R_RSI, R_R9, 1, 0)
+    alu_ri("add", R_R11, 1)
+    store(R_R11, R_R10, LIST_LEN)
+    add_rsp(48)
+    pop(R_RDI)
+    pop(R_RSI)
+    raw1(201)
+    ret()
+}
+
+def rt_list_len() {
+    label("__rt_list_len")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    load(0, R_RCX, LIST_LEN)
+    raw1(201)
+    ret()
+}
+
+// 统一 len：按对象头 tag 分派 str/list/dict，不依赖静态类型
+def rt_len() {
+    label("__rt_len")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    sub_rsp(48)
+    store(R_RCX, R_RBP, -8)
+    mov_rr(R_R10, R_RCX)
+    alu_ri("sub", R_R10, 8)
+    load(R_R11, R_R10, 0)            // r11 = tag
+    mov_imm32(R_R10, 2)
+    alu_rr("cmp", R_R11, R_R10)
+    jcc("je", "__len_str")
+    mov_imm32(R_R10, 3)
+    alu_rr("cmp", R_R11, R_R10)
+    jcc("je", "__len_dict")
+    load(R_RCX, R_RBP, -8)
+    call("__rt_list_len")
+    jmp("__len_done")
+    label("__len_str")
+    load(R_RCX, R_RBP, -8)
+    call("__rt_strlen")
+    jmp("__len_done")
+    label("__len_dict")
+    load(R_RCX, R_RBP, -8)
+    call("__rt_dict_len")
+    label("__len_done")
+    raw1(201)
+    ret()
+}
+
+def rt_str_eq() {
+    label("__rt_str_eq")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    push(R_RSI)
+    push(R_RDI)
+    sub_rsp(48)
+    store(R_RCX, R_RBP, -8)
+    store(R_RDX, R_RBP, -16)
+    mov_rr(R_RSI, R_RCX)
+    mov_rr(R_RDI, R_RDX)
+    label("__eq_l")
+    load_byte(R_R8, R_RSI, 0)
+    load_byte(R_R9, R_RDI, 0)
+    alu_rr("cmp", R_R8, R_R9)
+    jcc("jne", "__eq_no")
+    test_rr(R_R8, R_R8)
+    jcc("je", "__eq_yes")
+    alu_ri("add", R_RSI, 1)
+    alu_ri("add", R_RDI, 1)
+    jmp("__eq_l")
+    label("__eq_yes")
+    mov_imm32(0, 1)
+    jmp("__eq_ret")
+    label("__eq_no")
+    mov_imm32(0, 0)
+    label("__eq_ret")
+    add_rsp(48)
+    pop(R_RDI)
+    pop(R_RSI)
+    raw1(201)
+    ret()
+}
+
+def rt_dict_new() {
+    label("__rt_dict_new")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    sub_rsp(48)
+    mov_imm32(R_RCX, DICT_S_BYTES)
+    mov_imm32(R_RDX, TAG_DICT)
+    call("__rt_bump_alloc")
+    store(0, R_RBP, -8)
+    xor_rr(R_RCX, R_RCX)
+    call("__rt_list_new")
+    load(R_R10, R_RBP, -8)
+    store(0, R_R10, DICT_KEYS)
+    xor_rr(R_RCX, R_RCX)
+    call("__rt_list_new")
+    load(R_R10, R_RBP, -8)
+    store(0, R_R10, DICT_VALS)
+    load(0, R_RBP, -8)
+    raw1(201)
+    ret()
+}
+
+def rt_dict_get() {
+    label("__rt_dict_get")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    push(R_RSI)
+    push(R_RDI)
+    sub_rsp(48)
+    store(R_RCX, R_RBP, -8)
+    store(R_RDX, R_RBP, -16)
+    load(R_R10, R_RCX, DICT_KEYS)
+    store(R_R10, R_RBP, -24)
+    xor_rr(R_R11, R_R11)
+    store(R_R11, R_RBP, -32)
+    label("__dg_l")
+    load(R_RCX, R_RBP, -24)
+    call("__rt_list_len")
+    load(R_R9, R_RBP, -32)
+    alu_rr("cmp", R_R9, 0)
+    jcc("jae", "__dg_miss")
+    load(R_RCX, R_RBP, -24)
+    load(R_RDX, R_RBP, -32)
+    call("__rt_list_get")
+    mov_rr(R_RCX, 0)
+    load(R_RDX, R_RBP, -16)
+    call("__rt_str_eq")
+    test_rr(0, 0)
+    jcc("je", "__dg_next")
+    load(R_R10, R_RBP, -8)
+    load(R_RCX, R_R10, DICT_VALS)
+    load(R_RDX, R_RBP, -32)
+    call("__rt_list_get")
+    add_rsp(48)
+    pop(R_RDI)
+    pop(R_RSI)
+    raw1(201)
+    ret()
+    label("__dg_next")
+    load(R_R11, R_RBP, -32)
+    alu_ri("add", R_R11, 1)
+    store(R_R11, R_RBP, -32)
+    jmp("__dg_l")
+    label("__dg_miss")
+    mov_imm32(R_RCX, 9)
+    call_rip("ExitProcess")
+}
+
+def rt_dict_store() {
+    label("__rt_dict_store")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    push(R_RSI)
+    push(R_RDI)
+    sub_rsp(48)
+    store(R_RCX, R_RBP, -8)
+    store(R_RDX, R_RBP, -16)
+    store(R_R8, R_RBP, -24)
+    load(R_R10, R_RCX, DICT_KEYS)
+    store(R_R10, R_RBP, -32)
+    xor_rr(R_R11, R_R11)
+    store(R_R11, R_RBP, -40)
+    label("__ds_l")
+    load(R_RCX, R_RBP, -32)
+    call("__rt_list_len")
+    load(R_R9, R_RBP, -40)
+    alu_rr("cmp", R_R9, 0)
+    jcc("jae", "__ds_insert")
+    load(R_RCX, R_RBP, -32)
+    load(R_RDX, R_RBP, -40)
+    call("__rt_list_get")
+    mov_rr(R_RCX, 0)
+    load(R_RDX, R_RBP, -16)
+    call("__rt_str_eq")
+    test_rr(0, 0)
+    jcc("je", "__ds_next")
+    load(R_R10, R_RBP, -8)
+    load(R_RCX, R_R10, DICT_VALS)
+    load(R_RDX, R_RBP, -40)
+    load(R_R8, R_RBP, -24)
+    call("__rt_list_store")
+    jmp("__ds_done")
+    label("__ds_next")
+    load(R_R11, R_RBP, -40)
+    alu_ri("add", R_R11, 1)
+    store(R_R11, R_RBP, -40)
+    jmp("__ds_l")
+    label("__ds_insert")
+    load(R_RCX, R_RBP, -32)
+    load(R_RDX, R_RBP, -16)
+    call("__rt_list_append")
+    load(R_R10, R_RBP, -8)
+    load(R_RCX, R_R10, DICT_VALS)
+    load(R_R8, R_RBP, -24)
+    mov_rr(R_RDX, R_R8)
+    call("__rt_list_append")
+    label("__ds_done")
+    add_rsp(48)
+    pop(R_RDI)
+    pop(R_RSI)
+    raw1(201)
+    ret()
+}
+
+def rt_dict_len() {
+    label("__rt_dict_len")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    load(R_RCX, R_RCX, DICT_KEYS)
+    call("__rt_list_len")
+    raw1(201)
+    ret()
+}
+
+def rt_write() {
+    label("__rt_write")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    sub_rsp(48)
+    store(R_RCX, R_RBP, -8)
+    store(R_RDX, R_RBP, -16)
+    mov_imm64(R_RCX, -11)
+    call_rip("GetStdHandle")
+    mov_rr(R_RCX, 0)
+    load(R_RDX, R_RBP, -8)
+    load(R_R8, R_RBP, -16)
+    lea_mem(R_R9, R_RBP, -24)
+    xor_rr(R_R10, R_R10)
+    store(R_R10, R_RSP, 32)
+    call_rip("WriteFile")
+    raw1(201)
+    ret()
+}
+
+def rt_int_to_str() {
+    label("__rt_int_to_str")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    sub_rsp(48)
+    store(R_RDX, R_RBP, -8)
+    mov_rr(8, R_RDX)
+    mov_rr(0, R_RCX)
+    xor_rr(R_R11, R_R11)
+    test_rr(0, 0)
+    jcc("jns", "__n_pos")
+    mov_imm32(R_R10, 45)
+    store_byte(R_R10, 8, 0)
+    alu_ri("add", 8, 1)
+    neg(0)
+    label("__n_pos")
+    mov_imm32(R_R10, 10)
+    label("__n_l")
+    xor_rr(R_RDX, R_RDX)
+    udiv(R_R10)
+    alu_ri("add", R_RDX, 48)
+    push(R_RDX)
+    alu_ri("add", R_R11, 1)
+    test_rr(0, 0)
+    jcc("jne", "__n_l")
+    label("__n_p")
+    pop(R_RCX)
+    store_byte(R_RCX, 8, 0)
+    alu_ri("add", 8, 1)
+    alu_ri("sub", R_R11, 1)
+    jcc("jne", "__n_p")
+    xor_rr(R_R10, R_R10)
+    store_byte(R_R10, 8, 0)
+    load(R_R10, R_RBP, -8)
+    mov_rr(0, 8)
+    alu_rr("sub", 0, R_R10)
+    raw1(201)
+    ret()
+}
+
+// 浮点 -> ASCII：xmm0=值，RDX=缓冲；返回长度在 RAX，NUL 结尾。
+// 最多 6 位小数并裁掉尾零；整数位复用 __rt_int_to_str。
+def rt_ftoa() {
+    label("__rt_ftoa")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    push(R_RSI)
+    push(R_RDI)
+    sub_rsp(64)
+    store(R_RDX, R_RBP, -24)
+    load(R_RSI, R_RBP, -24)
+    mov_rr(R_RDI, R_RSI)
+    // 符号位
+    movq_rr_xmm(0, 0)
+    mov_rr(R_R10, 0)
+    shift_imm("shr", R_R10, 63)
+    test_rr(R_R10, R_R10)
+    jcc("je", "__ft_pos")
+    mov_imm32(R_R10, 45)
+    store_byte(R_R10, R_RSI, 0)
+    alu_ri("add", R_RSI, 1)
+    neg_flt(0)
+    label("__ft_pos")
+    // 整数位
+    cvttsd2si(0, 0)
+    store(0, R_RBP, -32)
+    cvtsi2sd(1, 0)
+    subsd(0, 1)
+    load(R_RCX, R_RBP, -32)
+    mov_rr(R_RDX, R_RSI)
+    call("__rt_int_to_str")
+    alu_rr("add", R_RSI, 0)
+    // 小数位（6 位）
+    mov_imm32(R_R10, 0)
+    cvtsi2sd(2, R_R10)
+    comisd(0, 2)
+    jcc("je", "__ft_zero")
+    mov_imm32(R_R10, 46)
+    store_byte(R_R10, R_RSI, 0)
+    alu_ri("add", R_RSI, 1)
+    store(R_RSI, R_RBP, -40)
+    mov_imm32(R_R10, 10)
+    cvtsi2sd(3, R_R10)
+    mov_imm32(R_R11, 6)
+    label("__ft_loop")
+    mulsd(0, 3)
+    cvttsd2si(0, 0)
+    store(0, R_RBP, -32)
+    cvtsi2sd(1, 0)
+    subsd(0, 1)
+    load(R_R10, R_RBP, -32)
+    alu_ri("add", R_R10, 48)
+    store_byte(R_R10, R_RSI, 0)
+    alu_ri("add", R_RSI, 1)
+    alu_ri("sub", R_R11, 1)
+    test_rr(R_R11, R_R11)
+    jcc("jne", "__ft_loop")
+    // 裁尾零
+    label("__ft_trim")
+    load(R_R10, R_RBP, -40)
+    alu_rr("cmp", R_RSI, R_R10)
+    jcc("jle", "__ft_trim2")
+    load_byte(R_R11, R_RSI, -1)
+    mov_imm32(R_R10, 48)
+    alu_rr("cmp", R_R11, R_R10)
+    jcc("jne", "__ft_trim2")
+    alu_ri("sub", R_RSI, 1)
+    jmp("__ft_trim")
+    label("__ft_trim2")
+    load(R_R10, R_RBP, -40)
+    alu_rr("cmp", R_RSI, R_R10)
+    jcc("jne", "__ft_end")
+    mov_rr(R_RSI, R_R10)
+    alu_ri("sub", R_RSI, 1)
+    label("__ft_zero")
+    mov_imm32(R_R10, 46)
+    store_byte(R_R10, R_RSI, 0)
+    alu_ri("add", R_RSI, 1)
+    mov_imm32(R_R10, 48)
+    store_byte(R_R10, R_RSI, 0)
+    alu_ri("add", R_RSI, 1)
+    label("__ft_end")
+    xor_rr(R_R10, R_R10)
+    store_byte(R_R10, R_RSI, 0)
+    mov_rr(0, R_RSI)
+    load(R_R10, R_RBP, -24)
+    alu_rr("sub", 0, R_R10)
+    add_rsp(64)
+    pop(R_RDI)
+    pop(R_RSI)
+    raw1(201)
+    ret()
+}
+
+// ord(s)：返回单字符字符串首字节码点
+def rt_ord() {
+    label("__rt_ord")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    load_byte(0, R_RCX, 0)
+    raw1(201)
+    ret()
+}
+
+// chr(code)：分配并返回单字符新字符串
+def rt_chr() {
+    label("__rt_chr")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    push(R_RSI)
+    push(R_RDI)
+    sub_rsp(48)
+    store(R_RCX, R_RBP, -8)
+    mov_imm32(R_RCX, 2)
+    mov_imm32(R_RDX, 2)
+    call("__rt_bump_alloc")
+    store(0, R_RBP, -16)
+    load(R_RDI, R_RBP, -16)
+    load(R_RSI, R_RBP, -8)
+    store_byte(R_RSI, R_RDI, 0)
+    xor_rr(R_R8, R_R8)
+    store_byte(R_R8, R_RDI, 1)
+    load(0, R_RBP, -16)
+    add_rsp(48)
+    pop(R_RDI)
+    pop(R_RSI)
+    raw1(201)
+    ret()
+}
+
+// strcut(s, start, end)：返回 s[start:end] 新子串
+def rt_strcut() {
+    label("__rt_strcut")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    push(R_RSI)
+    push(R_RDI)
+    sub_rsp(48)
+    store(R_RCX, R_RBP, -8)
+    store(R_RDX, R_RBP, -16)
+    store(R_R8, R_RBP, -24)
+    mov_rr(R_R10, R_R8)
+    alu_rr("sub", R_R10, R_RDX)
+    store(R_R10, R_RBP, -32)
+    mov_rr(R_RCX, R_R10)
+    alu_ri("add", R_RCX, 1)
+    mov_imm32(R_RDX, 2)
+    call("__rt_bump_alloc")
+    store(0, R_RBP, -40)
+    load(R_RSI, R_RBP, -8)
+    load(R_R9, R_RBP, -16)
+    alu_rr("add", R_RSI, R_R9)
+    load(R_RDI, R_RBP, -40)
+    load(R_RCX, R_RBP, -32)
+    rep_movsb()
+    load(R_RDI, R_RBP, -40)
+    load(R_R9, R_RBP, -32)
+    xor_rr(R_R8, R_R8)
+    store_byte_idx(R_R8, R_RDI, R_R9, 1, 0)
+    load(0, R_RBP, -40)
+    add_rsp(48)
+    pop(R_RDI)
+    pop(R_RSI)
+    raw1(201)
+    ret()
+}
+
+// to_str(v)：整数转新字符串（当前前端仅用于整数命名）
+def rt_to_str() {
+    label("__rt_to_str")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    push(R_RSI)
+    push(R_RDI)
+    sub_rsp(80)
+    store(R_RCX, R_RBP, -8)
+    load(R_RCX, R_RBP, -8)
+    lea_mem(R_RDX, R_RBP, -40)
+    call("__rt_int_to_str")
+    lea_mem(R_RCX, R_RBP, -40)
+    call("__rt_strlen")
+    store(0, R_RBP, -16)
+    load(R_RCX, R_RBP, -16)
+    alu_ri("add", R_RCX, 1)
+    mov_imm32(R_RDX, 2)
+    call("__rt_bump_alloc")
+    store(0, R_RBP, -24)
+    lea_mem(R_RSI, R_RBP, -40)
+    load(R_RDI, R_RBP, -24)
+    load(R_RCX, R_RBP, -16)
+    rep_movsb()
+    load(R_RDI, R_RBP, -24)
+    load(R_R9, R_RBP, -16)
+    xor_rr(R_R8, R_R8)
+    store_byte_idx(R_R8, R_RDI, R_R9, 1, 0)
+    load(0, R_RBP, -24)
+    add_rsp(80)
+    pop(R_RDI)
+    pop(R_RSI)
+    raw1(201)
+    ret()
+}
+
+// div(a, b)：floor 整除（内建 div 调用），参数 RCX=a、RDX=b
+def rt_div() {
+    label("__rt_div")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    mov_rr(R_R10, R_RDX)        # r10 = b
+    mov_rr(0, R_RCX)            # rax = a
+    cqo()                       # rdx:rax = sign-extend a
+    idiv(R_R10)                 # rax = trunc(a/b), rdx = rem
+    test_rr(R_RDX, R_RDX)
+    jcc("je", "__rt_div_done")  # 余数为 0，trunc 即 floor
+    mov_rr(R_R11, R_RCX)        # r11 = a
+    alu_rr("xor", R_R11, R_R10) # r11 = a xor b
+    jcc("jns", "__rt_div_done") # a、b 同号，trunc 即 floor
+    alu_ri("sub", 0, 1)         # 异号且有余：floor = trunc - 1
+    label("__rt_div_done")
+    raw1(201)
+    ret()
+}
+
+// exit(code)：内建 exit，RCX 已为退出码，调用 ExitProcess（不返回）
+def rt_exit() {
+    label("__rt_exit")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    sub_rsp(48)
+    call_rip("ExitProcess")
+}
+
+// to_num(s)：十进制字符串转整数，RCX=字符串，返回 RAX
+def rt_to_num() {
+    label("__rt_to_num")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    sub_rsp(48)
+    store(R_RCX, R_RBP, -8)
+    call("__rt_strlen")
+    store(0, R_RBP, -16)
+    xor_rr(R_R10, R_R10)
+    mov_imm32(R_R11, 0)
+    mov_imm32(R_R8, 0)
+    load_byte(R_RDX, R_RCX, 0)
+    mov_imm32(R_R9, 45)
+    alu_rr("cmp", R_RDX, R_R9)
+    jcc("jne", "__tn_lp")
+    mov_imm32(R_R8, 1)
+    alu_ri("add", R_R11, 1)
+    label("__tn_lp")
+    load(R_RDX, R_RBP, -16)
+    alu_rr("cmp", R_R11, R_RDX)
+    jcc("jae", "__tn_dn")
+    load(R_RCX, R_RBP, -8)
+    load_byte_idx(R_RDX, R_RCX, R_R11, 1, 0)
+    alu_ri("sub", R_RDX, 48)
+    mov_imm32(R_R9, 10)
+    mov_rr(0, R_R10)
+    imul_rr(0, R_R9)
+    mov_rr(R_R10, 0)
+    alu_rr("add", R_R10, R_RDX)
+    alu_ri("add", R_R11, 1)
+    jmp("__tn_lp")
+    label("__tn_dn")
+    test_rr(R_R8, R_R8)
+    jcc("je", "__tn_ret")
+    mov_rr(0, R_R10)
+    neg(0)
+    mov_rr(R_R10, 0)
+    label("__tn_ret")
+    mov_rr(0, R_R10)
+    add_rsp(48)
+    raw1(201)
+    ret()
+}
+
+// args()：ANSI 命令行解析，返回不含程序名的字符串 list
+def rt_args() {
+    label("__rt_args")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    push(R_RSI)
+    push(R_RDI)
+    call_rip("GetCommandLineA")
+    sub_rsp(48)
+    store(0, R_RBP, -8)
+    mov_imm32(R_RCX, 0)
+    call("__rt_list_new")
+    store(0, R_RBP, -16)
+    mov_imm32(R_RCX, 0)
+    store(R_RCX, R_RBP, -32)
+    label("__ag_top")
+    load(R_R11, R_RBP, -8)
+    load_byte(R_R10, R_R11, 0)
+    test_rr(R_R10, R_R10)
+    jcc("je", "__ag_done")
+    mov_imm32(R_R9, 32)
+    alu_rr("cmp", R_R10, R_R9)
+    jcc("je", "__ag_skip")
+    mov_imm32(R_R9, 9)
+    alu_rr("cmp", R_R10, R_R9)
+    jcc("je", "__ag_skip")
+    jmp("__ag_start")
+    label("__ag_skip")
+    load(R_R11, R_RBP, -8)
+    alu_ri("add", R_R11, 1)
+    store(R_R11, R_RBP, -8)
+    jmp("__ag_top")
+    label("__ag_start")
+    mov_imm32(R_R10, 0)
+    store(R_R10, R_RBP, -56)          // is_quoted = 0
+    load(R_R11, R_RBP, -8)
+    store(R_R11, R_RBP, -24)
+    load(R_R10, R_RBP, -32)
+    alu_ri("add", R_R10, 1)
+    store(R_R10, R_RBP, -32)
+    load_byte(R_R10, R_R11, 0)
+    mov_imm32(R_R9, 34)
+    alu_rr("cmp", R_R10, R_R9)
+    jcc("jne", "__ag_plain")
+    mov_imm32(R_R10, 1)
+    store(R_R10, R_RBP, -56)          // is_quoted = 1
+    load(R_R11, R_RBP, -8)
+    alu_ri("add", R_R11, 1)
+    store(R_R11, R_RBP, -8)
+    store(R_R11, R_RBP, -24)
+    label("__ag_qloop")
+    load(R_R11, R_RBP, -8)
+    load_byte(R_R10, R_R11, 0)
+    test_rr(R_R10, R_R10)
+    jcc("je", "__ag_emit")
+    mov_imm32(R_R9, 34)
+    alu_rr("cmp", R_R10, R_R9)
+    jcc("je", "__ag_qend")
+    alu_ri("add", R_R11, 1)
+    store(R_R11, R_RBP, -8)
+    jmp("__ag_qloop")
+    label("__ag_qend")
+    load(R_R11, R_RBP, -8)
+    alu_ri("add", R_R11, 1)
+    store(R_R11, R_RBP, -8)
+    jmp("__ag_emit")
+    label("__ag_plain")
+    load(R_R11, R_RBP, -8)
+    load_byte(R_R10, R_R11, 0)
+    test_rr(R_R10, R_R10)
+    jcc("je", "__ag_emit")
+    mov_imm32(R_R9, 32)
+    alu_rr("cmp", R_R10, R_R9)
+    jcc("je", "__ag_emit")
+    mov_imm32(R_R9, 9)
+    alu_rr("cmp", R_R10, R_R9)
+    jcc("je", "__ag_emit")
+    alu_ri("add", R_R11, 1)
+    store(R_R11, R_RBP, -8)
+    jmp("__ag_plain")
+    label("__ag_emit")
+    load(R_R10, R_RBP, -8)
+    load(R_R11, R_RBP, -24)
+    alu_rr("sub", R_R10, R_R11)
+    store(R_R10, R_RBP, -40)
+    // 引号 token 长度多算了结束引号那 1 字节，这里减回
+    load(R_R10, R_RBP, -56)
+    test_rr(R_R10, R_R10)
+    jcc("je", "__ag_lenok")
+    load(R_R10, R_RBP, -40)
+    alu_ri("sub", R_R10, 1)
+    store(R_R10, R_RBP, -40)
+    label("__ag_lenok")
+    load(R_R10, R_RBP, -32)
+    mov_imm32(R_R9, 1)
+    alu_rr("cmp", R_R10, R_R9)
+    jcc("je", "__ag_top")
+    load(R_RCX, R_RBP, -40)
+    alu_ri("add", R_RCX, 1)
+    mov_imm32(R_RDX, 2)
+    call("__rt_bump_alloc")
+    store(0, R_RBP, -48)
+    load(R_RSI, R_RBP, -24)
+    load(R_RDI, R_RBP, -48)
+    load(R_RCX, R_RBP, -40)
+    rep_movsb()
+    load(R_RDI, R_RBP, -48)
+    load(R_R11, R_RBP, -40)
+    xor_rr(R_R10, R_R10)
+    store_byte_idx(R_R10, R_RDI, R_R11, 1, 0)
+    load(R_RCX, R_RBP, -16)
+    load(R_RDX, R_RBP, -48)
+    call("__rt_list_append")
+    jmp("__ag_top")
+    label("__ag_done")
+    load(0, R_RBP, -16)
+    add_rsp(48)
+    pop(R_RDI)
+    pop(R_RSI)
+    raw1(201)
+    ret()
+}
+
+// fileread(path)：ANSI 读整个文件为字符串，RCX=路径，返回 RAX
+def rt_fileread() {
+    label("__rt_fileread")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    sub_rsp(80)
+    store(R_RCX, R_RBP, -8)
+    load(R_RCX, R_RBP, -8)
+    mov_imm32(R_RDX, 2147483648)
+    mov_imm32(R_R8, 1)
+    xor_rr(R_R9, R_R9)
+    mov_imm32(R_R10, 3)
+    store(R_R10, R_RSP, 32)
+    mov_imm32(R_R10, 128)
+    store(R_R10, R_RSP, 40)
+    xor_rr(R_R10, R_R10)
+    store(R_R10, R_RSP, 48)
+    call_rip("CreateFileA")
+    store(0, R_RBP, -16)
+    mov_imm64(R_R10, -1)
+    alu_rr("cmp", 0, R_R10)
+    jcc("jne", "__fr_ok")
+    mov_imm32(R_RCX, 8)
+    call_rip("ExitProcess")
+    label("__fr_ok")
+    load(R_RCX, R_RBP, -16)
+    xor_rr(R_RDX, R_RDX)
+    call_rip("GetFileSize")
+    store(0, R_RBP, -24)
+    load(R_RCX, R_RBP, -24)
+    alu_ri("add", R_RCX, 1)
+    mov_imm32(R_RDX, 2)
+    call("__rt_bump_alloc")
+    store(0, R_RBP, -32)
+    load(R_RCX, R_RBP, -16)
+    load(R_RDX, R_RBP, -32)
+    load(R_R8, R_RBP, -24)
+    lea_mem(R_R9, R_RBP, -40)
+    xor_rr(R_R10, R_R10)
+    store(R_R10, R_RSP, 32)
+    call_rip("ReadFile")
+    load(R_RCX, R_RBP, -16)
+    call_rip("CloseHandle")
+    load(R_RDI, R_RBP, -32)
+    load(R_R11, R_RBP, -40)
+    xor_rr(R_R10, R_R10)
+    store_byte_idx(R_R10, R_RDI, R_R11, 1, 0)
+    load(0, R_RBP, -32)
+    add_rsp(80)
+    raw1(201)
+    ret()
+}
+
+// filewrite(path, text)：RCX=路径 RDX=文本，返回 RAX=1（失败 0）
+def rt_filewrite() {
+    label("__rt_filewrite")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    sub_rsp(96)
+    store(R_RCX, R_RBP, -8)
+    store(R_RDX, R_RBP, -16)
+    load(R_RCX, R_RBP, -16)
+    call("__rt_strlen")
+    store(0, R_RBP, -24)
+    load(R_RCX, R_RBP, -8)
+    mov_imm32(R_RDX, 1073741824)
+    mov_imm32(R_R8, 0)
+    xor_rr(R_R9, R_R9)
+    mov_imm32(R_R10, 2)
+    store(R_R10, R_RSP, 32)
+    mov_imm32(R_R10, 128)
+    store(R_R10, R_RSP, 40)
+    xor_rr(R_R10, R_R10)
+    store(R_R10, R_RSP, 48)
+    call_rip("CreateFileA")
+    store(0, R_RBP, -32)
+    mov_imm64(R_R10, -1)
+    alu_rr("cmp", 0, R_R10)
+    jcc("je", "__fwrt_fail")
+    load(R_RCX, R_RBP, -32)
+    load(R_RDX, R_RBP, -16)
+    load(R_R8, R_RBP, -24)
+    lea_mem(R_R9, R_RBP, -40)
+    xor_rr(R_R10, R_R10)
+    store(R_R10, R_RSP, 32)
+    call_rip("WriteFile")
+    load(R_RCX, R_RBP, -32)
+    call_rip("CloseHandle")
+    mov_imm32(0, 1)
+    jmp("__fwrt_end")
+    label("__fwrt_fail")
+    xor_rr(0, 0)
+    label("__fwrt_end")
+    add_rsp(96)
+    raw1(201)
+    ret()
+}
+
+// fileexists(path)：RCX=路径，存在返回 1，否则 0
+def rt_fileexists() {
+    label("__rt_fileexists")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    sub_rsp(96)
+    store(R_RCX, R_RBP, -8)
+    load(R_RCX, R_RBP, -8)
+    mov_imm32(R_RDX, 2147483648)
+    mov_imm32(R_R8, 1)
+    xor_rr(R_R9, R_R9)
+    mov_imm32(R_R10, 3)
+    store(R_R10, R_RSP, 32)
+    mov_imm32(R_R10, 128)
+    store(R_R10, R_RSP, 40)
+    xor_rr(R_R10, R_R10)
+    store(R_R10, R_RSP, 48)
+    call_rip("CreateFileA")
+    store(0, R_RBP, -16)
+    mov_imm64(R_R10, -1)
+    alu_rr("cmp", 0, R_R10)
+    jcc("je", "__fe_no")
+    load(R_RCX, R_RBP, -16)
+    call_rip("CloseHandle")
+    mov_imm32(0, 1)
+    jmp("__fe_end")
+    label("__fe_no")
+    xor_rr(0, 0)
+    label("__fe_end")
+    add_rsp(96)
+    raw1(201)
+    ret()
+}
+
+// filemv(from, to)：RCX=源 RDX=目标，成功返回非 0
+def rt_filemv() {
+    label("__rt_filemv")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    sub_rsp(96)
+    store(R_RCX, R_RBP, -8)
+    store(R_RDX, R_RBP, -16)
+    load(R_RCX, R_RBP, -8)
+    load(R_RDX, R_RBP, -16)
+    call_rip("MoveFileA")
+    add_rsp(96)
+    raw1(201)
+    ret()
+}
+
+// system(cmd)：RCX=命令行，WinExec 后返回进程句柄
+def rt_system() {
+    label("__rt_system")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    sub_rsp(96)
+    store(R_RCX, R_RBP, -8)
+    load(R_RCX, R_RBP, -8)
+    mov_imm32(R_RDX, 1)
+    call_rip("WinExec")
+    add_rsp(96)
+    raw1(201)
+    ret()
+}
+
+// runwait(cmdline)：CreateProcessA + WaitForSingleObject，返回子进程退出码（失败 -1）
+def rt_runwait() {
+    label("__rt_runwait")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    push(R_RSI)
+    push(R_RDI)
+    sub_rsp(288)
+    store(R_RCX, R_RBP, -8)
+    // 复制命令行到可写缓冲（CreateProcessA 会就地修改命令行）
+    load(R_RCX, R_RBP, -8)
+    call("__rt_strlen")
+    store(0, R_RBP, -16)
+    load(R_RCX, R_RBP, -16)
+    alu_ri("add", R_RCX, 2)
+    mov_imm32(R_RDX, 1)
+    call("__rt_bump_alloc")
+    store(0, R_RBP, -24)
+    load(R_RDI, R_RBP, -24)
+    load(R_RSI, R_RBP, -8)
+    load(R_RCX, R_RBP, -16)
+    rep_movsb()
+    load(R_RDI, R_RBP, -24)
+    load(R_R11, R_RBP, -16)
+    xor_rr(R_R10, R_R10)
+    store_byte_idx(R_R10, R_RDI, R_R11, 1, 0)
+    // STARTUPINFOA 在 rbp-168（68 字节），PROCESS_INFORMATION 在 rbp-96（24 字节）
+    xor_rr(R_R10, R_R10)
+    store(R_R10, R_RBP, -168)
+    store(R_R10, R_RBP, -160)
+    store(R_R10, R_RBP, -152)
+    store(R_R10, R_RBP, -144)
+    store(R_R10, R_RBP, -136)
+    store(R_R10, R_RBP, -128)
+    store(R_R10, R_RBP, -120)
+    store(R_R10, R_RBP, -112)
+    store(R_R10, R_RBP, -104)
+    store(R_R10, R_RBP, -96)
+    store(R_R10, R_RBP, -88)
+    store(R_R10, R_RBP, -80)
+    store(R_R10, R_RBP, -72)
+    mov_imm32(R_R10, 68)
+    store(R_R10, R_RBP, -168)
+    // CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)
+    xor_rr(R_RCX, R_RCX)
+    load(R_RDX, R_RBP, -24)
+    xor_rr(R_R8, R_R8)
+    xor_rr(R_R9, R_R9)
+    xor_rr(R_R10, R_R10)
+    store(R_R10, R_RSP, 32)
+    mov_imm32(R_R10, 134217728)
+    store(R_R10, R_RSP, 40)
+    xor_rr(R_R10, R_R10)
+    store(R_R10, R_RSP, 48)
+    store(R_R10, R_RSP, 56)
+    lea_mem(R_R10, R_RBP, -168)
+    store(R_R10, R_RSP, 64)
+    lea_mem(R_R10, R_RBP, -96)
+    store(R_R10, R_RSP, 72)
+    call_rip("CreateProcessA")
+    test_rr(0, 0)
+    jcc("je", "__rw_fail")
+    load(R_RCX, R_RBP, -96)
+    mov_imm64(R_RDX, -1)
+    call_rip("WaitForSingleObject")
+    load(R_RCX, R_RBP, -96)
+    lea_mem(R_RDX, R_RBP, -32)
+    call_rip("GetExitCodeProcess")
+    load(R_RCX, R_RBP, -96)
+    call_rip("CloseHandle")
+    load(R_RCX, R_RBP, -88)
+    call_rip("CloseHandle")
+    load(0, R_RBP, -32)
+    jmp("__rw_end")
+    label("__rw_fail")
+    mov_imm32(0, -1)
+    label("__rw_end")
+    add_rsp(288)
+    pop(R_RDI)
+    pop(R_RSI)
+    raw1(201)
+    ret()
+}
+
+// filewritebytes(path, byte_list)：字节列表写文件，RCX=路径 RDX=list，返回 RAX=1
+def rt_filewritebytes() {
+    label("__rt_filewritebytes")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    sub_rsp(96)
+    store(R_RCX, R_RBP, -8)
+    store(R_RDX, R_RBP, -16)
+    load(R_RCX, R_RBP, -16)
+    call("__rt_list_len")
+    store(0, R_RBP, -24)
+    load(R_RCX, R_RBP, -24)
+    mov_imm32(R_RDX, 0)
+    call("__rt_bump_alloc")
+    store(0, R_RBP, -32)
+    xor_rr(R_R10, R_R10)
+    store(R_R10, R_RBP, -56)
+    label("__fw_lp")
+    load(R_R10, R_RBP, -56)
+    load(R_R11, R_RBP, -24)
+    alu_rr("cmp", R_R10, R_R11)
+    jcc("jae", "__fw_copydone")
+    load(R_RCX, R_RBP, -16)
+    load(R_RDX, R_RBP, -56)
+    call("__rt_list_get")
+    load(R_R10, R_RBP, -32)
+    load(R_R11, R_RBP, -56)
+    store_byte_idx(0, R_R10, R_R11, 1, 0)
+    load(R_R10, R_RBP, -56)
+    alu_ri("add", R_R10, 1)
+    store(R_R10, R_RBP, -56)
+    jmp("__fw_lp")
+    label("__fw_copydone")
+    load(R_RCX, R_RBP, -8)
+    mov_imm32(R_RDX, 1073741824)
+    mov_imm32(R_R8, 1)
+    xor_rr(R_R9, R_R9)
+    mov_imm32(R_R10, 2)
+    store(R_R10, R_RSP, 32)
+    mov_imm32(R_R10, 128)
+    store(R_R10, R_RSP, 40)
+    xor_rr(R_R10, R_R10)
+    store(R_R10, R_RSP, 48)
+    call_rip("CreateFileA")
+    store(0, R_RBP, -40)
+    mov_imm64(R_R10, -1)
+    alu_rr("cmp", 0, R_R10)
+    jcc("jne", "__fw_hok")
+    mov_imm32(R_RCX, 8)
+    call_rip("ExitProcess")
+    label("__fw_hok")
+    load(R_RCX, R_RBP, -40)
+    load(R_RDX, R_RBP, -32)
+    load(R_R8, R_RBP, -24)
+    lea_mem(R_R9, R_RBP, -48)
+    xor_rr(R_R10, R_R10)
+    store(R_R10, R_RSP, 32)
+    call_rip("WriteFile")
+    load(R_RCX, R_RBP, -40)
+    call_rip("CloseHandle")
+    mov_imm32(0, 1)
+    add_rsp(96)
+    raw1(201)
+    ret()
+}
+
+def raw1(b) {
+    e1(b)
+}
+
+// ---------- 入口 ----------
+def emit_start() {
+    label("__start")
+    push(R_RBP)
+    mov_rr(R_RBP, R_RSP)
+    sub_rsp(48)
+    call("fn___main")
+    xor_rr(R_RCX, R_RCX)
+    call_rip("ExitProcess")
+}
+
+// ---------- 第二趟：逐行分发 ----------
+def emit_row(fname, fields) {
+    var t = fields[0]
+    if t == "LB" {
+        emit_label(fname, fields[1])
+    }
+    if t == "CN" {
+        if fields[2] == "I" {
+            var v = to_num(fields[3])
+            emit_const_int(fields[1], v)
+        } else if fields[2] == "F" {
+            emit_float_const(fields[1], fields[3])
+        } else {
+            emit_const_str(fields[1], fields[3])
+        }
+    }
+    if t == "LD" { emit_load(fields[1], fields[2]) }
+    if t == "DCL" { emit_dcl(fields[1], fields[2]) }
+    if t == "ST" { emit_store(fields[1], fields[2]) }
+    if t == "BO" {
+        var bop = fields[2]
+        if bop == "+" or bop == "-" or bop == "*" or bop == "/" or bop == "//" or bop == "%" {
+            emit_binop_arith(fields[1], bop, fields[3], fields[4])
+        }
+        if bop == "==" or bop == "!=" or bop == "<" or bop == ">" or bop == "<=" or bop == ">=" {
+            emit_binop_cmp(fields[1], bop, fields[3], fields[4])
+        }
+        if bop == "and" or bop == "or" {
+            emit_binop_logic(fields[1], bop, fields[3], fields[4])
+        }
+    }
+    if t == "UN" { emit_unop(fields[1], fields[2], fields[3]) }
+    if t == "JP" { emit_jump(fname, fields[1]) }
+    if t == "JF" { emit_jfalse(fname, fields[1], fields[2]) }
+    if t == "CL" {
+        var cargs = []
+        var ai = 3
+        while ai < len(fields) {
+            cargs.append(fields[ai])
+            set ai = ai + 1
+        }
+        emit_call(fname, fields[1], fields[2], cargs)
+    }
+    if t == "NV" {
+        var nargs = []
+        var ni = 3
+        while ni < len(fields) {
+            nargs.append(fields[ni])
+            set ni = ni + 1
+        }
+        emit_nv(fields[1], fields[2], nargs)
+    }
+    if t == "RT" { emit_return(fname, fields[1]) }
+    if t == "PR" { emit_print_val(fields[1]) }
+    if t == "PRW" { emit_print_w(fields[1]) }
+    if t == "PN" { emit_newline() }
+    if t == "AS" { emit_asm(fname, fields[1]) }
+}
+
+// ================= asm 块（低层视图） =================
+// 目标：Impor 具备汇编语言的完整表达能力，但写起来仍像 Impor。
+//   - 操作数可以直接写变量名：自动分派到栈槽（局部）或 .data 符号（全局）
+//   - 栈帧 / prologue / epilogue / 参数落位全部自动；`ret` 自动跳本函数收尾
+//   - 标签就是普通名字，按函数加前缀隔离作用域
+// 语法：asm { mov rax, a / add rax, b / set r, rax }
+var R_RAX = 0
+var R_RBX = 3
+var R_R12 = 12
+var R_R13 = 13
+var R_R14 = 14
+var R_R15 = 15
+
+def asm_fail(msg) {
+    print("error: " + msg)
+    exit(4)
+    return 0
+}
+
+def asm_trim(s) {
+    var a = 0
+    var b = len(s)
+    while a < b and (ord(strcut(s, a, a + 1)) == 32 or ord(strcut(s, a, a + 1)) == 9) { set a = a + 1 }
+    while b > a and (ord(strcut(s, b - 1, b)) == 32 or ord(strcut(s, b - 1, b)) == 9) { set b = b - 1 }
+    return strcut(s, a, b)
+}
+
+def asm_reg(n) {
+    if n == "rax" { return 0 }
+    if n == "rcx" { return 1 }
+    if n == "rdx" { return 2 }
+    if n == "rbx" { return 3 }
+    if n == "rsp" { return 4 }
+    if n == "rbp" { return 5 }
+    if n == "rsi" { return 6 }
+    if n == "rdi" { return 7 }
+    if n == "r8" { return 8 }
+    if n == "r9" { return 9 }
+    if n == "r10" { return 10 }
+    if n == "r11" { return 11 }
+    if n == "r12" { return 12 }
+    if n == "r13" { return 13 }
+    if n == "r14" { return 14 }
+    if n == "r15" { return 15 }
+    return -1
+}
+
+def asm_reg_chk(op, mn) {
+    var r = asm_reg(op)
+    if r < 0 { asm_fail("asm '" + mn + "' 需要一个寄存器，拿到: " + op) }
+    return r
+}
+
+def asm_first_space(s) {
+    var i = 0
+    while i < len(s) {
+        var c = ord(strcut(s, i, i + 1))
+        if c == 32 or c == 9 { return i }
+        set i = i + 1
+    }
+    return -1
+}
+
+def asm_mn(t) {
+    var sp = asm_first_space(t)
+    if sp < 0 { return t }
+    return strcut(t, 0, sp)
+}
+
+def asm_rest(t) {
+    var sp = asm_first_space(t)
+    if sp < 0 { return "" }
+    return asm_trim(strcut(t, sp + 1, len(t)))
+}
+
+def asm_is_num(s) {
+    if len(s) == 0 { return false }
+    var c = ord(strcut(s, 0, 1))
+    if len(s) > 1 and c == 45 { set c = ord(strcut(s, 1, 2)) }
+    return c >= 48 and c <= 57
+}
+
+def asm_is_mem(s) {
+    if len(s) < 3 { return false }
+    return strcut(s, 0, 1) == "[" and strcut(s, len(s) - 1, len(s)) == "]"
+}
+
+def asm_split_ops(s) {
+    var out = []
+    var cur = ""
+    var i = 0
+    while i < len(s) {
+        var ch = strcut(s, i, i + 1)
+        if ch == "," {
+            out.append(asm_trim(cur))
+            set cur = ""
+        } else {
+            set cur = cur + ch
+        }
+        set i = i + 1
+    }
+    var last = asm_trim(cur)
+    if len(last) > 0 { out.append(last) }
+    return out
+}
+
+def asm_need(ops, n, mn) {
+    if len(ops) < n { asm_fail("asm '" + mn + "': 需要 " + to_str(n) + " 个操作数") }
+    return 0
+}
+
+def asm_is_alu(mn) {
+    if mn == "add" or mn == "sub" or mn == "and" or mn == "or" { return true }
+    if mn == "xor" or mn == "cmp" or mn == "adc" or mn == "sbb" { return true }
+    return false
+}
+
+def asm_is_jcc(mn) {
+    if mn == "je" or mn == "jne" or mn == "jl" or mn == "jle" or mn == "jg" or mn == "jge" { return true }
+    if mn == "jb" or mn == "jbe" or mn == "ja" or mn == "jae" { return true }
+    if mn == "js" or mn == "jns" { return true }
+    if mn == "jo" or mn == "jno" or mn == "jp" or mn == "jnp" { return true }
+    return false
+}
+
+def asm_jlabel(fname, name) {
+    return "asl_" + fname + "_" + name
+}
+
+// ---------- [reg / reg+disp] ----------
+def asm_mem_inner(op) {
+    if len(op) < 2 { return "" }
+    return asm_trim(strcut(op, 1, len(op) - 1))
+}
+
+def asm_mem_pos(inner) {
+    var i = 1
+    while i < len(inner) {
+        var c = ord(strcut(inner, i, i + 1))
+        if c == 43 or c == 45 { return i }
+        set i = i + 1
+    }
+    return -1
+}
+
+def asm_mem_base(op) {
+    var inner = asm_mem_inner(op)
+    var p = asm_mem_pos(inner)
+    var bs = inner
+    if p >= 0 { set bs = asm_trim(strcut(inner, 0, p)) }
+    var rb = asm_reg(bs)
+    if rb < 0 { asm_fail("asm 内存操作数需要寄存器基址: " + op) }
+    return rb
+}
+
+def asm_mem_disp(op) {
+    var inner = asm_mem_inner(op)
+    var p = asm_mem_pos(inner)
+    if p < 0 { return 0 }
+    var sign = 1
+    if ord(strcut(inner, p, p + 1)) == 45 { set sign = -1 }
+    var num = to_num(asm_trim(strcut(inner, p + 1, len(inner))))
+    if sign < 0 { return 0 - num }
+    return num
+}
+
+// ---------- 值 -> 寄存器：寄存器/立即数/变量/内存，一视同仁 ----------
+def asm_load(op, reg) {
+    var r = asm_reg(op)
+    if r >= 0 {
+        if r != reg { mov_rr(reg, r) }
+        return 0
+    }
+    if asm_is_mem(op) {
+        load(reg, asm_mem_base(op), asm_mem_disp(op))
+        return 0
+    }
+    if asm_is_num(op) {
+        var v = to_num(op)
+        if v > 2147483647 or v < -2147483648 {
+            mov_imm64(reg, v)
+        } else {
+            mov_imm32(reg, v)
+        }
+        return 0
+    }
+    load_var(op, reg)
+    return 0
+}
+
+def asm_mov(ops) {
+    var dst = ops[0]
+    var src = ops[1]
+    if asm_is_mem(dst) {
+        var src_reg = asm_reg(src)
+        if src_reg < 0 {
+            asm_load(src, R_R11)
+            set src_reg = R_R11
+        }
+        store(src_reg, asm_mem_base(dst), asm_mem_disp(dst))
+        return 0
+    }
+    var rd = asm_reg(dst)
+    if rd >= 0 {
+        asm_load(src, rd)
+        return 0
+    }
+    var rs = asm_reg(src)
+    if rs >= 0 {
+        store_var(rs, dst)
+        return 0
+    }
+    asm_load(src, R_R10)
+    store_var(R_R10, dst)
+    return 0
+}
+
+def asm_lea(ops) {
+    var rd = asm_reg(ops[0])
+    if rd < 0 { asm_fail("asm 'lea' 的目标必须是寄存器: " + ops[0]) }
+    var src = ops[1]
+    if asm_is_mem(src) {
+        lea_mem(rd, asm_mem_base(src), asm_mem_disp(src))
+        return 0
+    }
+    if is_global_name(src) {
+        lea_rip(rd, global_sym(src))
+        return 0
+    }
+    lea_mem(rd, R_RBP, slot_disp(src))
+    return 0
+}
+
+// ---------- 单条指令发射 ----------
+def emit_asm(fname, text) {
+    var t = asm_trim(text)
+    if len(t) == 0 { return 0 }
+    if strcut(t, len(t) - 1, len(t)) == ":" {
+        label(asm_jlabel(fname, asm_trim(strcut(t, 0, len(t) - 1))))
+        return 0
+    }
+    var mn = asm_mn(t)
+    var ops = asm_split_ops(asm_rest(t))
+    if mn == "nop" { e1(144); return 0 }
+    if mn == "ret" { jmp("__ep_" + fname); return 0 }
+    if mn == "jmp" {
+        asm_need(ops, 1, mn)
+        jmp(asm_jlabel(fname, ops[0]))
+        return 0
+    }
+    if asm_is_jcc(mn) {
+        asm_need(ops, 1, mn)
+        jcc(mn, asm_jlabel(fname, ops[0]))
+        return 0
+    }
+    if mn == "call" {
+        asm_need(ops, 1, mn)
+        if contains(g_fn_defs, ops[0]) {
+            if not contains(g_used_calls, ops[0]) { g_used_calls.append(ops[0]) }
+            call("fn_" + ops[0])
+        } else {
+            call_rip(ops[0])
+        }
+        return 0
+    }
+    if mn == "mov" { asm_need(ops, 2, mn); return asm_mov(ops) }
+    if mn == "set" { asm_need(ops, 2, mn); return asm_mov(ops) }
+    if mn == "lea" { asm_need(ops, 2, mn); return asm_lea(ops) }
+    if mn == "push" { asm_need(ops, 1, mn); push(asm_reg_chk(ops[0], mn)); return 0 }
+    if mn == "pop" { asm_need(ops, 1, mn); pop(asm_reg_chk(ops[0], mn)); return 0 }
+    if mn == "inc" { asm_need(ops, 1, mn); alu_ri("add", asm_reg_chk(ops[0], mn), 1); return 0 }
+    if mn == "dec" { asm_need(ops, 1, mn); alu_ri("sub", asm_reg_chk(ops[0], mn), 1); return 0 }
+    if mn == "neg" { asm_need(ops, 1, mn); neg(asm_reg_chk(ops[0], mn)); return 0 }
+    if mn == "not" { asm_need(ops, 1, mn); one_rm(2, asm_reg_chk(ops[0], mn)); return 0 }
+    if mn == "imul" {
+        asm_need(ops, 2, mn)
+        var rd2 = asm_reg_chk(ops[0], mn)
+        asm_load(ops[1], R_R11)
+        imul_rr(rd2, R_R11)
+        return 0
+    }
+    if mn == "shl" or mn == "shr" {
+        asm_need(ops, 2, mn)
+        shift_imm(mn, asm_reg_chk(ops[0], mn), to_num(ops[1]))
+        return 0
+    }
+    if asm_is_alu(mn) {
+        asm_need(ops, 2, mn)
+        var rd3 = asm_reg_chk(ops[0], mn)
+        var src2 = ops[1]
+        if asm_is_num(src2) {
+            alu_ri(mn, rd3, to_num(src2))
+            return 0
+        }
+        if asm_is_mem(src2) {
+            alu_mem(mn, rd3, asm_mem_base(src2), asm_mem_disp(src2))
+            return 0
+        }
+        var rs2 = asm_reg(src2)
+        if rs2 < 0 {
+            load_var(src2, R_R11)
+            set rs2 = R_R11
+        }
+        alu_rr(mn, rd3, rs2)
+        return 0
+    }
+    asm_fail("未知指令: " + mn)
+    return 0
+}
+
+// ---------- 第一趟登记：asm 里出现的变量名也要有栈槽 ----------
+def asm_declare(text) {
+    var t = asm_trim(text)
+    if len(t) == 0 { return 0 }
+    if strcut(t, len(t) - 1, len(t)) == ":" { return 0 }
+    var mn = asm_mn(t)
+    if mn == "jmp" or asm_is_jcc(mn) or mn == "call" or mn == "ret" or mn == "nop" { return 0 }
+    var ops = asm_split_ops(asm_rest(t))
+    var i = 0
+    while i < len(ops) {
+        asm_declare_op(ops[i])
+        set i = i + 1
+    }
+    return 0
+}
+
+def asm_declare_op(op) {
+    if len(op) == 0 { return 0 }
+    if asm_is_mem(op) { return 0 }
+    if asm_reg(op) >= 0 { return 0 }
+    if asm_is_num(op) { return 0 }
+    ensure_slot(op)
+    return 0
+}
+
+// ---------- 解析 nir 为函数块 ----------
+def parse_blocks(lines) {
+    var blocks = []
+    var i = 0
+    while i < len(lines) {
+        var row = lines[i]
+        var fields = split_by(row, "~")
+        if fields[0] == "FN" {
+            var params = []
+            var pj = 2
+            while pj < len(fields) {
+                params.append(fields[pj])
+                set pj = pj + 1
+            }
+            var rows = []
+            set i = i + 1
+            while i < len(lines) {
+                var f2 = split_by(lines[i], "~")
+                if f2[0] == "EN" { break }
+                rows.append(f2)
+                set i = i + 1
+            }
+            blocks.append({"name": fields[1], "params": params, "rows": rows})
+        }
+        set i = i + 1
+    }
+    return blocks
+}
+
+// ---------- 主驱动：nir 文本 -> PE 字节 list ----------
+// 预扫描：收集 __main 里 DCL 声明的模块级全局变量名
+def collect_globals(blocks) {
+    set g_global_names = []
+    var bi = 0
+    while bi < len(blocks) {
+        var b = blocks[bi]
+        var bname = b["name"]
+        if bname == "__main" {
+            var ri = 0
+            while ri < len(b["rows"]) {
+                var f = b["rows"][ri]
+                if f[0] == "DCL" {
+                    if list_index(g_global_names, f[1]) < 0 { g_global_names.append(f[1]) }
+                }
+                set ri = ri + 1
+            }
+        }
+        set bi = bi + 1
+    }
+}
+
+def codegen_main(nir) {
+    asm_reset()
+    set g_str_sym = []
+    set g_str_val = []
+    set g_str_n = 0
+    var blocks = parse_blocks(nir)
+    collect_globals(blocks)
+    build_fret(blocks)
+
+    emit_runtime()
+    var bi = 0
+    while bi < len(blocks) {
+        var b = blocks[bi]
+        fn_pass1(b["name"], b["params"], b["rows"])
+        fn_emit_header(b["name"], b["params"])
+        var ri = 0
+        while ri < len(b["rows"]) {
+            emit_row(b["name"], b["rows"][ri])
+            set ri = ri + 1
+        }
+        fn_emit_footer(b["name"])
+        set bi = bi + 1
+    }
+    emit_start()
+
+    // 诊断：用户函数调用必须在链接期前全部成立
+    var ci = 0
+    while ci < len(g_used_calls) {
+        if not has_label("fn_" + g_used_calls[ci]) {
+            print("error: undefined function: " + g_used_calls[ci])
+            exit(3)
+        }
+        set ci = ci + 1
+    }
+
+    var dll_list = ["kernel32.dll"]
+    var dll_funcs = [["GetStdHandle", "WriteFile", "ExitProcess", "VirtualAlloc",
+                      "GetCommandLineA", "CreateFileA", "ReadFile", "GetFileSize",
+                      "CloseHandle", "MoveFileA", "WinExec", "CreateProcessA",
+                      "WaitForSingleObject", "GetExitCodeProcess"]]
+    var data_sym = ["__bump_globals"]
+    var bump_init = []
+    var bi2 = 0
+    while bi2 < 24 {
+        bump_init.append(0)
+        set bi2 = bi2 + 1
+    }
+    var data_val = [bump_init]
+    // 每个模块级全局变量一个 8 字节静态槽，初值 0
+    var gi = 0
+    while gi < len(g_global_names) {
+        var gname = g_global_names[gi]
+        data_sym.append(global_sym(gname))
+        data_val.append([0, 0, 0, 0, 0, 0, 0, 0])
+        set gi = gi + 1
+    }
+    return link_exe_imp(g_str_sym, g_str_val, dll_list, dll_funcs,
+                       data_sym, data_val, "__start")
+}
+
+
+// n64_lexer.impor — 精简词法分析器（T3 自举前端第 1 件）
+// 输入源码字符串，输出 token list，每个 token 编码为 "type~value"：
+//   0=ID  1=KEY  2=NUM  3=STR  4=OP  5=NEWLINE  9=EOF
+// 严格落在 native64 可编译子集内：不用按位运算、不用切片、不依赖 dict miss，
+// 成员判断一律走线性 contains。
+
+// ---------- 全局状态 ----------
+var g_src = ""
+var g_pos = 0
+var g_n = 0
+var g_toks = []
+// 缩进栈：把 Python 风格的缩进块翻译成 { } 记号，前端其余部分不用改
+var g_ind = []
+var g_indb = []
+// 括号深度（只统计源码里显式写的 ( [ {，合成块括号不计）
+var g_bdepth = 0
+// 当前行号与每个 token 的行号（诊断用）
+var g_line = 1
+var g_tline = []
+// 表达式续行记号：以它们结尾的行，缩进增大不表示新块
+var g_cont = [",", "=", "+", "-", "*", "/", "//", "%", "==", "!=", "<", ">", "<=", ">=", "and", "or", "not", "in", ".", "(", "[", "{", "&", "|", "!", "+=", "-=", "*=", "/="]
+
+// 关键字表（线性查找，避免 dict miss）
+var g_keywords = ["var", "set", "def", "return", "if", "else", "elif", "while", "break", "continue", "for", "in", "true", "false", "and", "or", "not", "print", "struct", "enum", "new", "match", "case", "default", "class", "switch", "asm"]
+
+// ---------- 通用线性查找 ----------
+def contains(xs, x) {
+    var n = len(xs)
+    var i = 0
+    while i < n {
+        var e = xs[i]
+        if str_eq(e, x) { return true }
+        set i = i + 1
+    }
+    return false
+}
+
+// 子串查找（返回首次出现位置，未找到返回 -1）
+def index_from(hay, needle, start) {
+    var hl = len(hay)
+    var nl = len(needle)
+    var i = start
+    while i <= hl - nl {
+        if strcut(hay, i, i + nl) == needle { return i }
+        set i = i + 1
+    }
+    return -1
+}
+
+// ---------- token 访问器 ----------
+def tok_type_at(i) {
+    var row = g_toks[i]
+    var ch1 = strcut(row, 0, 1)
+    var code = ord(ch1) - 48
+    return code
+}
+
+def tok_val_at(i) {
+    var row = g_toks[i]
+    var p = index_from(row, "~", 0)
+    return strcut(row, p + 1, len(row))
+}
+
+// ---------- 字符分类 ----------
+def is_digit(k) {
+    return k >= 48 and k <= 57
+}
+
+def is_alpha(k) {
+    return (k >= 65 and k <= 90) or (k >= 97 and k <= 122)
+}
+
+def is_id_start(k) {
+    return is_alpha(k) or k == 95
+}
+
+def is_id_cont(k) {
+    return is_alpha(k) or is_digit(k) or k == 95
+}
+
+// ---------- 读当前字符 ----------
+def cur_ch() {
+    return strcut(g_src, g_pos, g_pos + 1)
+}
+
+def cur_code() {
+    return ord(cur_ch())
+}
+
+def peek_code() {
+    if g_pos + 1 >= g_n { return -1 }
+    return ord(strcut(g_src, g_pos + 1, g_pos + 2))
+}
+
+def push_token(ty, val) {
+    // 用 chr 把类型码转成单字符再拼接
+    g_toks.append(chr(ty + 48) + "~" + val)
+    g_tline.append(g_line)
+}
+
+// 第 i 个记号所在行（越界返回最后一行）
+def line_at(i) {
+    if i >= len(g_tline) { return g_line }
+    return g_tline[i]
+}
+
+// 合并换行：上一个 token 已是 NEWLINE 则不再重复添加
+def push_newline() {
+    var tl = len(g_toks)
+    if tl == 0 { return 0 }
+    var tt = tok_type_at(tl - 1)
+    if tt == 5 { return 0 }
+    push_token(5, "")
+    return 0
+}
+
+// 上一个记号是否为显式 "{"
+def last_sig_open() {
+    var tl = len(g_toks)
+    if tl == 0 { return false }
+    if tok_type_at(tl - 1) != 4 { return false }
+    return tok_val_at(tl - 1) == "{"
+}
+
+// 上一个记号的值（空表返回空串）
+def last_sig_val() {
+    var tl = len(g_toks)
+    if tl == 0 { return "" }
+    return tok_val_at(tl - 1)
+}
+
+// 续行判定：行末是运算符/逗号/等号/开括号时，下一行缩进不算新块
+def line_is_continuation() {
+    return contains(g_cont, last_sig_val())
+}
+
+// 行首按缩进产出 { / }；显式花括号风格的行不重复产括号
+def apply_indent(ind) {
+    var top = 0
+    if len(g_ind) > 0 { set top = g_ind[len(g_ind) - 1] }
+    if ind > top {
+        // 只在“看起来像块头”的位置合成 {：不在括号内，且行末不是续行记号，
+        // 且不是显式 { 的续行
+        if g_bdepth == 0 and not line_is_continuation() and not last_sig_open() {
+            g_ind.append(ind)
+            g_indb.append(1)
+            push_token(4, "{")
+        }
+    } else {
+        if ind < top {
+            while len(g_ind) > 0 and g_ind[len(g_ind) - 1] > ind {
+                var f = g_indb[len(g_ind) - 1]
+                set g_ind = remove_last(g_ind)
+                set g_indb = remove_last(g_indb)
+                if f == 1 { push_token(4, "}") }
+            }
+        }
+    }
+}
+
+// 源文件头指令行（important<<DAY<<english("English"):）整行忽略
+def line_is_pragma() {
+    var save = g_pos
+    var w = ""
+    while g_pos < g_n and is_id_cont(cur_code()) {
+        set w = w + cur_ch()
+        set g_pos = g_pos + 1
+    }
+    set g_pos = save
+    return w == "important"
+}
+
+// ---------- 标识符 / 关键字 ----------
+def lex_ident() {
+    var start = g_pos
+    while g_pos < g_n and is_id_cont(cur_code()) {
+        set g_pos = g_pos + 1
+    }
+    var word = strcut(g_src, start, g_pos)
+    if contains(g_keywords, word) {
+        push_token(1, word)
+    } else {
+        push_token(0, word)
+    }
+}
+
+// ---------- 数字（十进制整数，预留小数）----------
+def lex_number() {
+    var start = g_pos
+    while g_pos < g_n and is_digit(cur_code()) {
+        set g_pos = g_pos + 1
+    }
+    var is_float = false
+    if g_pos < g_n and cur_code() == 46 {
+        if g_pos + 1 < g_n and is_digit(peek_code()) {
+            set is_float = true
+            set g_pos = g_pos + 1
+            while g_pos < g_n and is_digit(cur_code()) {
+                set g_pos = g_pos + 1
+            }
+        }
+    }
+    push_token(2, strcut(g_src, start, g_pos))
+}
+
+// ---------- 字符串（源码层转义在此还原成真实字符）----------
+def lex_string() {
+    set g_pos = g_pos + 1   // 跳过开引号
+    var out = ""
+    while g_pos < g_n {
+        var k = cur_code()
+        if k == 34 {
+            set g_pos = g_pos + 1   // 闭引号
+            push_token(3, out)
+            return 0
+        }
+        if k == 92 {
+            // 反斜杠转义
+            set g_pos = g_pos + 1
+            if g_pos >= g_n { break }
+            var e = cur_code()
+            if e == 110 { set out = out + chr(10) }
+            if e == 116 { set out = out + chr(9) }
+            if e == 114 { set out = out + chr(13) }
+            if e == 34 { set out = out + chr(34) }
+            if e == 92 { set out = out + chr(92) }
+            if not (e == 110 or e == 116 or e == 114 or
+                    e == 34 or e == 92) {
+                set out = out + cur_ch()
+            }
+            set g_pos = g_pos + 1
+        } else {
+            set out = out + cur_ch()
+            set g_pos = g_pos + 1
+        }
+    }
+    // 未闭合字符串：照常产出已解析部分
+    push_token(3, out)
+}
+
+// ---------- 操作符（先试双字符）----------
+def lex_op() {
+    var k = cur_code()
+    var k2 = peek_code()
+    // 等号类
+    if k == 61 {
+        if k2 == 61 { set g_pos = g_pos + 2; push_token(4, "=="); return 0 }
+        set g_pos = g_pos + 1; push_token(4, "="); return 0
+    }
+    if k == 33 {
+        if k2 == 61 { set g_pos = g_pos + 2; push_token(4, "!="); return 0 }
+        set g_pos = g_pos + 1; push_token(4, "!"); return 0
+    }
+    if k == 60 {
+        if k2 == 61 { set g_pos = g_pos + 2; push_token(4, "<="); return 0 }
+        set g_pos = g_pos + 1; push_token(4, "<"); return 0
+    }
+    if k == 62 {
+        if k2 == 61 { set g_pos = g_pos + 2; push_token(4, ">="); return 0 }
+        set g_pos = g_pos + 1; push_token(4, ">"); return 0
+    }
+    if k == 38 {
+        if k2 == 38 { set g_pos = g_pos + 2; push_token(4, "&&"); return 0 }
+        set g_pos = g_pos + 1; push_token(4, "&"); return 0
+    }
+    if k == 124 {
+        if k2 == 124 { set g_pos = g_pos + 2; push_token(4, "||"); return 0 }
+        set g_pos = g_pos + 1; push_token(4, "|"); return 0
+    }
+    // 复合赋值
+    if (k == 43 or k == 45 or k == 42 or k == 47 or k == 37) and k2 == 61 {
+        var two = cur_ch() + "="
+        set g_pos = g_pos + 2
+        push_token(4, two)
+        return 0
+    }
+    // 单字符操作符：同步显式括号深度
+    if k == 40 or k == 91 or k == 123 { set g_bdepth = g_bdepth + 1 }
+    if k == 41 or k == 93 or k == 125 {
+        set g_bdepth = g_bdepth - 1
+        if g_bdepth < 0 { set g_bdepth = 0 }
+    }
+    set g_pos = g_pos + 1
+    push_token(4, cur_ch_old(k))
+    return 0
+}
+
+// 码点转单字符（语义同 chr，单独命名便于阅读）
+def cur_ch_old(k) {
+    return chr(k)
+}
+
+// ---------- 主入口 ----------
+def lex(src) {
+    set g_src = src
+    set g_pos = 0
+    set g_n = len(src)
+    // 跳过 UTF-8 BOM（EF BB BF）
+    if g_n >= 3 and cur_code() == 239 {
+        if ord(strcut(g_src, 1, 2)) == 187 and ord(strcut(g_src, 2, 3)) == 191 {
+            set g_pos = 3
+        }
+    }
+    set g_toks = []
+    set g_ind = []
+    set g_indb = []
+    set g_bdepth = 0
+    set g_line = 1
+    set g_tline = []
+    var at_bol = true
+    while g_pos < g_n {
+        if at_bol {
+            var ind = 0
+            while g_pos < g_n and (cur_code() == 32 or cur_code() == 9) {
+                if cur_code() == 9 { set ind = ind + 4 } else { set ind = ind + 1 }
+                set g_pos = g_pos + 1
+            }
+            if g_pos >= g_n { break }
+            var c0 = cur_code()
+            if c0 == 10 {
+                push_newline()
+                set g_pos = g_pos + 1
+                set g_line = g_line + 1
+            } else if c0 == 35 {
+                while g_pos < g_n and cur_code() != 10 { set g_pos = g_pos + 1 }
+            } else if c0 == 47 and peek_code() == 47 {
+                while g_pos < g_n and cur_code() != 10 { set g_pos = g_pos + 1 }
+            } else if line_is_pragma() {
+                while g_pos < g_n and cur_code() != 10 { set g_pos = g_pos + 1 }
+            } else {
+                apply_indent(ind)
+                set at_bol = false
+                continue
+            }
+            continue
+        }
+        var k = cur_code()
+        if k == 32 or k == 9 or k == 13 {
+            set g_pos = g_pos + 1
+        } else if k == 10 {
+            push_newline()
+            set g_pos = g_pos + 1
+            set g_line = g_line + 1
+            set at_bol = true
+        } else if k == 47 and peek_code() == 47 {
+            // 行注释：跳到行尾，不消费换行
+            while g_pos < g_n and cur_code() != 10 {
+                set g_pos = g_pos + 1
+            }
+        } else if k == 35 {
+            // # 行注释：跳到行尾，不消费换行
+            while g_pos < g_n and cur_code() != 10 {
+                set g_pos = g_pos + 1
+            }
+        } else if k == 34 {
+            lex_string()
+        } else if is_digit(k) {
+            lex_number()
+        } else if is_id_start(k) {
+            lex_ident()
+        } else {
+            lex_op()
+        }
+    }
+    // 收尾：把剩余缩进层全部闭合
+    while len(g_ind) > 0 {
+        var fz = g_indb[len(g_ind) - 1]
+        set g_ind = remove_last(g_ind)
+        set g_indb = remove_last(g_indb)
+        if fz == 1 { push_token(4, "}") }
+    }
+    // 结尾若残留 NEWLINE 先去掉，再放 EOF
+    if len(g_toks) > 0 and tok_type_at(len(g_toks) - 1) == 5 {
+        set g_toks = remove_last(g_toks)
+    }
+    push_token(9, "")
+    return g_toks
+}
+
+// 去掉最后一个元素（子集无 pop，用重建）
+def remove_last(xs) {
+    var out = []
+    var i = 0
+    while i < len(xs) - 1 {
+        out.append(xs[i])
+        set i = i + 1
+    }
+    return out
+}
+
+// n64_parser.impor — 精简递归下降解析器（T3 自举前端第 2 件）
+// 消费 lexer 的 g_toks，产出 NIR 文本。本版先覆盖核心子集：
+//   int 算术(+ - * %)、比较、and/or/not、一元负、var/set 赋值、
+//   if/else/elif、while、break/continue、def/return/调用、print(int)。
+// 严格在可编译子集内：成员判断用线性 contains，不用 dict miss。
+
+// ---------- 全局状态 ----------
+var g_pos = 0
+var g_tmp_n = 0
+var g_lab_n = 0
+var g_fn_nir = []       // 函数定义段 NIR 行
+var g_main_nir = []     // 主代码段 NIR 行
+var g_cur = []          // 当前输出段（指向上面两者之一）
+var g_cur_fn = "__main" // 当前函数名（标签前缀用）
+
+// 循环标签栈：每层循环唯一 break/cont，避免同名标签重复定义互相覆盖
+var g_loop_brk = []
+var g_loop_cont = []
+def cur_break_label() { return g_loop_brk[len(g_loop_brk) - 1] }
+def cur_cont_label() { return g_loop_cont[len(g_loop_cont) - 1] }
+
+// 类型表（线性并行 list）
+var g_ty_names = []
+var g_ty_vals = []
+// 类型表的哈希分桶索引：512 个桶，桶内放名字/类型两条平行表。
+// 名字数量随函数数线性增长，线性全表扫描会退化成 O(n^2)，分桶后单次查找只扫桶内少量元素。
+var g_ty_bk = []
+var g_ty_bv = []
+
+// 结构体表：名字 / 字段名 / 默认值（默认值以 NIR 常量文本 "I~0" 形式保存）
+var g_struct_names = []
+var g_class_meth = []
+var g_struct_fields = []
+var g_struct_defs = []
+
+// 枚举表：名字 / 成员名 / 成员值
+var g_enum_names = []
+var g_enum_mems = []
+var g_enum_vals = []
+
+def struct_index(name) {
+    var i = 0
+    while i < len(g_struct_names) {
+        if str_eq(g_struct_names[i], name) { return i }
+        set i = i + 1
+    }
+    return -1
+}
+def struct_field_index(si, fname) {
+    if si < 0 { return -1 }
+    var fs = g_struct_fields[si]
+    var i = 0
+    while i < len(fs) {
+        if str_eq(fs[i], fname) { return i }
+        set i = i + 1
+    }
+    return -1
+}
+def is_enum(name) {
+    var i = 0
+    while i < len(g_enum_names) {
+        if str_eq(g_enum_names[i], name) { return true }
+        set i = i + 1
+    }
+    return false
+}
+def enum_val(ename, mem) {
+    var i = 0
+    while i < len(g_enum_names) {
+        if str_eq(g_enum_names[i], ename) {
+            var ms = g_enum_mems[i]
+            var vs = g_enum_vals[i]
+            var j = 0
+            while j < len(ms) {
+                if str_eq(ms[j], mem) { return vs[j] }
+                set j = j + 1
+            }
+            return 0
+        }
+        set i = i + 1
+    }
+    return 0
+}
+// ---------- 诊断 ----------
+// 统一的错误出口：打印 "error: line N: msg"，按类别给出退出码
+def perr(msg, code) {
+    print("error: line " + to_str(line_at(g_pos)) + ": " + msg)
+    exit(code)
+    return 0
+}
+
+// 记录所有被调用但未定义的函数名，解析结束后统一校验
+var g_calls = []
+var g_fn_defs = []
+def note_call(name) {
+    if contains(g_fn_defs, name) { return 0 }
+    if contains(g_calls, name) { return 0 }
+    g_calls.append(name)
+    return 0
+}
+def check_calls() {
+    var i = 0
+    while i < len(g_calls) {
+        if not contains(g_fn_defs, g_calls[i]) {
+            print("error: undefined function: " + g_calls[i])
+            exit(3)
+        }
+        set i = i + 1
+    }
+    return 0
+}
+
+// 前瞻：下一个记号是否为某个操作符
+def peek_is_op(v) {
+    if g_pos + 1 >= len(g_toks) { return false }
+    return tok_type_at(g_pos + 1) == 4 and tok_val_at(g_pos + 1) == v
+}
+
+// ---------- 输出与命名 ----------
+def p_emit_row(line) {
+    g_cur.append(line)
+}
+
+def new_tmp() {
+    set g_tmp_n = g_tmp_n + 1
+    return "t" + to_str(g_tmp_n)
+}
+
+def new_label() {
+    set g_lab_n = g_lab_n + 1
+    return "L" + to_str(g_lab_n)
+}
+
+// ---------- token 游标 ----------
+def p_type() {
+    return tok_type_at(g_pos)
+}
+
+def p_val() {
+    return tok_val_at(g_pos)
+}
+
+def advance() {
+    set g_pos = g_pos + 1
+}
+
+def is_op(v) {
+    return p_type() == 4 and p_val() == v
+}
+
+def is_key(v) {
+    return p_type() == 1 and p_val() == v
+}
+
+def expect_op(v) {
+    if is_op(v) { advance(); return 0 }
+    perr("expected '" + v + "' but got '" + p_val() + "'", 2)
+    return 0
+}
+
+def expect_key(v) {
+    if is_key(v) { advance(); return 0 }
+    perr("expected keyword '" + v + "' but got '" + p_val() + "'", 2)
+    return 0
+}
+
+def skip_nl() {
+    while p_type() == 5 {
+        advance()
+    }
+}
+
+// ---------- 类型表 ----------
+def ty_hash(name) {
+    var h = 0
+    var i = 0
+    var ln = len(name)
+    while i < ln {
+        set h = h * 33 + ord(strcut(name, i, i + 1))
+        set h = h % 512
+        set i = i + 1
+    }
+    return h
+}
+
+def ty_init() {
+    set g_ty_bk = []
+    set g_ty_bv = []
+    var i = 0
+    while i < 512 {
+        g_ty_bk.append([])
+        g_ty_bv.append([])
+        set i = i + 1
+    }
+    return 0
+}
+
+def get_ty(name) {
+    if len(g_ty_bk) == 0 { ty_init() }
+    var h = ty_hash(name)
+    var ns = g_ty_bk[h]
+    var vs = g_ty_bv[h]
+    var i = 0
+    while i < len(ns) {
+        if str_eq(ns[i], name) { return vs[i] }
+        set i = i + 1
+    }
+    return "i"
+}
+
+def set_ty(name, ty) {
+    if len(g_ty_bk) == 0 { ty_init() }
+    var h = ty_hash(name)
+    var ns = g_ty_bk[h]
+    var vs = g_ty_bv[h]
+    var i = 0
+    while i < len(ns) {
+        if str_eq(ns[i], name) {
+            set vs[i] = ty
+            set g_ty_bv[h] = vs
+            return 0
+        }
+        set i = i + 1
+    }
+    ns.append(name)
+    vs.append(ty)
+    set g_ty_bk[h] = ns
+    set g_ty_bv[h] = vs
+    return 0
+}
+
+// ---------- 内建识别（NV 运行时，而非 CL 用户函数）----------
+var g_builtin_names = ["len", "ord", "chr", "strcut", "to_str", "to_num",
+                       "int", "str", "div", "exit", "range", "args", "exedir",
+                       "fileexists", "fileread", "filewrite", "filewritebytes",
+                       "system", "filemv", "str_eq", "type", "runwait"]
+def is_builtin(name) {
+    return contains(g_builtin_names, name)
+}
+
+// 点号方法名 -> 运行时例程名
+def method_rt(method) {
+    if method == "append" { return "list_append" }
+    if method == "get" { return "list_get" }
+    if method == "set" { return "list_store" }
+    if method == "len" { return "list_len" }
+    return method
+}
+
+// 内建调用发射：dst/name/参数 list
+def emit_builtin_call(dst, name, args) {
+    if name == "type" {
+        // type(x) 在解析期按静态类型折叠成类型名字符串
+        var at = get_ty(args[0])
+        var tn = "unknown"
+        if at == "i" { set tn = "int" }
+        if at == "f" { set tn = "float" }
+        if at == "s" { set tn = "string" }
+        if at == "b" { set tn = "bool" }
+        if at == "d" { set tn = "dict" }
+        if strcut(at, 0, 1) == "l" { set tn = "list" }
+        p_emit_row("CN~" + dst + "~S~" + tn)
+        set_ty(dst, "s")
+        return 0
+    }
+    if name == "len" {
+        // 统一 rt_len：运行时按 tag 分派 str/list/dict，不依赖静态类型
+        p_emit_row("NV~" + dst + "~len~" + args[0])
+        set_ty(dst, "i")
+        return 0
+    }
+    if name == "range" {
+        // range(n) 展开为内联循环构建的整数 list
+        var rn = args[0]
+        var idx = new_tmp()
+        var one = new_tmp()
+        var cond = new_tmp()
+        var inc = new_tmp()
+        var app = new_tmp()
+        var rg = new_label()
+        var rd = new_label()
+        p_emit_row("NV~" + dst + "~list_new")
+        p_emit_row("CN~" + idx + "~I~0")
+        p_emit_row("CN~" + one + "~I~1")
+        set_ty(idx, "i")
+        p_emit_row("LB~" + rg)
+        p_emit_row("BO~" + cond + "~<~" + idx + "~" + rn)
+        p_emit_row("JF~" + cond + "~" + rd)
+        p_emit_row("NV~" + app + "~list_append~" + dst + "~" + idx)
+        p_emit_row("BO~" + inc + "~+~" + idx + "~" + one)
+        p_emit_row("ST~" + idx + "~" + inc)
+        p_emit_row("JP~" + rg)
+        p_emit_row("LB~" + rd)
+        set_ty(dst, "li")
+        return 0
+    }
+    var line = "NV~" + dst + "~" + name
+    var bi = 0
+    while bi < len(args) {
+        set line = line + "~" + args[bi]
+        set bi = bi + 1
+    }
+    p_emit_row(line)
+    // 返回类型标注：字符串类 -> s，args -> 字符串 list，其余默认 i
+    var rty = "i"
+    if name == "strcut" or name == "chr" or name == "to_str" or name == "str" or name == "fileread" or name == "exedir" {
+        set rty = "s"
+    }
+    if name == "args" { set rty = "ls" }
+    set_ty(dst, rty)
+    return 0
+}
+
+// ---------- 字符串 NIR 转义（禁止裸 ~ 与换行）----------
+def esc_str(s) {
+    var out = ""
+    var i = 0
+    while i < len(s) {
+        var k = ord(strcut(s, i, i + 1))
+        if k == 92 { set out = out + "\\b" } else if k == 126 { set out = out + "\\w" } else if k == 10 { set out = out + "\\n" } else if k == 9 { set out = out + "\\t" } else if k == 13 { set out = out + "\\r" } else { set out = out + strcut(s, i, i + 1) }
+        set i = i + 1
+    }
+    return out
+}
+
+// ---------- 表达式（优先级从低到高）----------
+def parse_expr() {
+    return parse_or()
+}
+
+def parse_or() {
+    var l = parse_and()
+    while is_key("or") or is_op("||") {
+        advance()
+        skip_nl()
+        var lb = new_label()
+        var dst = new_tmp()
+        p_emit_row("JF~" + l + "~" + lb + "_r")
+        p_emit_row("CN~" + dst + "~I~1")
+        p_emit_row("JP~" + lb + "_e")
+        p_emit_row("LB~" + lb + "_r")
+        var r = parse_and()
+        p_emit_row("JF~" + r + "~" + lb + "_f")
+        p_emit_row("CN~" + dst + "~I~1")
+        p_emit_row("JP~" + lb + "_e")
+        p_emit_row("LB~" + lb + "_f")
+        p_emit_row("CN~" + dst + "~I~0")
+        p_emit_row("LB~" + lb + "_e")
+        set l = dst
+    }
+    return l
+}
+
+def parse_and() {
+    var l = parse_not()
+    while is_key("and") or is_op("&&") {
+        advance()
+        skip_nl()
+        var lb = new_label()
+        var dst = new_tmp()
+        p_emit_row("JF~" + l + "~" + lb + "_f")
+        var r = parse_not()
+        p_emit_row("JF~" + r + "~" + lb + "_f")
+        p_emit_row("CN~" + dst + "~I~1")
+        p_emit_row("JP~" + lb + "_e")
+        p_emit_row("LB~" + lb + "_f")
+        p_emit_row("CN~" + dst + "~I~0")
+        p_emit_row("LB~" + lb + "_e")
+        set l = dst
+    }
+    return l
+}
+
+def parse_not() {
+    if is_key("not") {
+        advance()
+        var s = parse_not()
+        var dst = new_tmp()
+        p_emit_row("UN~" + dst + "~not~" + s)
+        return dst
+    }
+    if is_op("!") {
+        advance()
+        var s2 = parse_not()
+        var dst2 = new_tmp()
+        p_emit_row("UN~" + dst2 + "~not~" + s2)
+        return dst2
+    }
+    return parse_cmp()
+}
+
+def parse_cmp() {
+    var l = parse_add()
+    while is_op("==") or is_op("!=") or is_op("<") or is_op(">") or is_op("<=") or is_op(">=") {
+        var op = p_val()
+        advance()
+        skip_nl()
+        var r = parse_add()
+        var dst = new_tmp()
+        p_emit_row("BO~" + dst + "~" + op + "~" + l + "~" + r)
+        set l = dst
+    }
+    return l
+}
+
+def parse_add() {
+    var l = parse_mul()
+    while is_op("+") or is_op("-") {
+        var op = p_val()
+        advance()
+        skip_nl()
+        var r = parse_mul()
+        var dst = new_tmp()
+        if op == "+" and (get_ty(l) == "s" or get_ty(r) == "s") {
+            p_emit_row("NV~" + dst + "~str_concat~" + l + "~" + r)
+            set_ty(dst, "s")
+        } else {
+            p_emit_row("BO~" + dst + "~" + op + "~" + l + "~" + r)
+        }
+        set l = dst
+    }
+    return l
+}
+
+def parse_mul() {
+    var l = parse_unary()
+    while is_op("*") or is_op("/") or is_op("%") {
+        var op = p_val()
+        advance()
+        skip_nl()
+        var r = parse_unary()
+        var dst = new_tmp()
+        // / 为浮点，本版整数后端先按 * 路径外的算术占位：
+        // 这里直接原样发射，后端本版只对 * % 有定义，/ 后续增强。
+        p_emit_row("BO~" + dst + "~" + op + "~" + l + "~" + r)
+        set l = dst
+    }
+    return l
+}
+
+def parse_unary() {
+    if is_op("-") {
+        advance()
+        var s = parse_unary()
+        var dst = new_tmp()
+        p_emit_row("UN~" + dst + "~-~" + s)
+        return dst
+    }
+    return parse_postfix()
+}
+
+// 后缀：[索引]、(调用)、.方法，可链式
+def parse_postfix() {
+    var v = parse_primary()
+    var c1 = is_op("[")
+    var c2 = is_op("(")
+    var c3 = is_op(".")
+    while c1 or c2 or c3 {
+        if c2 {
+            set v = parse_call_tail(v)
+        }
+        if c3 {
+            set v = parse_dot_tail(v)
+        }
+        if c1 {
+            set v = parse_index_tail(v)
+        }
+        set c1 = is_op("[")
+        set c2 = is_op("(")
+        set c3 = is_op(".")
+    }
+    return v
+}
+
+// 索引尾：obj 已读，当前在 [ ；dict 走 dict_get，其余走 list_get
+def parse_index_tail(obj) {
+    advance()  // [
+    skip_nl()
+    var idx = parse_expr()
+    expect_op("]")
+    var dst = new_tmp()
+    var oty = get_ty(obj)
+    var kty = get_ty(idx)
+    // list 用整数索引、dict 用字符串 key：对象已知是 d，或索引为字符串，都走 dict_get。
+    // 后者覆盖单遍推断下前向容器类型未知（默认 i）的情况，避免把 dict 误当 list 读坏 elems。
+    if oty == "d" or kty == "s" {
+        p_emit_row("NV~" + dst + "~dict_get~" + obj + "~" + idx)
+        set_ty(dst, "i")
+    } else {
+        p_emit_row("NV~" + dst + "~list_get~" + obj + "~" + idx)
+        var ety = "i"
+        if len(oty) >= 2 { set ety = strcut(oty, 1, 2) }
+        set_ty(dst, ety)
+    }
+    return dst
+}
+
+def has_dot(s) {
+    var i = 0
+    while i < len(s) {
+        if strcut(s, i, i + 1) == "." { return true }
+        if strcut(s, i, i + 1) == "e" { return true }
+        if strcut(s, i, i + 1) == "E" { return true }
+        set i = i + 1
+    }
+    return false
+}
+
+def parse_primary() {
+    var ty = p_type()
+    // 数字（含小数点的是浮点字面量）
+    if ty == 2 {
+        var v = p_val()
+        advance()
+        var dst = new_tmp()
+        if has_dot(v) {
+            p_emit_row("CN~" + dst + "~F~" + v)
+            set_ty(dst, "f")
+        } else {
+            p_emit_row("CN~" + dst + "~I~" + v)
+            set_ty(dst, "i")
+        }
+        return dst
+    }
+    // 字符串
+    if ty == 3 {
+        var raw = p_val()
+        advance()
+        var dst2 = new_tmp()
+        p_emit_row("CN~" + dst2 + "~S~" + esc_str(raw))
+        set_ty(dst2, "s")
+        return dst2
+    }
+    // true / false
+    if is_key("true") {
+        advance()
+        var d3 = new_tmp()
+        p_emit_row("CN~" + d3 + "~I~1")
+        set_ty(d3, "b")
+        return d3
+    }
+    if is_key("false") {
+        advance()
+        var d4 = new_tmp()
+        p_emit_row("CN~" + d4 + "~I~0")
+        set_ty(d4, "b")
+        return d4
+    }
+    // new StructName(args)：实例化为字段顺序的 list
+    if is_key("new") {
+        advance()
+        var sname = p_val()
+        advance()
+        expect_op("(")
+        var nargs = []
+        skip_nl()
+        if not is_op(")") {
+            nargs.append(parse_expr())
+            while is_op(",") {
+                advance()
+                skip_nl()
+                nargs.append(parse_expr())
+            }
+        }
+        expect_op(")")
+        var ndst = new_tmp()
+        p_emit_row("NV~" + ndst + "~list_new")
+        var si = struct_index(sname)
+        var nf = 0
+        if si >= 0 { set nf = len(g_struct_fields[si]) }
+        var fi = 0
+        while fi < nf {
+            var fval = "0"
+            if fi < len(nargs) {
+                set fval = nargs[fi]
+            } else {
+                var dv = g_struct_defs[si][fi]
+                var dt = new_tmp()
+                p_emit_row("CN~" + dt + "~" + dv)
+                set fval = dt
+            }
+            var ap = new_tmp()
+            p_emit_row("NV~" + ap + "~list_append~" + ndst + "~" + fval)
+            set fi = fi + 1
+        }
+        set_ty(ndst, sname)
+        return ndst
+    }
+    // list 字面量
+    if is_op("[") {
+        return parse_list_lit()
+    }
+    // dict 字面量
+    if is_op("{") {
+        return parse_dict_lit()
+    }
+    // 括号
+    if is_op("(") {
+        advance()
+        var inner = parse_expr()
+        expect_op(")")
+        return inner
+    }
+    // 标识符：变量名（后缀 [ ] ( ) . 交给 parse_postfix）
+    if ty == 0 or ty == 1 {
+        var name = p_val()
+        advance()
+        return name
+    }
+    // 兜底：消费一个 token 避免死循环
+    advance()
+    return "0"
+}
+
+// list 字面量：[a, b, ...]，发射 list_new + 逐个 list_append
+def parse_list_lit() {
+    advance()  // [
+    var dst = new_tmp()
+    p_emit_row("NV~" + dst + "~list_new")
+    var elems = []
+    skip_nl()
+    if not is_op("]") {
+        var e0 = parse_expr()
+        var a0 = new_tmp()
+        p_emit_row("NV~" + a0 + "~list_append~" + dst + "~" + e0)
+        elems.append(e0)
+        while is_op(",") {
+            advance()
+            skip_nl()
+            var e = parse_expr()
+            var a = new_tmp()
+            p_emit_row("NV~" + a + "~list_append~" + dst + "~" + e)
+            elems.append(e)
+        }
+    }
+    expect_op("]")
+    var lty = "l"
+    if len(elems) > 0 { set lty = "l" + get_ty(elems[0]) }
+    set_ty(dst, lty)
+    return dst
+}
+
+// dict 字面量：{} 或 {"k": v, ...}，发射 dict_new + 逐个 dict_store
+def parse_dict_lit() {
+    advance()  // {
+    var dst = new_tmp()
+    p_emit_row("NV~" + dst + "~dict_new")
+    skip_nl()
+    if not is_op("}") {
+        var k0 = parse_expr()
+        expect_op(":")
+        var v0 = parse_expr()
+        var s0 = new_tmp()
+        p_emit_row("NV~" + s0 + "~dict_store~" + dst + "~" + k0 + "~" + v0)
+        while is_op(",") {
+            advance()
+            skip_nl()
+            var kk = parse_expr()
+            expect_op(":")
+            var vv = parse_expr()
+            var ss = new_tmp()
+            p_emit_row("NV~" + ss + "~dict_store~" + dst + "~" + kk + "~" + vv)
+        }
+    }
+    expect_op("}")
+    set_ty(dst, "d")
+    return dst
+}
+
+// 调用尾：name 已读，当前在 (
+def parse_call_tail(name) {
+    advance()  // (
+    var args = []
+    skip_nl()
+    if not is_op(")") {
+        args.append(parse_expr())
+        while is_op(",") {
+            advance()
+            skip_nl()
+            args.append(parse_expr())
+        }
+    }
+    expect_op(")")
+    var dst = new_tmp()
+    if is_builtin(name) {
+        emit_builtin_call(dst, name, args)
+        return dst
+    }
+    var line = "CL~" + dst + "~" + name
+    var i = 0
+    while i < len(args) {
+        set line = line + "~" + args[i]
+        set i = i + 1
+    }
+    p_emit_row(line)
+    return dst
+}
+
+// 点号尾：obj 已读，当前在 . ；处理 obj.method(args)
+def parse_dot_tail(obj) {
+    advance()  // .
+    var method = p_val()
+    advance()
+    if is_op("(") {
+        advance()  // (
+        var args = []
+        skip_nl()
+        if not is_op(")") {
+            args.append(parse_expr())
+            while is_op(",") {
+                advance()
+                skip_nl()
+                args.append(parse_expr())
+            }
+        }
+        expect_op(")")
+        if contains(g_class_meth, get_ty(obj) + "_" + method) {
+            var md = new_tmp()
+            var mline = "CL~" + md + "~" + get_ty(obj) + "_" + method + "~" + obj
+            var mii = 0
+            while mii < len(args) {
+                set mline = mline + "~" + args[mii]
+                set mii = mii + 1
+            }
+            p_emit_row(mline)
+            set_ty(md, "i")
+            return md
+        }
+        var dst = new_tmp()
+        var rt = method_rt(method)
+        var line = "NV~" + dst + "~" + rt + "~" + obj
+        var di = 0
+        while di < len(args) {
+            set line = line + "~" + args[di]
+            set di = di + 1
+        }
+        p_emit_row(line)
+        // append：按被追加元素类型升级容器（s->ls 字符串 list，d->ld dict list）
+        if rt == "list_append" {
+            var vty0 = get_ty(args[0])
+            if vty0 == "s" { set_ty(obj, "ls") }
+            if vty0 == "d" { set_ty(obj, "ld") }
+        }
+        return dst
+    }
+    // 枚举命名空间：Color.RED 在解析期折叠成整数常量
+    if is_enum(obj) {
+        var ev = enum_val(obj, method)
+        var ed = new_tmp()
+        p_emit_row("CN~" + ed + "~I~" + to_str(ev))
+        set_ty(ed, "i")
+        return ed
+    }
+    // 结构字段：obj 的静态类型是某个 struct
+    var si = struct_index(get_ty(obj))
+    if si >= 0 {
+        var fidx = struct_field_index(si, method)
+        if fidx >= 0 {
+            var it = new_tmp()
+            p_emit_row("CN~" + it + "~I~" + to_str(fidx))
+            var fd = new_tmp()
+            p_emit_row("NV~" + fd + "~list_get~" + obj + "~" + it)
+            // 字段类型：默认值文本前缀给出（I/F/S）
+            var dv2 = g_struct_defs[si][fidx]
+            var fty = "i"
+            if strcut(dv2, 0, 1) == "F" { set fty = "f" }
+            if strcut(dv2, 0, 1) == "S" { set fty = "s" }
+            set_ty(fd, fty)
+            return fd
+        }
+    }
+    return obj
+}
+
+// ---------- 语句 ----------
+def parse_stmt() {
+    skip_nl()
+    if is_key("struct") { return parse_struct() }
+    if is_key("enum") { return parse_enum() }
+    if is_key("match") { return parse_match() }
+    if is_key("switch") { return parse_match() }
+    if is_key("class") { return parse_class() }
+    if is_key("asm") { return parse_asm() }
+    if is_key("var") { return parse_var() }
+    if is_key("set") { return parse_set() }
+    if is_key("if") { return parse_if() }
+    if is_key("while") { return parse_while() }
+    if is_key("for") { return parse_for() }
+    if is_key("break") { advance(); p_emit_row("JP~" + cur_break_label()); return 0 }
+    if is_key("continue") { advance(); p_emit_row("JP~" + cur_cont_label()); return 0 }
+    if is_key("return") { return parse_return() }
+    var pv = p_val()
+    if is_key("print") { return parse_print() }
+    if is_op("{") { return parse_brace_stmts() }
+    if p_type() == 9 { return 0 }
+    if p_type() == 0 and peek_is_op("=") { return parse_expr_stmt() }
+    if p_type() == 0 and not (peek_is_op("(") or peek_is_op("[") or peek_is_op(".") or peek_is_op("+=") or peek_is_op("-=")) {
+        perr("unexpected statement starting at '" + p_val() + "'", 2)
+    }
+    // 赋值 / 表达式 / 复合赋值
+    return parse_expr_stmt()
+}
+
+def parse_var() {
+    advance()  // var
+    var name = p_val()
+    advance()
+    expect_op("=")
+    var val = parse_expr()
+    p_emit_row("DCL~" + name + "~" + val)
+    set_ty(name, get_ty(val))
+    return 0
+}
+
+def parse_set() {
+    advance()  // set
+    var obj = p_val()
+    advance()
+    if is_op(".") {
+        advance()
+        var fld = p_val()
+        advance()
+        expect_op("=")
+        var val = parse_expr()
+        var si3 = struct_index(get_ty(obj))
+        if si3 >= 0 {
+            var fi3 = struct_field_index(si3, fld)
+            if fi3 >= 0 {
+                var it3 = new_tmp()
+                p_emit_row("CN~" + it3 + "~I~" + to_str(fi3))
+                var rs3 = new_tmp()
+                p_emit_row("NV~" + rs3 + "~list_store~" + obj + "~" + it3 + "~" + val)
+            }
+        }
+        return 0
+    }
+    if is_op("[") {
+        advance()  // [
+        skip_nl()
+        var idx = parse_expr()
+        expect_op("]")
+        expect_op("=")
+        var val = parse_expr()
+        var dst = new_tmp()
+        if get_ty(obj) == "d" {
+            p_emit_row("NV~" + dst + "~dict_store~" + obj + "~" + idx + "~" + val)
+        } else {
+            p_emit_row("NV~" + dst + "~list_store~" + obj + "~" + idx + "~" + val)
+        }
+        return 0
+    }
+    expect_op("=")
+    var val = parse_expr()
+    p_emit_row("ST~" + obj + "~" + val)
+    return 0
+}
+
+def parse_expr_stmt() {
+    var name = parse_expr()
+    // 复合赋值
+    if is_op("+=") or is_op("-=") or is_op("*=") or is_op("/=") or is_op("%=") {
+        var op = p_val()
+        advance()
+        var r = parse_expr()
+        var base_op = strcut(op, 0, 1)
+        var dst = new_tmp()
+        p_emit_row("BO~" + dst + "~" + base_op + "~" + name + "~" + r)
+        p_emit_row("ST~" + name + "~" + dst)
+        return 0
+    }
+    // 普通赋值 name = expr
+    if is_op("=") {
+        advance()
+        var val = parse_expr()
+        p_emit_row("ST~" + name + "~" + val)
+        return 0
+    }
+    return 0
+}
+
+def parse_return() {
+    advance()  // return
+    if p_type() == 5 or p_type() == 9 {
+        p_emit_row("RT~0")
+        return 0
+    }
+    var val = parse_expr()
+    p_emit_row("RT~" + val)
+    return 0
+}
+
+def parse_print() {
+    advance()  // print
+    expect_op("(")
+    skip_nl()
+    var val = parse_expr()
+    if is_op(",") {
+        // 多参数：逐个不换行输出，参数之间补空格，最后换行
+        p_emit_row("PRW~" + val)
+        while is_op(",") {
+            advance()
+            skip_nl()
+            var sp = new_tmp()
+            p_emit_row("CN~" + sp + "~S~ ")
+            p_emit_row("PRW~" + sp)
+            var nx = parse_expr()
+            p_emit_row("PRW~" + nx)
+        }
+        expect_op(")")
+        p_emit_row("PN")
+        return 0
+    }
+    expect_op(")")
+    p_emit_row("PR~" + val)
+    return 0
+}
+
+// ---------- asm 块：把指令原样收进 NIR（一行一条） ----------
+// 前端只负责拼装文本，指令语义与编码全部交给 codegen 的 emit_asm。
+// 这样 asm 永远和编译器自己的发射器走同一套编码，不会出现第三份汇编器。
+def parse_asm() {
+    advance()  // asm
+    skip_nl()
+    expect_op("{")
+    skip_nl()
+    while not is_op("}") {
+        if p_type() == 9 { perr("unterminated asm block", 2) }
+        var line = ""
+        var prev = ""
+        while p_type() != 5 and not is_op("}") and p_type() != 9 {
+            var v = p_val()
+            var sep = " "
+            if len(line) == 0 { set sep = "" }
+            if v == "," or v == ":" or v == "]" { set sep = "" }
+            if prev == "[" { set sep = "" }
+            set line = line + sep + v
+            set prev = v
+            advance()
+        }
+        if len(line) > 0 { p_emit_row("AS~" + line) }
+        skip_nl()
+    }
+    expect_op("}")
+    return 0
+}
+
+// if/elif/else
+def parse_if() {
+    advance()  // if
+    var end_label = new_label()
+    return parse_if_branch(end_label)
+}
+
+def parse_if_branch(end_label) {
+    var cond = parse_expr()
+    var false_label = new_label()
+    p_emit_row("JF~" + cond + "~" + false_label)
+    parse_brace_stmts()
+    p_emit_row("JP~" + end_label)
+    p_emit_row("LB~" + false_label)
+    skip_nl()
+    if is_key("elif") {
+        advance()
+        return parse_if_branch(end_label)
+    }
+    if is_key("else") {
+        advance()
+        skip_nl()
+        if is_key("if") {
+            advance()
+            return parse_if_branch(end_label)
+        }
+        parse_brace_stmts()
+    }
+    p_emit_row("LB~" + end_label)
+    return 0
+}
+
+def parse_while() {
+    var guard_label = new_label()
+    var done_label = new_label()
+    var cont_label = new_label()
+    advance()  // while
+    g_loop_brk.append(done_label)
+    g_loop_cont.append(cont_label)
+    p_emit_row("LB~" + guard_label)
+    var cond = parse_expr()
+    p_emit_row("JF~" + cond + "~" + done_label)
+    parse_brace_stmts()
+    p_emit_row("LB~" + cont_label)
+    p_emit_row("JP~" + guard_label)
+    p_emit_row("LB~" + done_label)
+    set g_loop_brk = remove_last(g_loop_brk)
+    set g_loop_cont = remove_last(g_loop_cont)
+    return 0
+}
+
+// for item in list { ... }：硬编码 list_len + list_get 展开为索引 while
+def parse_for() {
+    advance()  // for
+    var item = p_val()
+    advance()
+    expect_key("in")
+    var lst = parse_expr()
+    var n = new_tmp()
+    var i = new_tmp()
+    var one = new_tmp()
+    var cond = new_tmp()
+    var elem = new_tmp()
+    var inc = new_tmp()
+    var guard = new_label()
+    var done = new_label()
+    var contl = new_label()
+    g_loop_brk.append(done)
+    g_loop_cont.append(contl)
+    p_emit_row("NV~" + n + "~list_len~" + lst)
+    set_ty(n, "i")
+    p_emit_row("CN~" + i + "~I~0")
+    set_ty(i, "i")
+    p_emit_row("CN~" + one + "~I~1")
+    p_emit_row("LB~" + guard)
+    p_emit_row("BO~" + cond + "~<~" + i + "~" + n)
+    p_emit_row("JF~" + cond + "~" + done)
+    p_emit_row("NV~" + elem + "~list_get~" + lst + "~" + i)
+    p_emit_row("ST~" + item + "~" + elem)
+    parse_brace_stmts()
+    p_emit_row("LB~" + contl)
+    p_emit_row("BO~" + inc + "~+~" + i + "~" + one)
+    p_emit_row("ST~" + i + "~" + inc)
+    p_emit_row("JP~" + guard)
+    p_emit_row("LB~" + done)
+    set g_loop_brk = remove_last(g_loop_brk)
+    set g_loop_cont = remove_last(g_loop_cont)
+    return 0
+}
+
+// 花括号语句序列：当前在 {，消费到 }
+def parse_brace_stmts() {
+    skip_nl()
+    expect_op("{")
+    skip_nl()
+    while not is_op("}") {
+        if p_type() == 9 { break }
+        parse_stmt()
+        skip_nl()
+    }
+    expect_op("}")
+    return 0
+}
+
+// ---------- 函数定义 ----------
+def parse_def() {
+    advance()  // def
+    var name = p_val()
+    advance()
+    if not contains(g_fn_defs, name) { g_fn_defs.append(name) }
+    var params = []
+    expect_op("(")
+    skip_nl()
+    if not is_op(")") {
+        params.append(p_val())
+        advance()
+        while is_op(",") {
+            advance()
+            skip_nl()
+            params.append(p_val())
+            advance()
+        }
+    }
+    skip_nl()
+    expect_op(")")
+    // 函数段输出
+    var saved = g_cur
+    var saved_fn = g_cur_fn
+    set g_cur = g_fn_nir
+    set g_cur_fn = name
+    var header = "FN~" + name
+    var i = 0
+    while i < len(params) {
+        set header = header + "~" + params[i]
+        set i = i + 1
+    }
+    g_cur.append(header)
+    parse_brace_stmts()
+    g_cur.append("EN")
+    set g_cur = saved
+    set g_cur_fn = saved_fn
+    return 0
+}
+
+// ---------- struct / enum / match ----------
+def parse_struct() {
+    advance()  // struct
+    var sname = p_val()
+    advance()
+    var fields = []
+    var defs = []
+    skip_nl()
+    expect_op("{")
+    skip_nl()
+    while not is_op("}") and p_type() != 9 {
+        if is_key("var") {
+            advance()
+            var f = p_val()
+            advance()
+            var dv = "I~0"
+            if is_op("=") {
+                advance()
+                if p_type() == 2 {
+                    var raw = p_val()
+                    advance()
+                    if has_dot(raw) { set dv = "F~" + raw } else { set dv = "I~" + raw }
+                } else if p_type() == 3 {
+                    var rs = p_val()
+                    advance()
+                    set dv = "S~" + esc_str(rs)
+                } else {
+                    parse_expr()
+                }
+            }
+            fields.append(f)
+            defs.append(dv)
+        } else {
+            parse_stmt()
+        }
+        skip_nl()
+    }
+    expect_op("}")
+    g_struct_names.append(sname)
+    g_struct_fields.append(fields)
+    g_struct_defs.append(defs)
+    return 0
+}
+
+def parse_class_method(cname) {
+    advance()  // def
+    var mname = p_val()
+    advance()
+    var full = cname + "_" + mname
+    if not contains(g_fn_defs, full) { g_fn_defs.append(full) }
+    if not contains(g_class_meth, full) { g_class_meth.append(full) }
+    var params = ["self"]
+    expect_op("(")
+    skip_nl()
+    if not is_op(")") {
+        params.append(p_val())
+        advance()
+        while is_op(",") {
+            advance()
+            skip_nl()
+            params.append(p_val())
+            advance()
+        }
+    }
+    skip_nl()
+    expect_op(")")
+    var saved = g_cur
+    var saved_fn = g_cur_fn
+    set g_cur = g_fn_nir
+    set g_cur_fn = full
+    var header = "FN~" + full
+    var pi = 0
+    while pi < len(params) {
+        set header = header + "~" + params[pi]
+        set pi = pi + 1
+    }
+    g_cur.append(header)
+    set_ty("self", cname)
+    parse_brace_stmts()
+    set_ty("self", "")
+    g_cur.append("EN")
+    set g_cur = saved
+    set g_cur_fn = saved_fn
+    return 0
+}
+
+def parse_class() {
+    advance()  // class
+    var cname = p_val()
+    advance()
+    var cs = len(g_struct_names)
+    g_struct_names.append(cname)
+    g_struct_fields.append([])
+    g_struct_defs.append([])
+    var fields = []
+    var defs = []
+    skip_nl()
+    expect_op("{")
+    skip_nl()
+    while not is_op("}") and p_type() != 9 {
+        if is_key("var") {
+            advance()
+            var f = p_val()
+            advance()
+            var dv = "I~0"
+            if is_op("=") {
+                advance()
+                if p_type() == 2 {
+                    var raw = p_val()
+                    advance()
+                    if has_dot(raw) { set dv = "F~" + raw } else { set dv = "I~" + raw }
+                } else if p_type() == 3 {
+                    var rs = p_val()
+                    advance()
+                    set dv = "S~" + esc_str(rs)
+                } else {
+                    parse_expr()
+                }
+            }
+            fields.append(f)
+            defs.append(dv)
+            set g_struct_fields[cs] = fields
+            set g_struct_defs[cs] = defs
+        } else if is_key("def") {
+            parse_class_method(cname)
+        } else {
+            parse_stmt()
+        }
+        skip_nl()
+    }
+    expect_op("}")
+    set g_struct_fields[cs] = fields
+    set g_struct_defs[cs] = defs
+    return 0
+}
+
+def parse_enum() {
+    advance()  // enum
+    var en = p_val()
+    advance()
+    var mems = []
+    var vals = []
+    var next = 0
+    skip_nl()
+    expect_op("{")
+    skip_nl()
+    while not is_op("}") and p_type() != 9 {
+        var mn = p_val()
+        advance()
+        var mv = next
+        if is_op("=") {
+            advance()
+            if p_type() == 2 {
+                set mv = to_num(p_val())
+                advance()
+            } else {
+                parse_expr()
+            }
+        }
+        mems.append(mn)
+        vals.append(mv)
+        set next = mv + 1
+        if is_op(",") { advance() }
+        skip_nl()
+    }
+    expect_op("}")
+    g_enum_names.append(en)
+    g_enum_mems.append(mems)
+    g_enum_vals.append(vals)
+    return 0
+}
+
+// match 语句：按 case 常量比较，支持 case 变量名绑定与 default
+def parse_match() {
+    advance()  // match
+    var subj = parse_expr()
+    var endL = new_label()
+    skip_nl()
+    expect_op("{")
+    skip_nl()
+    while not is_op("}") and p_type() != 9 {
+        if is_key("case") {
+            advance()
+            skip_nl()
+            var bindName = ""
+            var patv = "0"
+            if p_type() == 0 and not peek_is_op(".") {
+                set bindName = p_val()
+                advance()
+            } else {
+                set patv = parse_expr()
+            }
+            var missL = new_label()
+            if bindName != "" {
+                p_emit_row("ST~" + bindName + "~" + subj)
+                parse_brace_stmts()
+                p_emit_row("JP~" + endL)
+            } else {
+                var cnd = new_tmp()
+                p_emit_row("BO~" + cnd + "~==~" + subj + "~" + patv)
+                p_emit_row("JF~" + cnd + "~" + missL)
+                parse_brace_stmts()
+                p_emit_row("JP~" + endL)
+                p_emit_row("LB~" + missL)
+            }
+        } else if is_key("default") {
+            advance()
+            skip_nl()
+            parse_brace_stmts()
+        } else {
+            parse_stmt()
+        }
+        skip_nl()
+    }
+    expect_op("}")
+    p_emit_row("LB~" + endL)
+    return 0
+}
+
+// ---------- 主入口 ----------
+def parse_program() {
+    set g_fn_nir = []
+    set g_main_nir = []
+    set g_fn_defs = []
+    set g_calls = []
+    set g_ty_names = []
+    set g_ty_vals = []
+    ty_init()
+    set g_struct_names = []
+    set g_struct_fields = []
+    set g_struct_defs = []
+    set g_class_meth = []
+    set g_enum_names = []
+    set g_enum_mems = []
+    set g_enum_vals = []
+    set g_tmp_n = 0
+    set g_lab_n = 0
+    set g_pos = 0
+    set g_cur = g_main_nir
+    set g_cur_fn = "__main"
+    g_main_nir.append("FN~__main")
+    while p_type() != 9 {
+        skip_nl()
+        if p_type() == 9 { break }
+        if is_key("def") {
+            parse_def()
+        } else {
+            parse_stmt()
+        }
+        skip_nl()
+    }
+    g_main_nir.append("EN")
+    var out = []
+    var fi = 0
+    while fi < len(g_fn_nir) {
+        out.append(g_fn_nir[fi])
+        set fi = fi + 1
+    }
+    var mi = 0
+    while mi < len(g_main_nir) {
+        out.append(g_main_nir[mi])
+        set mi = mi + 1
+    }
+    return out
+}
+
+// n64_main.impor — n64c 命令行入口
+// 用法：n64c <source.impor> [output.exe]
+// 链路：import 展开 -> fileread -> lex -> parse_program -> codegen_main -> filewritebytes
+//
+// import 采用“文本包含”实现：把 `import "path"` 行原地替换成被包含文件的全文，
+// 因此多文件编译与单文件共用同一套前端，不需要额外的模块表。
+//
+// 退出码分类：
+//   0 成功 / 1 内部 / 2 词法语法 / 3 语义（未定义函数）/ 4 代码生成与链接 /
+//   5 无法打开源文件 / 6 import 解析错误 / 9 运行时容器越界
+
+// 最后一个路径分隔符之前的部分
+def dirname_of(p) {
+    var i = len(p) - 1
+    while i >= 0 {
+        var c = ord(strcut(p, i, i + 1))
+        if c == 47 or c == 92 { return strcut(p, 0, i) }
+        set i = i - 1
+    }
+    return ""
+}
+
+def has_sep(p) {
+    var i = 0
+    while i < len(p) {
+        var c = ord(strcut(p, i, i + 1))
+        if c == 47 or c == 92 { return true }
+        set i = i + 1
+    }
+    return false
+}
+
+def strip_lead(s) {
+    var i = 0
+    while i < len(s) {
+        var c = ord(strcut(s, i, i + 1))
+        if c == 32 or c == 9 { set i = i + 1 } else { return strcut(s, i, len(s)) }
+    }
+    return ""
+}
+
+def starts_with(s, pre) {
+    if len(s) < len(pre) { return false }
+    return strcut(s, 0, len(pre)) == pre
+}
+
+// 取一行里第一对双引号之间的内容
+def extract_path(line) {
+    var a = -1
+    var b = -1
+    var i = 0
+    while i < len(line) {
+        if ord(strcut(line, i, i + 1)) == 34 {
+            if a < 0 { set a = i } else { if b < 0 { set b = i } }
+        }
+        set i = i + 1
+    }
+    if a < 0 or b < 0 { return "" }
+    return strcut(line, a + 1, b)
+}
+
+// 递归展开 import
+def expand_one(infile, depth) {
+    if depth > 8 {
+        print("error: import nesting too deep at " + infile)
+        exit(6)
+    }
+    if not fileexists(infile) {
+        print("error: cannot open source file: " + infile)
+        exit(5)
+    }
+    var src = fileread(infile)
+    var base = dirname_of(infile)
+    // 分块缓冲：每 BLK 行落一次 parts，最后再线性合并，
+    // 避免 out = out + line 这种逐行拼接带来的 O(n^2) 拷贝。
+    var parts = []
+    var buf = ""
+    var cnt = 0
+    var i = 0
+    var n = len(src)
+    while i < n {
+        var j = i
+        while j < n and ord(strcut(src, j, j + 1)) != 10 {
+            set j = j + 1
+        }
+        var line = strcut(src, i, j)
+        var t = strip_lead(line)
+        if starts_with(t, "import ") {
+            var path0 = extract_path(t)
+            if path0 == "" {
+                print("error: bad import syntax in " + infile + ": " + t)
+                exit(6)
+            }
+            var full = path0
+            if not has_sep(path0) {
+                if base == "" { set full = path0 } else { set full = base + "/" + path0 }
+            }
+            var sub = expand_one(full, depth + 1)
+            set buf = buf + sub + "\n"
+        } else {
+            set buf = buf + line + "\n"
+        }
+        set cnt = cnt + 1
+        if cnt >= 128 {
+            parts.append(buf)
+            set buf = ""
+            set cnt = 0
+        }
+        set i = j + 1
+    }
+    if cnt > 0 { parts.append(buf) }
+    var out = ""
+    var pi = 0
+    while pi < len(parts) {
+        set out = out + parts[pi]
+        set pi = pi + 1
+    }
+    return out
+}
+
+def main_cli() {
+    var argv = args()
+    if len(argv) < 1 {
+        print("usage: n64c <source.impor> [output.exe]")
+        print("       n64c --bench <reps> <source.impor> [output.exe]  (同进程重复编译，用于测纯编译内核耗时)")
+        return 0
+    }
+    // --bench：跳过进程启动与 shell 开销，把“纯编译内核”重复 N 次，
+    // 便于用 (T(N)-T(1))/(N-1) 得到单次内核耗时。
+    if str_eq(argv[0], "--bench") {
+        if len(argv) < 3 {
+            print("usage: n64c --bench <reps> <source.impor> [output.exe]")
+            return 0
+        }
+        var reps = to_num(argv[1])
+        var bsrc = expand_one(argv[2], 0)
+        var k = 0
+        var pe2 = []
+        while k < reps {
+            lex(bsrc)
+            var nir2 = parse_program()
+            check_calls()
+            set pe2 = codegen_main(nir2)
+            set k = k + 1
+        }
+        if len(argv) >= 4 {
+            filewritebytes(argv[3], pe2)
+        }
+        print("bench done reps=" + to_str(reps) + " imgbytes=" + to_str(len(pe2)))
+        return 0
+    }
+    var infile = argv[0]
+    var outfile = infile + ".exe"
+    if len(argv) >= 2 {
+        set outfile = argv[1]
+    }
+    var src = expand_one(infile, 0)
+    lex(src)
+    var nir = parse_program()
+    check_calls()
+    var pe = codegen_main(nir)
+    if len(pe) == 0 {
+        print("error: code generation produced an empty image")
+        exit(4)
+    }
+    filewritebytes(outfile, pe)
+    return 0
+}
+
+main_cli()
