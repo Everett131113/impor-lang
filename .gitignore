@@ -95,3 +95,4 @@ examples/quickstart/sample.copy.txt
 
 # 编译缓存
 .impor-cache/
+selfhost_evidence.json

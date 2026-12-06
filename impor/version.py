@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""版本号读取：仓库根 VERSION 为唯一真源，构建/冻结时允许回退基线。"""
+"""版本号读取：仓库根 VERSION 为唯一真源，缺失时返回 UNKNOWN 而不是冒充发布号。"""
 import os
 
-_BASE = "4.5.0"
+_UNKNOWN = "0.0.0+unknown"
 
 
 def _read_version():
@@ -16,7 +16,7 @@ def _read_version():
                 return v
         except OSError:
             continue
-    return _BASE
+    return _UNKNOWN
 
 
 __version__ = _read_version()

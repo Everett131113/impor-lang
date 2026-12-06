@@ -1,0 +1,68 @@
+# 自举可复现证据（门禁①：干净机器从源码重建，A→B→C→D 逐字节一致）
+#
+# 为什么单独一个工作流：ci.yml 里的步骤都只证明「解释器/后端能跑」，
+# 证明不了「这台机器上一个产物都没继承，从源码长出来的编译器还是同一个」。
+# 这里做的是后者——checkout 出来的树里不含任何编译产物（.gitignore 兜底），
+# 先用 Python 前端重建 A，再由 A→B→C→D 自举闭环，最后把哈希写进 artifact。
+#
+# 产物是 PE32+（Windows），所以这个工作流只在 windows-latest 跑；
+# Linux 上的对应链路（ELF 自举）尚未打通，不在本工作流的承诺范围内。
+name: Selfhost
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  selfhost:
+    name: 自举 A→B→C→D（干净机器）
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 设置 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 解析 64 位 gcc（MinGW-w64）
+        shell: pwsh
+        run: |
+          $cands = @(
+            'C:\msys64\mingw64\bin\gcc.exe',
+            'C:\mingw64\bin\gcc.exe',
+            'C:\ProgramData\chocolatey\bin\gcc.exe'
+          )
+          $gcc = $cands | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $gcc) {
+            Write-Host '预装路径没找到 gcc，安装 mingw'
+            choco install mingw -y --no-progress
+            $gcc = 'C:\ProgramData\chocolatey\bin\gcc.exe'
+          }
+          if (-not (Test-Path -LiteralPath $gcc)) { throw "找不到 64 位 gcc：$gcc" }
+          & $gcc --version | Select-Object -First 1
+          "IMPOR_GCC=$gcc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: 从源码重建 A（Python 前端 + 随包 tcc）
+        shell: pwsh
+        run: python bootstrap/build_with_python.py --install
+
+      - name: A→B→C→D 闭环（打印 sha256 指纹）
+        shell: pwsh
+        run: python bootstrap/selfhost_check.py --json
+
+      - name: 上传证据
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selfhost-evidence
+          path: |
+            selfhost_evidence.json
+            bootstrap/imporc_py.exe
+          if-no-files-found: warn

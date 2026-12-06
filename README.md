@@ -9,7 +9,7 @@
 ---
 
 
-> English: **[README.en.md](README.en.md)** · 版本 **5.35.0** · 许可 MIT · 第三方组件见 [THIRD-PARTY.md](THIRD-PARTY.md)
+> English: **[README.en.md](README.en.md)** · 版本 **5.36.0** · 许可 MIT · 第三方组件见 [THIRD-PARTY.md](THIRD-PARTY.md)
 
 ## 30 秒搞清这是什么
 
@@ -45,7 +45,7 @@ Linux / macOS：`python Impor.py run 脚本.impor`（需要 Python 3.8+）
 
 **Impor**（读作 "I++"）是一个自制的、完整的编程语言：拥有词法分析、语法分析、AST、树遍历解释器、编译到 Python 的转译器、C 后端、WASM 后端、**自有字节码虚拟机（NVM）**、**教科书优化编译器（OPTC，寄存器式）**、**纯自足原生 x64 AOT（Native64，自写机器码+PE32+）**、交互式 REPL、命令行工具和带语法高亮的图形化编辑器。
 
-版本：**5.35.0**。定位：**可交付的小型教学语言**——能解压即用、能编译成 exe 交付、能自举，但它不是系统语言，也不是生产脚本语言。
+版本：**5.36.0**。定位：**可交付的小型教学语言**——能解压即用、能编译成 exe 交付、能自举，但它不是系统语言，也不是生产脚本语言。
 
 **明确不竞争的维度**（写在这里，免得被拿来和 Rust / Go / Java 比时产生误会）：
 
@@ -93,7 +93,7 @@ python Impor.py run examples/quickstart/hello.impor
 <!-- claims:start -->
 **承诺兑现率：自动验证 22/22（100%），另有 2 项人工验收待测。** 每条承诺都能执行复现，明细见 [`docs/claims.md`](docs/claims.md)，源清单见 [`docs/claims.yaml`](docs/claims.yaml)。CI 会跑 `python tools/verify_claims.py --check`，任一条失败或数字漂移即红。
 
-**当前构建（由本脚本从发布包内文件计算）：版本 5.14.0 · 保留字 55 · 内建 141 · 标准库模块 49 · 错误码 30 · 全仓 `.impor` 268/268 通过（另有 21 个基线/生成文件按规则跳过）。**
+**当前构建（由本脚本从发布包内文件计算）：版本 5.36.0 · 保留字 55 · 内建 141 · 标准库模块 49 · 错误码 30 · 全仓 `.impor` 268/268 通过（另有 21 个基线/生成文件按规则跳过）。**
 <!-- claims:end -->
 
 ### 三个真项目（陌生人可独立跑通）

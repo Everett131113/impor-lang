@@ -54,7 +54,7 @@ import json
 #   CALLMETHOD  dst, 对象, 方法名, 参数...
 #   SUPERCALL   dst, 起始类名, 方法名, self, 参数...
 
-IR_VERSION = "5.17.2"
+IR_VERSION = "5.36.0"
 
 
 class _IRThrow(Exception):

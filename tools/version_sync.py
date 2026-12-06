@@ -57,6 +57,11 @@ RULES = [
     ("README.md",
      r"(由本脚本从发布包内文件计算）：版本 )%s" % SEMVER,
      r"\g<1>{v}"),
+    # 5.36 补口：README 首屏那行「· 版本 **x** ·」没有冒号，此前的两条规则都盖不到，
+    # 于是 --apply 之后它一直停在旧版本（实测 5.35.0 时仍是 5.14.0 的同一代）。
+    ("README.md",
+     r"版本 \*\*%s\*\*" % SEMVER,
+     "版本 **{v}**"),
     ("docs/claims.md",
      r"当前构建：%s" % SEMVER,
      "当前构建：{v}"),
@@ -80,7 +85,10 @@ FORBIDDEN = [
 ]
 
 # 允许这些文件不存在（可选派生物）
-OPTIONAL = {"vscode-impor/package.json", "docs/claims.md", "CHANGELOG.md", "update.json"}
+# ../update.json 在仓库外面（作者的发布区），clone 出来的树和 CI 永远没有它，
+# 所以它缺席不能算「版本漂移」——否则这条门禁在 GitHub 上只会一直红。
+OPTIONAL = {"vscode-impor/package.json", "docs/claims.md", "CHANGELOG.md",
+            "update.json", "../update.json"}
 
 # 编译产物里的版本号：源码对齐了也不等于二进制对齐。
 # `impor/imporc.exe` 是 2026-11 用 Python 后端产出的自举编译器，版本串被编进了可执行文件，

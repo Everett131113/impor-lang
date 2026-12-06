@@ -19,7 +19,9 @@ v4.6 的关键改动：**自举链全程 64 位**。
 自举成立判据：B / C / D 对同一输入（种子源码）产生逐字节相同的 C 产物。
 运行：cd 仓库根；py -3.11 bootstrap/selfhost_check.py
 """
+import hashlib
 import io
+import json
 import os
 import shutil
 import struct
@@ -28,6 +30,15 @@ import sys
 import time
 
 STACK = 64 * 1024 * 1024
+
+
+def sha256(path):
+    """产物指纹：让"逐字节一致"这句话变成可核对的一串十六进制。"""
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def patch_stack_exe(path, size=STACK):
@@ -82,6 +93,7 @@ def prep_seed():
 def main():
     os.chdir(BASE)
     results = []
+    ev = {'gcc': GCC, 'steps': {}}
 
     def step(name, ok, detail=''):
         results.append(ok)
@@ -106,6 +118,9 @@ def main():
             print('  gcc:', (r2.stderr or '')[-800:])
     step('A 产出 out2.c → gcc 编 64 位 B（imporc_self.exe）', ok,
          '(%d 字节 C)' % os.path.getsize(OUT2C) if os.path.exists(OUT2C) else '')
+    if ok:
+        ev['steps']['A_out2_c'] = {'sha256': sha256(OUT2C), 'bytes': os.path.getsize(OUT2C)}
+        ev['steps']['B_exe'] = {'sha256': sha256(SELF), 'bytes': os.path.getsize(SELF)}
     if not ok:
         print('  rc:', r.returncode, 'stdout:', (r.stdout or '')[-800:], 'stderr:', (r.stderr or '')[-800:])
         return 1
@@ -128,6 +143,9 @@ def main():
     with io.open(OUT2C, encoding='utf-8', errors='replace') as f:
         nfn = f.read().count('static Val c_')
     print('  B 产物 out2.c：%d 字节，%d 个 static Val c_ 函数' % (b_size, nfn))
+    ev['steps']['B_out2_c'] = {'sha256': sha256(OUT2C), 'bytes': b_size}
+    ev['steps']['C_exe'] = {'sha256': sha256(os.path.join(T, 'sb_c.exe')),
+                            'bytes': os.path.getsize(os.path.join(T, 'sb_c.exe'))}
 
     # ---- Step 3：C 编译种子 → 新 out2.c，与 B 产物逐字节对比 ----
     prep_seed()
@@ -139,6 +157,7 @@ def main():
         b = io.open(os.path.join(T, 'sb_c.c'), encoding='utf-8', errors='replace').read()
         same = a == b
         step('C 编译种子产物与 B 逐字节一致（自举成立）', same, '(%d 字节)' % len(a))
+        ev['steps']['C_out2_c'] = {'sha256': sha256(OUT2C), 'bytes': os.path.getsize(OUT2C)}
     else:
         step('C 编译种子 → 产物', False)
         print('  stderr:', (r.stderr or '')[-800:])
@@ -155,6 +174,7 @@ def main():
         a = io.open(os.path.join(T, 'sb_c.c'), encoding='utf-8', errors='replace').read()
         b = io.open(os.path.join(T, 'sb_d.c'), encoding='utf-8', errors='replace').read()
         step('D 编译种子产物与 C 逐字节一致（跨代稳定）', a == b)
+        ev['steps']['D_out2_c'] = {'sha256': sha256(OUT2C), 'bytes': os.path.getsize(OUT2C)}
     else:
         step('D 编译种子 → 产物', False)
         print('  stderr:', (r.stderr or '')[-800:])
@@ -168,6 +188,21 @@ def main():
             os.remove(p)
 
     all_ok = all(results)
+    # ---- 指纹表：把"逐字节一致"落成可核对的哈希 ----
+    print('\n产物指纹（sha256）：')
+    for k in ('A_out2_c', 'B_out2_c', 'C_out2_c', 'D_out2_c', 'B_exe', 'C_exe'):
+        d = ev['steps'].get(k)
+        print('  %-9s %s  %d 字节' % (k, (d['sha256'][:32] + '…') if d else '(缺)', d['bytes'] if d else 0))
+    ev['byte_identical'] = all_ok
+    ev['version'] = (io.open(os.path.join(BASE, 'VERSION'), encoding='utf-8').read().strip()
+                     if os.path.exists(os.path.join(BASE, 'VERSION')) else '')
+    ev['platform'] = sys.platform
+    if '--json' in sys.argv:
+        out = os.path.join(BASE, 'selfhost_evidence.json')
+        with io.open(out, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(ev, f, ensure_ascii=False, indent=2, sort_keys=True)
+            f.write('\n')
+        print('证据文件：%s' % out)
     print('\n自举闭环：', '✅ 全部通过 —— B/C/D 三代产物逐字节一致（64 位工具链）'
           if all_ok else '❌ 存在失败')
     return 0 if all_ok else 1

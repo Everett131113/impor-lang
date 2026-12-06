@@ -22,8 +22,11 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+_UNKNOWN_VERSION = "0.0.0+unknown"
+
+
 def _read_version():
-    """版本号唯一真源：仓库根 VERSION；冻结/缺失时退回构建基线。"""
+    """版本号唯一真源：仓库根 VERSION；读不到就明说不知道，不冒充任何发布号。"""
     try:
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "VERSION"),
                   encoding="utf-8") as f:
@@ -32,7 +35,9 @@ def _read_version():
             return v
     except OSError:
         pass
-    return "4.3.2"
+    # 曾经这里写死 "4.3.2"，于是「VERSION 缺失」会被伪装成一次真实发布；
+    # tools/version_sync.py 的假版本门禁就是为这条设的，保留 UNKNOWN 语义。
+    return _UNKNOWN_VERSION
 
 
 __version__ = _read_version()  # 唯一版本常量；升版只改 VERSION
