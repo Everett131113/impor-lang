@@ -1,5 +1,14 @@
 # Impor (I++)
 
+<!-- impor-community-banner -->
+
+**[▶ 在线试玩](https://everett131113.github.io/impor-site/play)** · **[50 个可以直接拷走的示例](https://everett131113.github.io/impor-site/gallery)** · **[社区讨论区](https://everett131113.github.io/impor-site/community)** — 不用装 Python，浏览器里就能跑。
+
+有报错、想吐槽语法、想问「这里为什么这么设计」，去 [社区](https://everett131113.github.io/impor-site/community) 说，作者本人在线回。
+
+---
+
+
 > CI 运行结论与截图见下方「CI 证据」一节。仓库当前为 private，shields / GitHub 徽章对外不可用，因此不在首屏放会 404 的徽章。
 
 **Impor**（读作 "I++"）是一个自制的、完整的编程语言：拥有词法分析、语法分析、AST、树遍历解释器、编译到 Python 的转译器、C 后端、WASM 后端、**自有字节码虚拟机（NVM）**、**教科书优化编译器（OPTC，寄存器式）**、**纯自足原生 x64 AOT（Native64，自写机器码+PE32+）**、交互式 REPL、命令行工具和带语法高亮的图形化编辑器。
