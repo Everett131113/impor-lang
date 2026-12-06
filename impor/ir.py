@@ -54,7 +54,7 @@ import json
 #   CALLMETHOD  dst, 对象, 方法名, 参数...
 #   SUPERCALL   dst, 起始类名, 方法名, self, 参数...
 
-IR_VERSION = "5.17.0"
+IR_VERSION = "5.17.2"
 
 
 class _IRThrow(Exception):
@@ -148,20 +148,41 @@ class IRFunction:
 class IRClass:
     """类：方法即 `IRFunction`（params 首位固定为该类实例 `self`），字段初始化是独立指令段。"""
 
-    __slots__ = ("name", "base", "methods", "field_body", "lineno")
+    __slots__ = ("name", "base", "methods", "field_body", "lineno",
+                 "is_struct", "struct_fields")
 
-    def __init__(self, name, base=None, methods=None, field_body=None, lineno=0):
+    def __init__(self, name, base=None, methods=None, field_body=None, lineno=0,
+                 is_struct=False, struct_fields=None):
         self.name = name
         self.base = base
         self.methods = list(methods or [])
         self.field_body = list(field_body or [])
         self.lineno = int(lineno or 0)
+        # 5.18.0（系统语言 S1）：struct 的字段序即**内存布局序**。
+        # 布局模型：第 i 个字段固定落在 8*i，sizeof = 8*字段数，对齐 8。
+        # 这是目前申明在文档里的唯一布局承诺，sizeof/offsetof 都以它为准。
+        self.is_struct = bool(is_struct)
+        self.struct_fields = list(struct_fields or [])
 
     def method(self, name):
         for m in self.methods:
             if m.name == name:
                 return m
         return None
+
+    # ---- 5.18.0：固定布局查询（供 sizeof / offsetof 使用） ----
+    SLOT = 8
+
+    def field_offset(self, field):
+        """字段的字节偏移；不是 struct 或字段不存在返回 None。"""
+        if field in self.struct_fields:
+            return self.struct_fields.index(field) * self.SLOT
+        return None
+
+    def byte_size(self):
+        if not self.struct_fields:
+            return None
+        return len(self.struct_fields) * self.SLOT
 
 
 class IRModule:

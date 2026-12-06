@@ -3,17 +3,16 @@
 WebView2 宿主与 Impor 之间原来靠「写文件 + 200ms 轮询」，延迟高、丢消息、还留一堆临时文件。
 这一层给它换成 Windows 命名管道（`\\.\pipe\<名字>`），双向、逐行、即时。
 
-`impor_bind_ipc.c` 约 400 行，导出 12 个函数；Impor 侧包装是 `impor/std/ipc.impor`。
+`impor_bind_ipc.c` 约 350 行，导出 10 个函数；Impor 侧包装是 `impor/std/ipc.impor`。
 
 ## 文件
 
 | 文件 | 作用 |
 | --- | --- |
-| `impor_bind_ipc.c` | 绑定实现（Win32 命名管道，id 表管句柄，客户端 + 服务端） |
-| `impor_bind_ipc.dll` | 编译产物（x64，约 115 KB） |
+| `impor_bind_ipc.c` | 绑定实现（Win32 命名管道，id 表管句柄） |
+| `impor_bind_ipc.dll` | 编译产物（x64，约 113 KB） |
 | `build.bat` | 一键重建 |
-| `selftest.impor` | 11 项回环验收（serve/accept/open/write_line/poll/line/中文/批量行/close） |
-| `_probe.py` | 调试探针（faulthandler 栈转储，开发诊断用） |
+| `selftest.py` | 8 项验收（用裸 kernel32 `CreateNamedPipeW` 当服务端，不引入 pywin32） |
 
 ## 重建
 
@@ -26,8 +25,6 @@ build.bat
 ## 导出函数
 
 ```
-int  impor_ipc_serve(cstr name, int timeout_ms)   建服务端管道实例，返回句柄 1..8
-int  impor_ipc_accept(int h, int timeout_ms)      等客户端连上来：1 已连接 / 0 超时 / <0 错
 int  impor_ipc_open(cstr name, int timeout_ms)     连管道（自动补 \\.\pipe\ 前缀），返回句柄 1..8
 int  impor_ipc_write(int h, cstr data)             写一段，返回字节数 / -1
 int  impor_ipc_write_line(int h, cstr line)        写一行（自动补 \n）
@@ -63,11 +60,11 @@ cstr impor_ipc_last_error()                        最近一次错误文本
 ## 验收
 
 ```bat
-python Impor.py run bindings\ipc\selftest.impor   :: 11/11
+python bindings\ipc\selftest.py        :: 8/8
 ```
 
-11 项分别是：建服务端管道、客户端连上、accept 握手、写行、poll 等回复、内容正确、
-UTF-8 中文往返、批量三行全部入队、close 后标记关闭、重复 close 不崩。当前 11/11 通过。
+8 项分别是：连接、写行、poll 等回复、内容正确、UTF-8 中文往返、批量行全部入队、
+close 后标记关闭、重复 close 不崩。当前 8/8 通过。
 
 WebView2 侧的接法见 `bindings/webview2/README.md`（宿主加 `--pipe <名字>`，
 页面消息走 `WebMessageReceived` → 管道，Impor 侧用 `std.ipc` 读）。

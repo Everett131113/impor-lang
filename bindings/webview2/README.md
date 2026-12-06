@@ -27,7 +27,7 @@ bindings/webview2/
 ├── Microsoft.Web.WebView2.WinForms.dll   38752 字节
 ├── WebView2Loader.dll             195424 字节（build/native/x64，必须与 exe 同目录）
 ├── build.bat                      一键重编
-├── selftest.impor                 无人值守验收（起宿主 + 管道收发 + 截图，纯 .impor）
+├── selftest.py                    无人值守验收（起宿主 + 管道收发 + 截图）
 └── demo/
     ├── index.html                 演示页面（深色卡片 + 一个按钮）
     ├── demo.impor                 Impor 侧：启动窗口 + 管道通信
@@ -83,10 +83,10 @@ python Impor.py run bindings/webview2/demo/demo.impor
 `demo.impor` 三段：`ShellExecuteW` 启动宿主（带 `--pipe`）→ `ipc.open` 连管道 →
 `ipc.poll` 打印页面消息，收到第一条后 `ipc.write_line` 注入 `imporLog(...)` 证明反向通道。
 
-无人值守验收（纯 `.impor`）：
+无人值守验收：
 
 ```bat
-python Impor.py run bindings/webview2/selftest.impor
+python bindings/webview2/selftest.py
 ```
 
 它会自己起宿主、收 `#log` 与页面 JSON、发一行 JS、等截图落盘，最后打印通过数。
@@ -100,7 +100,7 @@ python Impor.py run bindings/webview2/selftest.impor
 | Impor → 页面 | 注入 `imporLog('selftest ping')`，截图里日志区出现 `[Impor] selftest ping` |
 | 中文渲染 | 截图确认标题、中文说明、按钮、日志区全部渲染 |
 | `--shot` | 生成 PNG 并自动退出 |
-| 自动化 | `selftest.impor` 7/7 通过 |
+| 自动化 | `selftest.py` 7/7 通过 |
 
 ## 踩过的坑（改代码前先看）
 

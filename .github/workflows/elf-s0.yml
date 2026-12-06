@@ -1,0 +1,58 @@
+# ELF64 S0 门禁：Impor 自己发射的 Linux 可执行文件必须能真跑
+#
+# 为什么单独一个 workflow：它不是"编译过就算过"的检查，而是在真 Linux 内核上
+# 执行产物并逐字节比对 stdout + 退出码。v5.17.2 之前这条链路只验证过"能生成"，
+# 首次真跑就暴露两个致命缺陷（ELF 链接期残留 VirtualAlloc 导入、exit_group
+# 系统调用号写成 233），所以必须常驻在 CI 里，不能靠人手跑一次。
+name: ELF64 S0
+
+on:
+  push:
+    paths:
+      - "impor/native64.py"
+      - "impor/heap_rt.py"
+      - "impor/builtin_rt.py"
+      - "impor/elf64.py"
+      - "impor/linux_rt.py"
+      - "impor/x64asm.py"
+      - "tests/sys/**"
+      - "tools/check_elf.py"
+      - ".github/workflows/elf-s0.yml"
+  workflow_dispatch:
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  elf-s0:
+    name: ELF64 生成 + 真机执行（ubuntu x86-64）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 设置 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 生成 + 结构验收 + 真跑（S0 全部用例）
+        run: python tests/sys/run_elf_tests.py --keep
+
+      - name: 断言产物不依赖动态链接器
+        run: |
+          set -e
+          for f in /tmp/elf_s0_*/*.elf; do
+            echo "== $f"
+            readelf -h "$f" | grep -q 'Type:.*EXEC'
+            readelf -d "$f" 2>&1 | grep -q 'There is no dynamic section'
+            ldd "$f" 2>&1 | grep -q 'not a dynamic executable'
+            ! readelf -lW "$f" | grep -q INTERP
+          done
+          echo "全部产物：静态 ET_EXEC，无 PT_INTERP，无 .dynamic"
+
+      - name: 记录尺寸（S3 缩减基线）
+        run: |
+          for f in /tmp/elf_s0_*/*.elf; do
+            size "$f" || true
+          done

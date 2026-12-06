@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import struct
 """Impor 自有的 x86-64 指令编码器（汇编器）。
 
 不依赖任何外部汇编器：把本后端需要的指令直接编码成机器码字节，支持符号标签与
@@ -291,6 +292,26 @@ class Asm:
         self.buf.append(0x89)
         self._mem_modrm(src, base, disp)
 
+    def load_dword(self, dst, base, disp):
+        """mov r32, dword [base+disp]：32 位加载，x64 下写 32 位寄存器即零扩展到 64。"""
+        self._emit_rex(False, dst, 0, base)
+        self.buf.append(0x8B)               # MOV r32, r/m32
+        self._mem_modrm(dst, base, disp)
+
+    def store_dword(self, src, base, disp):
+        """mov dword [base+disp], r32：把低 32 位存入内存。"""
+        self._emit_rex(False, src, 0, base)
+        self.buf.append(0x89)               # MOV r/m32, r32
+        self._mem_modrm(src, base, disp)
+
+    def rep_stosb(self):
+        """rep stosb：把 AL 重复写入 [RDI]，共 RCX 次。"""
+        self.buf.extend((0xF3, 0xAA))
+
+    def rep_movsb(self):
+        """rep movsb：从 [RSI] 拷到 [RDI]，共 RCX 字节。"""
+        self.buf.extend((0xF3, 0xA4))
+
     # ---------- [base + index*scale + disp] 索引寻址（SIB） ----------
     _SCALE_BITS = {1: 0, 2: 1, 4: 2, 8: 3}
 
@@ -386,6 +407,134 @@ class Asm:
         """syscall：Linux 用户态系统调用入口（0F 05），返回值在 RAX。"""
         self.buf += b"\x0f\x05"
 
+    # ---------- 特权指令（只在 ring0 可用，CPL>0 执行一律 #GP） ----------
+    def out_dx_al(self):
+        """out dx, al：端口号在 DX，数据在 AL。特权指令。"""
+        self.buf += b"\xEE"
+
+    def in_al_dx(self):
+        """in al, dx：从 DX 端口读一字节进 AL。特权指令。"""
+        self.buf += b"\xEC"
+
+    def read_cr3(self, dst):
+        """mov dst, cr3（0F 20 /r，reg=3）。特权指令；读到的就是当前生效的页表。"""
+        self._emit_rex(False, 0, 0, dst)
+        self.buf += b"\x0F\x20"
+        self.buf.append(0xC0 | (3 << 3) | (dst & 7))
+
+    def read_cr0(self, dst):
+        """mov dst, cr0（0F 20 /0，reg=0）。CR0.WP 就在 bit16。
+
+        WP=0 时 ring0 写只读页是**允许**的——这是 x86 的默认值，也是"内核能随便
+        改自己的只读页"的历史包袱；WP=1 之后，写只读页这件事对 CPL0 同样报 #PF。
+        """
+        self._emit_rex(False, 0, 0, dst)
+        self.buf += b"\x0F\x20"
+        self.buf.append(0xC0 | (0 << 3) | (dst & 7))
+
+    def write_cr0(self, src):
+        """mov cr0, src（0F 22 /0）。"""
+        self._emit_rex(False, 0, 0, src)
+        self.buf += b"\x0F\x22"
+        self.buf.append(0xC0 | (0 << 3) | (src & 7))
+
+    def write_cr3(self, src):
+        """mov cr3, src（0F 22 /3）。特权指令；顺手当"刷新全 TLB"用。"""
+        self._emit_rex(False, 0, 0, src)
+        self.buf += b"\x0F\x22"
+        self.buf.append(0xC0 | (3 << 3) | (src & 7))
+
+    def read_cs(self, dst):
+        """mov dst16, cs（8C /r，reg=1）。特权级就藏在这个值的低两位里。"""
+        self.xor_rr(dst, dst)                     # 先清零：8C 只写低 16 位
+        self._emit_rex(False, 0, 0, dst)
+        self.buf.append(0x8C)
+        self.buf.append(0xC0 | (1 << 3) | (dst & 7))
+
+    def lidt_abs(self, addr):
+        """lidt [addr]（0F 01 /3）。addr 是 10 字节伪描述符的绝对地址。
+
+        64 位模式下 mod=00,rm=101 是 RIP 相对，所以这里必须走 SIB 的"无基址+disp32"
+        形式（modrm=0x1C, sib=0x25）才是绝对地址。特权指令。"""
+        self.buf += b"\x0F\x01\x1C\x25" + struct.pack("<I", addr & 0xFFFFFFFF)
+
+    def read_cr2(self, dst):
+        """mov dst, cr2（0F 20 /2）：缺页地址。特权指令。"""
+        self._emit_rex(False, 0, 0, dst)
+        self.buf += b"\x0F\x20"
+        self.buf.append(0xC0 | (2 << 3) | (dst & 7))
+
+    def lidt_reg(self, reg):
+        """lidt [reg]（0F 01 /3，mod=11）：伪描述符地址在寄存器里。特权指令。"""
+        # 注意 mod=00：lidt 只接受内存操作数，mod=11 的 0x0F 01 /3 是 AMD VMRUN，
+        # Intel 上直接 #UD（这个坑吃了一次三重故障）。
+        self._emit_rex(False, 0, 0, reg)
+        self.buf += b"\x0F\x01"
+        self.buf.append(0x18 | (reg & 7))
+
+    def lgdt_reg(self, reg):
+        """lgdt [reg]（0F 01 /2，mod=00）：伪描述符地址在寄存器里。
+
+        和 lidt 一样只吃内存操作数，mod=11 的 0F 01 /2 不是 LGDT。
+        """
+        self._emit_rex(False, 0, 0, reg)
+        self.buf += b"\x0F\x01"
+        self.buf.append(0x10 | (reg & 7))
+
+    def ltr_reg(self, reg):
+        """ltr reg16（0F 00 /3）：把选择子装进任务寄存器。特权指令。"""
+        self._emit_rex(False, 0, 0, reg)
+        self.buf += b"\x0F\x00"
+        self.buf.append(0xD8 | (reg & 7))
+
+    def load_seg(self, which, reg):
+        """mov sreg, reg（8E /r）。which: es=0 / ss=2 / ds=3。"""
+        self._emit_rex(False, 0, 0, reg)
+        self.buf.append(0x8E)
+        self.buf.append(0xC0 | (which << 3) | (reg & 7))
+
+    def push_imm32(self, v):
+        self.buf.append(0x68)
+        self.buf += struct.pack("<I", v & 0xFFFFFFFF)
+
+    def push_imm8(self, v):
+        self.buf += b"\x6A" + bytes([v & 0xFF])
+
+    def shl_ri(self, dst, bits):
+        """shl dst, imm8（C1 /4）。"""
+        self._emit_rex(True, 0, 0, dst)
+        self.buf.append(0xC1)
+        self.buf.append(0xC0 | (4 << 3) | (dst & 7))
+        self.buf.append(bits & 0xFF)
+
+    def fxsave_reg(self, reg):
+        """fxsave [reg]（0F AE /0）：512 字节对齐到 16 的 FXSAVE 区。
+
+        取低 16 位 modrm 的 mod=00，所以 reg 里放的就是绝对地址。
+        """
+        self._emit_rex(False, 0, 0, reg)
+        self.buf += b"\x0F\xAE"
+        self.buf.append(0x00 | (reg & 7))
+
+    def fxrstor_reg(self, reg):
+        """fxrstor [reg]（0F AE /1）。"""
+        self._emit_rex(False, 0, 0, reg)
+        self.buf += b"\x0F\xAE"
+        self.buf.append(0x08 | (reg & 7))
+
+    def iretq(self):
+        self.buf += b"\x48\xCF"
+
+    def hlt(self):
+        self.buf.append(0xF4)
+
+    def cli(self):
+        self.buf.append(0xFA)
+
+    def sti(self):
+        """开中断（0xFB）。特权指令；内核里唯一合法的"开始收中断"的地方。"""
+        self.buf.append(0xFB)
+
     def call_rip(self, target):
         """call [rip+disp32]：间接调用 IAT 项，符号在链接时由 pe64 解析。"""
         start = self.here()
@@ -403,6 +552,23 @@ class Asm:
         self.extern.add(target)
         self.fixups.append((self.here(), target, 4, start, True))
         self.buf += b"\x00\x00\x00\x00"
+
+    def jmp_reg(self, r):
+        """jmp r64：跳到寄存器里的绝对地址（FF /4, mod=11）。
+
+        为什么需要它：call_rip/jmp_rip/rel32 全部是"相对当前指令"的位移，
+        只能在自己的映像内挪动。加载器要把控制权交给另一个映像的 e_entry，
+        那个地址在编译期不存在，只能从寄存器来。
+        """
+        self._emit_rex(False, 0, 0, r)
+        self.buf.append(0xFF)
+        self.buf.append(0xE0 | (r & 7))
+
+    def call_reg(self, r):
+        """call r64：调用寄存器里的绝对地址（FF /2, mod=11）。"""
+        self._emit_rex(False, 0, 0, r)
+        self.buf.append(0xFF)
+        self.buf.append(0xD0 | (r & 7))
 
     def lea_rip(self, dst, target):
         """lea dst, [rip+disp32]：加载数据/字符串符号地址（外部，链接器解析）。"""

@@ -1,0 +1,161 @@
+// S6 · 第三刀：并发与调度。
+// 两条执行流，各自一套栈（0x510000 / 0x520000），由 main 当调度器轮流切换。
+// 切换靠 ctx_switch：把当前 rsp 存进 save 槽，把 rsp 换成另一条流上次停下的位置，
+// 再 ret 回去——对方就从它自己那句 ctx_switch 之后继续跑，栈上东西一样不少。
+def kputc(c) {
+    raw {
+        var busy = 1
+        while busy == 1 {
+            if inb(0x3FD) % 64 >= 32 {
+                busy = 0
+            }
+        }
+        outb(0x3F8, c)
+    }
+}
+
+def kputs(s) {
+    raw {
+        var n = os_strlen(s)
+        var i = 0
+        while i < n {
+            outb(0x3F8, peek8(s + i))
+            i = i + 1
+        }
+    }
+}
+
+def kdig(v, p) {
+    var d = 0
+    while v >= p {
+        v = v - p
+        d = d + 1
+    }
+    if d < 10 {
+        kputc(48 + d)
+    } else {
+        kputc(55 + d)
+    }
+    return v
+}
+
+def khex(v) {
+    v = kdig(v, 0x100000)
+    v = kdig(v, 0x10000)
+    v = kdig(v, 0x1000)
+    v = kdig(v, 0x100)
+    v = kdig(v, 0x10)
+    v = kdig(v, 1)
+}
+
+// 保存槽：main / 任务1 / 任务2 各一个（都在我们自己管辖的内存里）
+var SA_MAIN = 0x500000
+var SA_T1 = 0x500008
+var SA_T2 = 0x500010
+var SA_SCRATCH = 0x500018
+
+var done1 = 0
+var done2 = 0
+var spawn_probe = 0
+var cur_id = 0
+
+// 任务体：打三拍，每拍让回调度器
+def ktask() {
+    var i = 0
+    while i < 3 {
+        var id = cur_id
+        kputc(48 + id)
+        kputs(": tick ")
+        kputc(48 + i)
+        kputs("\n")
+        i = i + 1
+        raw {
+            if cur_id == 1 {
+                ctx_switch(0x500008, peek64(0x500000))
+            } else {
+                ctx_switch(0x500010, peek64(0x500000))
+            }
+        }
+    }
+    if cur_id == 1 {
+        done1 = 1
+    } else {
+        done2 = 1
+    }
+    raw {
+        ctx_switch(0x500018, peek64(0x500000))
+    }
+}
+
+raw {
+    outb(0x3F9, 0x00)
+    outb(0x3FB, 0x80)
+    outb(0x3F8, 0x01)
+    outb(0x3F9, 0x00)
+    outb(0x3FB, 0x03)
+    outb(0x3FA, 0xC7)
+    outb(0x3FC, 0x0B)
+}
+
+// 铺两条任务栈：栈顶 56 字节处放 ctx_switch 期望的"6 个寄存器 + 返回地址"
+// ktask 没有任何 Impor 代码直接调用它——任务是从蹦床里进来的。未引用的函数
+// 会在降级阶段被裁掉，所以这里留一条"永不执行但存在"的引用；条件用模块全局，
+// SCCP 不会把它折成 false。
+if spawn_probe == 1 {
+    ktask()
+}
+
+raw {
+    var sp1 = 0x510000 - 56
+    poke64(sp1, 0)
+    poke64(sp1 + 8, 0)
+    poke64(sp1 + 16, 0)
+    poke64(sp1 + 24, 0)
+    poke64(sp1 + 32, 0)
+    poke64(sp1 + 40, 1)              // rbx = 任务号
+    poke64(sp1 + 48, 0x101100)       // 任务蹦床（文本段固定偏移 0x100）
+    poke64(0x500008, sp1)
+    var sp2 = 0x520000 - 56
+    poke64(sp2, 0)
+    poke64(sp2 + 8, 0)
+    poke64(sp2 + 16, 0)
+    poke64(sp2 + 24, 0)
+    poke64(sp2 + 32, 0)
+    poke64(sp2 + 40, 2)
+    poke64(sp2 + 48, 0x101100)
+    poke64(0x500010, sp2)
+}
+
+kputs("sched: two kernel tasks, separate stacks\n")
+var sp1 = 0
+var sp2 = 0
+raw {
+    sp1 = peek64(0x500008)
+    sp2 = peek64(0x500010)
+}
+kputs("stack1 = 0x")
+khex(sp1)
+kputs("\nstack2 = 0x")
+khex(sp2)
+kputs("\n")
+
+// 调度器：一堆一轮，谁没跑完就切给谁
+while done1 + done2 < 2 {
+    if done1 == 0 {
+        cur_id = 1
+        raw {
+            ctx_switch(0x500000, peek64(0x500008))
+        }
+    }
+    if done2 == 0 {
+        cur_id = 2
+        raw {
+            ctx_switch(0x500000, peek64(0x500010))
+        }
+    }
+}
+
+kputs("both tasks finished: ok\n")
+raw {
+    outb(0xF4, 0)
+}

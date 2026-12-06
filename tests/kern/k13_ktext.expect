@@ -1,0 +1,8 @@
+k13: segtab ok
+k13: .text   0x
+k13: reclaimed: .text r-x, .rodata r-nx, .data rw-nx, kernel data nx
+k13: cr0=0x
+k13: kernel still reads .rodata and writes .data: ok
+k13: now ring0 writes its own .text ...
+k13: ring0 write to kernel .text -> #PF err=0x00000003 cr2=0x00101000
+k13: kernel w^x closed for cpl0: ok

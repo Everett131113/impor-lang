@@ -1,0 +1,4 @@
+wx: 4k pages, code r+x / rodata r / data rw+nx
+wx[1] write to r-x page -> #PF err=0x00000007
+wx[2] exec from nx page -> #PF err=0x00000015
+wx: w^x enforced at cpl3: ok

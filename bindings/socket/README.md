@@ -12,8 +12,8 @@
 | `impor_bind_socket.c` | 绑定实现（Winsock2，id 表管句柄） |
 | `impor_bind_socket.dll` | 编译产物（x64，约 118 KB） |
 | `build.bat` | 一键重建（要求 PATH 里有 64 位 gcc） |
-| `selftest.impor` | 纯 .impor 回环自测，10 项：监听/临时端口/连接/accept/peer/收发回环/超时/关闭 |
-| `selftest_utf8.py` | 中文跨块拼接验收（一次请求被切成 1+4+剩余字节仍能还原，验 C 层 carry 缓冲） |
+| `selftest.py` | 用 Python 当客户端，8 项验收 |
+| `selftest_utf8.py` | 中文跨块拼接验收（一次请求被切成 1+4+剩余字节仍能还原） |
 | `demo.impor` | Impor 写的回显服务，真实 HTTP 客户端实测 200 |
 
 配套的 Impor 侧包装是 `impor/std/socket.impor`；协议层（HTTP/1.1）在 `impor/std/httpd.impor`，
@@ -80,10 +80,10 @@ int  impor_socket_bytelen(cstr s)                 UTF-8 字节长度（HTTP 的 
 ## 验收
 
 ```bat
-python Impor.py run bindings\socket\selftest.impor  :: 10 项回环（监听/端口/连接/收发/超时/关闭）
+python bindings\socket\selftest.py        :: 8 项：监听/端口/连接/收发/超时/关闭
 python bindings\socket\selftest_utf8.py   :: 中文被切成 1+4+剩余字节仍完整还原
-python Impor.py run apps\impor_httpd\verify.impor  :: 28 项端到端（HTTP/1.1、路由、静态文件、并发）
+python apps\impor_httpd\verify.py         :: 26 项端到端（HTTP/1.1、路由、静态文件、并发）
 ```
 
-实测结果：`selftest.impor` 10/10 通过，`demo.impor` 的回显服务能被真实 HTTP 客户端拿到 `200`，
-`std/httpd` 的 28 项端到端验收 28/28 通过。
+实测结果：两个自测通过，`demo.impor` 的回显服务能被真实 HTTP 客户端拿到 `200`，
+`std/httpd` 的 26 项端到端验收 26/26 通过。

@@ -62,7 +62,7 @@ def _open_db() {
         exit(1)
     }
     ffi_call(g_lib, "sqlite3_exec",
-             [ffi_read_i64(out), "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-256; PRAGMA temp_store=FILE; PRAGMA mmap_size=0;", 0, 0, 0],
+             [ffi_read_i64(out), "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-2000; PRAGMA temp_store=FILE; PRAGMA mmap_size=0;", 0, 0, 0],
              "int",["addr", "cstr", "addr", "addr", "addr"], "stdcall")
     return ffi_read_i64(out)
 }

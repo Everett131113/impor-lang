@@ -1,0 +1,11 @@
+// S4 第五刀：argv 真的能收参数。
+// 门禁通过 NAME.args 传两个参数，这里读回来：argc 应为 3（程序名 + 两个），
+// 并把 argv[1] 原样打出来。
+raw {
+    print(os_argc())
+    if os_argc() > 1 {
+        os_write(1, os_argv(1), os_strlen(os_argv(1)))
+        print("")
+    }
+}
+exit(0)

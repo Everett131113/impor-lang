@@ -110,6 +110,31 @@ def _c_string(s):
     return '"' + "".join(out) + '"'
 
 
+def _has_call(node):
+    """表达式里是否含用户函数调用（有副作用的求值）。
+
+    5.17.1：C 的实参求值顺序是“未指定”，gcc 实际从右往左跑，
+    而解释器严格从左往右。同一个调用里有两个以上带副作用的实参时，
+    快路径没法保证顺序，就必须交出去，而不是悄悄给一个相反顺序的结果。
+    """
+    if node is None:
+        return False
+    if isinstance(node, (list, tuple)):
+        return any(_has_call(x) for x in node)
+    if isinstance(node, A.Call):
+        if not (isinstance(node.callee, A.Var) and node.callee.name in
+                ("abs", "min", "max")):
+            return True
+        return any(_has_call(a) for a in node.args)
+    if isinstance(node, AST_BASE):
+        for key, value in vars(node).items():
+            if key in ("lineno", "col"):
+                continue
+            if isinstance(value, (AST_BASE, list, tuple)) and _has_call(value):
+                return True
+    return False
+
+
 def _has_float(node):
     """脚本里是否出现浮点字面量（出现即整脚本走 double 数值域）。"""
     if node is None:
@@ -576,6 +601,10 @@ class _FastCompiler:
                                        self._expr(e.true_expr),
                                        self._expr(e.false_expr))
         if isinstance(e, A.Call):
+            if len(e.args) >= 2 and sum(1 for a in e.args if _has_call(a)) >= 2:
+                raise FastUnsupported(
+                    "多实参求值顺序：C 的实参顺序未指定，无法保证与解释器一致的从左到右",
+                    getattr(e, "lineno", 0), getattr(e, "col", 0))
             if isinstance(e.callee, A.Var) and e.callee.name == "print":
                 return self._print_c(e.args)
             if isinstance(e.callee, A.Var) and e.callee.name == "abs":
@@ -855,5 +884,52 @@ def c_fast_transpile(ast, entry="main"):
     DLL 入口（`__declspec(dllexport)` + 返回前 fflush），供 impor-fast.exe 在
     自己进程里 LoadLibrary 调用——省掉第二次进程创建（patch7）。
     """
+    _reject_non_ascii_names(ast)
     return _FastCompiler(ast).compile(entry=entry)
+
+
+def _reject_non_ascii_names(ast):
+    """5.17.2：数值快路径按原名直出 C 标识符，中文名会变成 `g_总和` 这种非法记号，
+    gcc 报 "stray '\\346' in program" —— 脚本本身没错，报错却像语法错误。
+
+    所以这里主动退出快路径（FastUnsupported），交给完整 C 后端（它会把名字映射成
+    g0/g1）。宁可慢一档，也不让合法程序看见一条像语法错的编译失败。
+    """
+    bad = []
+    for name in _iter_idents(ast):
+        if any(ord(ch) > 127 for ch in name):
+            bad.append(name)
+            if len(bad) >= 3:
+                break
+    if bad:
+        raise FastUnsupported(
+            "标识符含中文/非 ASCII 字符（如「%s」）：数值快路径按原名生成 C 记号，"
+            "改用完整 C 后端" % bad[0], 0, 0)
+
+
+def _iter_idents(node, depth=0):
+    """粗粒度遍历 AST 里的名字字段，只用于「能不能进快路径」这一道判断。"""
+    if depth > 200 or node is None:
+        return
+    if isinstance(node, (list, tuple)):
+        for x in node:
+            for n in _iter_idents(x, depth + 1):
+                yield n
+        return
+    if isinstance(node, str):
+        yield node
+        return
+    if not hasattr(node, "__dict__"):
+        return
+    for key, val in vars(node).items():
+        if key in ("name", "cls_name", "base_name", "var", "attr_name", "type_name"):
+            if isinstance(val, str) and val:
+                yield val
+        elif key == "params" and isinstance(val, (list, tuple)):
+            for p in val:
+                if isinstance(p, str):
+                    yield p
+        else:
+            for n in _iter_idents(val, depth + 1):
+                yield n
 

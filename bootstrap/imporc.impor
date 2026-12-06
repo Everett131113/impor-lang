@@ -1,4 +1,4 @@
-# 版本：v5.17.0（与仓库根 VERSION 同步；release-check 读本行作为自举编译器版本）
+# 版本：v5.29.0（与仓库根 VERSION 同步；release-check 读本行作为自举编译器版本）
 # imporc.impor —— Impor (I++) 自举种子编译器（v2.14 阶段二）
 # 用 Impor 语言写的编译器：词法扫描 + 递归下降表达式解析 + C 转译。
 # 由 imporc（C 编译器）编译本文件，得到第一个"Impor 编译器编译出的 Impor 编译器"，
@@ -13,8 +13,8 @@ var gname = "imporc.impor" # patch8b：诊断用的真实脚本名
 var gtok = ""
 var gtype = 0 # 1=标识符 2=数字 3=字符串 4=操作符 5=EOF 6=缩进增 7=缩进减
 var gvars = "" # 收集到的全局变量名（| 分隔）
-var gout = "" # 转译输出缓冲（main 段）
-var gfuncs = "" # 转译输出缓冲（函数段）
+var gout = [] # 转译输出缓冲（main 段）
+var gfuncs = [] # 转译输出缓冲（函数段）
 var gfuncs2 = "" # 函数表：name;nparams;name;nparams;
 var ginfunc = false # 当前是否在函数体内（决定输出段与局部/全局）
 var glocals = "" # 当前函数的局部变量表（| 分隔）
@@ -38,22 +38,15 @@ var gparams = "" # 当前方法的参数名序列（"name;age;" 顺序，序号�
 var gmethod = false # 当前是否在方法体内（参数经 args[] 访问）
 var gassign_raw = "" # 变量原始名（gassign_kind=var，用于全局登记）
 var genum_types = "" # enum 类型名表（"Color|" 形式，用于 Color.MEMBER 改写）
-var gclosure = "" # 闭包函数定义段（v4.2）
+var gclosure = [] # 闭包函数定义段（v4.2）
 var gdecls = "" # 前置声明段（闭包原型 / 函数值对象，v4.2）
 var gcaps = "" # 当前嵌套函数可捕获的外层局部名（"a|b|"）
 var gclos_seq = 0 # 闭包序号
 var gclosure_depth = 0 # 嵌套函数层数（只支持一层）
 
 # ---------- 工具 ----------
-def strfind(hay, needle)
-    var hl = len(hay)
-    var nl = len(needle)
-    var i = 0
-    while i < hl
-        if strcut(hay, i, i + nl) == needle
-            return i
-        set i = i + 1
-    return - 1
+# 5.29：删除同名自带 strfind。它逐字符 strcut 比较，在 100 KB 源码上是 O(n*m) 次小字符串分配；
+# 直接用运行库 rt_strfind（解释器/Python 后端/C 运行时三端同义，2 参自动补 start=0）。
 
 def is_digit(c)
     if c >= "0" and c <= "9"
@@ -178,9 +171,9 @@ def param_idx(t)
 def out(s)
     # 输出到当前段：函数体内 → gfuncs，否则 → gout
     if ginfunc
-        set gfuncs = gfuncs + s
+        set gfuncs = arrappend(gfuncs, s)
     else
-        set gout = gout + s
+        set gout = arrappend(gout, s)
     return true
 
 def cap_index(name)
@@ -289,6 +282,8 @@ def bi_expr(t, args, narg)
         return "rt_arrdup(" + args + ")"
     if t == "arrrev"
         return "rt_arrrev(" + args + ")"
+    if t == "strjoin"
+        return "rt_strjoin(" + args + ")"
     if t == "strfind"
         if narg == 2
             return "rt_strfind(" + args + ", v_int(0))"
@@ -378,7 +373,7 @@ def mi_lead(s)
 def mi_brace_to_indent(s)
     if not mi_has_brace_style(s)
         return s
-    var out = ""
+    var out = []
     var depth = 0
     var lits = 0
     var i = 0
@@ -446,12 +441,12 @@ def mi_brace_to_indent(s)
             set ind = ind + " "
             set k = k + 1
         if len(body) > 0
-            set out = out + ind + body + "\n"
+            set out = arrappend(out, ind + body + "\n")
         else
-            set out = out + "\n"
+            set out = arrappend(out, "\n")
         set depth = depth + opens
         set i = eol + 1
-    return out
+    return strjoin(out, "")
 
 # ---------- 词法 ----------
 def scan()
@@ -689,25 +684,25 @@ def esc_str(s)
     # 转义序列（\n \\ \" \t 等）原样保留为 C 的转义形式
     var n = len(s)
     var inner = strcut(s, 1, n - 1)
-    var out = ""
+    var out = []
     var i = 0
     while i < len(inner)
         var c = strcut(inner, i, i + 1)
         if c == "\\"
             if i + 1 < len(inner)
                 var nxt = strcut(inner, i + 1, i + 2)
-                set out = out + "\\" + nxt
+                set out = arrappend(out, "\\" + nxt)
                 set i = i + 2
             else
-                set out = out + "\\\\"
+                set out = arrappend(out, "\\\\")
                 set i = i + 1
         else
             if c == "\""
-                set out = out + "\\\""
+                set out = arrappend(out, "\\\"")
             else
-                set out = out + c
+                set out = arrappend(out, c)
             set i = i + 1
-    return out
+    return strjoin(out, "")
 
 # ---------- 表达式（递归下降，返回 C 文本） ----------
 # ---------- 字面量内部的换行 ----------
@@ -1427,13 +1422,13 @@ def gen_stmt()
             print(gname, ": 第", mi_line_at(gpos), "行: struct 至少需要一个字段")
             set gfail = true
             return false
-        set gfuncs = gfuncs + "static Val m_" + stname + "___init__(Obj *self, Val *args) {\n" + sinit + "return v_null();\n}\n"
+        set gfuncs = arrappend(gfuncs, "static Val m_" + stname + "___init__(Obj *self, Val *args) {\n" + sinit + "return v_null();\n}\n")
         var sfip = "0"
         if len(sfiedefs) > 0
-            set gfuncs = gfuncs + "static void fi_" + stname + "(Obj *o) {\n" + sfiedefs + "}\n"
+            set gfuncs = arrappend(gfuncs, "static void fi_" + stname + "(Obj *o) {\n" + sfiedefs + "}\n")
             set sfip = "fi_" + stname
-        set gfuncs = gfuncs + "static const Method mt_" + stname + "[] = {{\"__init__\", m_" + stname + "___init__}, {0, 0}};\n"
-        set gfuncs = gfuncs + "static ClassInfo ci_" + stname + " = {\"" + stname + "\", \"" + stname + "\", \"\", mt_" + stname + ", " + sfip + "};\n"
+        set gfuncs = arrappend(gfuncs, "static const Method mt_" + stname + "[] = {{\"__init__\", m_" + stname + "___init__}, {0, 0}};\n")
+        set gfuncs = arrappend(gfuncs, "static ClassInfo ci_" + stname + " = {\"" + stname + "\", \"" + stname + "\", \"\", mt_" + stname + ", " + sfip + "};\n")
         out("reg_class(&ci_" + stname + ");\n")
         return true
     if t == "class"
@@ -1493,13 +1488,13 @@ def gen_stmt()
                 expect_op(")")
                 mi_skip_ret()
                 set glocals = mplocals
-                set gfuncs = gfuncs + "static Val m_" + clsname + "_" + mname + "(Obj *self, Val *args) {\n"
+                set gfuncs = arrappend(gfuncs, "static Val m_" + clsname + "_" + mname + "(Obj *self, Val *args) {\n")
                 set gmethod = true
                 set ginfunc = true
                 gen_block()
                 set ginfunc = false
                 set gmethod = false
-                set gfuncs = gfuncs + "return v_null();\n}\n"
+                set gfuncs = arrappend(gfuncs, "return v_null();\n}\n")
                 set mtlist = mtlist + "{\"" + mname + "\", m_" + clsname + "_" + mname + "}, "
             else
                 if gtok == "var"
@@ -1519,10 +1514,10 @@ def gen_stmt()
             scan()
         var fip = "0"
         if len(fiedefs) > 0
-            set gfuncs = gfuncs + "static void fi_" + clsname + "(Obj *o) {\n" + fiedefs + "}\n"
+            set gfuncs = arrappend(gfuncs, "static void fi_" + clsname + "(Obj *o) {\n" + fiedefs + "}\n")
             set fip = "fi_" + clsname
-        set gfuncs = gfuncs + "static const Method mt_" + clsname + "[] = {" + mtlist + "{0, 0}};\n"
-        set gfuncs = gfuncs + "static ClassInfo ci_" + clsname + " = {\"" + clsname + "\", \"" + clsname + "\", \"" + basename + "\", mt_" + clsname + ", " + fip + "};\n"
+        set gfuncs = arrappend(gfuncs, "static const Method mt_" + clsname + "[] = {" + mtlist + "{0, 0}};\n")
+        set gfuncs = arrappend(gfuncs, "static ClassInfo ci_" + clsname + " = {\"" + clsname + "\", \"" + clsname + "\", \"" + basename + "\", mt_" + clsname + ", " + fip + "};\n")
         out("reg_class(&ci_" + clsname + ");\n")
         return true
     # ---------- v4.2：嵌套函数 / 闭包 ----------
@@ -1576,22 +1571,22 @@ def gen_stmt()
         set gclos_seq = gclos_seq + 1
         var cname = "clo" + to_str(gclos_seq)
         set gdecls = gdecls + "static Val " + cname + "(void *_env, Val *_args);\n"
-        var saved_funcs = gfuncs
+        var saved_funcs = arrdup(gfuncs)
         var saved_caps = gcaps
         var saved_method = gmethod
-        set gfuncs = ""
+        set gfuncs = []
         set gcaps = caps
         set gmethod = false
         set gclosure_depth = gclosure_depth + 1
-        set gfuncs = gfuncs + "/* Impor 闭包：" + cfn + " */\n"
-        set gfuncs = gfuncs + "static Val " + cname + "(void *_env, Val *_args) {\n"
+        set gfuncs = arrappend(gfuncs, "/* Impor 闭包：" + cfn + " */\n")
+        set gfuncs = arrappend(gfuncs, "static Val " + cname + "(void *_env, Val *_args) {\n")
         var ci = 0
         var ccur = ""
         var k = 0
         while k < len(caps)
             if strcut(caps, k, k + 1) == "|"
                 if len(ccur) > 0
-                    set gfuncs = gfuncs + "Val *c_" + ccur + " = ((Val **)_env)[" + to_str(ci) + "];\n"
+                    set gfuncs = arrappend(gfuncs, "Val *c_" + ccur + " = ((Val **)_env)[" + to_str(ci) + "];\n")
                     set ci = ci + 1
                 set ccur = ""
             else
@@ -1599,22 +1594,22 @@ def gen_stmt()
             set k = k + 1
         var pi = 0
         while pi < cnp
-            set gfuncs = gfuncs + "Val *l_" + list_at(cplist, pi) + " = rt_box_new(_args[" + to_str(pi) + "]);\n"
+            set gfuncs = arrappend(gfuncs, "Val *l_" + list_at(cplist, pi) + " = rt_box_new(_args[" + to_str(pi) + "]);\n")
             set pi = pi + 1
         gen_block()
-        set gfuncs = gfuncs + "return v_null();\n}\n"
-        set gclosure = gclosure + gfuncs
+        set gfuncs = arrappend(gfuncs, "return v_null();\n}\n")
+        set gclosure = arrappend(gclosure, strjoin(gfuncs, ""))
         set gfuncs = saved_funcs
         set gcaps = saved_caps
         set gmethod = saved_method
         set gclosure_depth = gclosure_depth - 1
         set glocals = outer_locals + cfn + "|"
         if capn > 0
-            set gfuncs = gfuncs + "Val *_env" + to_str(gclos_seq) + "[" + to_str(capn) + "] = {" + env_ptrs(caps) + "};\n"
-            set gfuncs = gfuncs + "Val l_" + cfn + "_v = rt_fn_new(" + cname + ", _env" + to_str(gclos_seq) + ", " + to_str(capn) + ", \"" + cfn + "\", " + to_str(cnp) + ");\n"
+            set gfuncs = arrappend(gfuncs, "Val *_env" + to_str(gclos_seq) + "[" + to_str(capn) + "] = {" + env_ptrs(caps) + "};\n")
+            set gfuncs = arrappend(gfuncs, "Val l_" + cfn + "_v = rt_fn_new(" + cname + ", _env" + to_str(gclos_seq) + ", " + to_str(capn) + ", \"" + cfn + "\", " + to_str(cnp) + ");\n")
         else
-            set gfuncs = gfuncs + "Val l_" + cfn + "_v = rt_fn_new(" + cname + ", 0, 0, \"" + cfn + "\", " + to_str(cnp) + ");\n"
-        set gfuncs = gfuncs + "Val *l_" + cfn + " = rt_box_new(l_" + cfn + "_v);\n"
+            set gfuncs = arrappend(gfuncs, "Val l_" + cfn + "_v = rt_fn_new(" + cname + ", 0, 0, \"" + cfn + "\", " + to_str(cnp) + ");\n")
+        set gfuncs = arrappend(gfuncs, "Val *l_" + cfn + " = rt_box_new(l_" + cfn + "_v);\n")
         return true
     if t == "nonlocal"
         scan()
@@ -1679,15 +1674,15 @@ def gen_stmt()
                     break
         expect_op(")")
         mi_skip_ret()
-        set gfuncs = gfuncs + "static Val c_" + fname + "(" + params + ") {\n"
+        set gfuncs = arrappend(gfuncs, "static Val c_" + fname + "(" + params + ") {\n")
         var fbi = 0
         while fbi < nparam
-            set gfuncs = gfuncs + "Val *l_" + list_at(fplist, fbi) + " = rt_box_new(p" + to_str(fbi) + ");\n"
+            set gfuncs = arrappend(gfuncs, "Val *l_" + list_at(fplist, fbi) + " = rt_box_new(p" + to_str(fbi) + ");\n")
             set fbi = fbi + 1
         set ginfunc = true
         gen_block()
         set ginfunc = false
-        set gfuncs = gfuncs + "return v_null();\n}\n"
+        set gfuncs = arrappend(gfuncs, "return v_null();\n}\n")
         # v4.2：顶层函数作为一等值
         set gdecls = gdecls + "static Fn fob_c_" + fname + ";\n"
         var argrefs = ""
@@ -1697,8 +1692,8 @@ def gen_stmt()
                 set argrefs = argrefs + ", "
             set argrefs = argrefs + "args[" + to_str(ai) + "]"
             set ai = ai + 1
-        set gfuncs = gfuncs + "static Val wrap_c_" + fname + "(void *env, Val *args) { (void)env; (void)args; return c_" + fname + "(" + argrefs + "); }\n"
-        set gfuncs = gfuncs + "static Fn fob_c_" + fname + " = {wrap_c_" + fname + ", 0, 0, " + to_str(nparam) + ", \"" + fname + "\"};\n"
+        set gfuncs = arrappend(gfuncs, "static Val wrap_c_" + fname + "(void *env, Val *args) { (void)env; (void)args; return c_" + fname + "(" + argrefs + "); }\n")
+        set gfuncs = arrappend(gfuncs, "static Fn fob_c_" + fname + " = {wrap_c_" + fname + ", 0, 0, " + to_str(nparam) + ", \"" + fname + "\"};\n")
         return true
     if t == "if"
         scan()
@@ -2100,7 +2095,7 @@ def mi_replace_word(s, old, rep)
     if m == 0
         return s
     var i = 0
-    var out = ""
+    var out = []
     while i < n
         if i + m <= n and strcut(s, i, i + m) == old
             var prev = ""
@@ -2110,15 +2105,15 @@ def mi_replace_word(s, old, rep)
             if i + m < n
                 set nxt = strcut(s, i + m, i + m + 1)
             if not mi_is_word(prev) and not mi_is_word(nxt)
-                set out = out + rep
+                set out = arrappend(out, rep)
                 set i = i + m
             else
-                set out = out + strcut(s, i, i + 1)
+                set out = arrappend(out, strcut(s, i, i + 1))
                 set i = i + 1
         else
-            set out = out + strcut(s, i, i + 1)
+            set out = arrappend(out, strcut(s, i, i + 1))
             set i = i + 1
-    return out
+    return strjoin(out, "")
 
 def mi_trim(s)
     var n = len(s)
@@ -2151,28 +2146,28 @@ def mi_dir_of(p)
 def mi_sanitize(s)
     var n = len(s)
     var i = 0
-    var out = ""
+    var out = []
     while i < n
         var c = strcut(s, i, i + 1)
         if mi_is_word(c)
-            set out = out + c
+            set out = arrappend(out, c)
         else
-            set out = out + "_"
+            set out = arrappend(out, "_")
         set i = i + 1
-    return out
+    return strjoin(out, "")
 
 def mi_replace_dots(s)
     var n = len(s)
     var i = 0
-    var out = ""
+    var out = []
     while i < n
         var c = strcut(s, i, i + 1)
         if c == "."
-            set out = out + "/"
+            set out = arrappend(out, "/")
         else
-            set out = out + c
+            set out = arrappend(out, c)
         set i = i + 1
-    return out
+    return strjoin(out, "")
 
 def mi_strip_header(src)
     if strfind(src, "important") == 0
@@ -2185,34 +2180,32 @@ def mi_strip_header(src)
 def mi_strip_export(src)
     var n = len(src)
     var i = 0
-    var out = ""
+    var out = []
     while i <= n
-        var nl = strfind(strcut(src, i, n), "\n")
+        var nl = strfind(src, "\n", i)
         var end = n
-        var line = strcut(src, i, n)
         if nl >= 0
-            set end = i + nl
-            set line = strcut(src, i, end)
+            set end = nl
+        var line = strcut(src, i, end)
         if strfind(mi_trim(line), "export ") != 0
-            set out = out + line
+            set out = arrappend(out, line)
             if end < n
-                set out = out + "\n"
+                set out = arrappend(out, "\n")
         set i = end + 1
         if end >= n
             break
-    return out
+    return strjoin(out, "")
 
 def mi_export_symbols(src)
     var n = len(src)
     var i = 0
     var out = "|"
     while i <= n
-        var nl = strfind(strcut(src, i, n), "\n")
+        var nl = strfind(src, "\n", i)
         var end = n
-        var line = strcut(src, i, n)
         if nl >= 0
-            set end = i + nl
-            set line = strcut(src, i, end)
+            set end = nl
+        var line = strcut(src, i, end)
         var t = mi_trim(line)
         if strfind(t, "export ") == 0
             var rest = mi_trim(strcut(t, 7, len(t)))
@@ -2240,12 +2233,11 @@ def mi_decl_symbols(src)
     var i = 0
     var out = "|"
     while i <= n
-        var nl = strfind(strcut(src, i, n), "\n")
+        var nl = strfind(src, "\n", i)
         var end = n
-        var line = strcut(src, i, n)
         if nl >= 0
-            set end = i + nl
-            set line = strcut(src, i, end)
+            set end = nl
+        var line = strcut(src, i, end)
         var t = mi_trim(line)
         var head = ""
         if strfind(t, "def ") == 0
@@ -2404,7 +2396,7 @@ def mi_read_module(modname, script)
 
 def mi_bind_from(names, syms, prefix)
     # 生成 var a = prefixa；支持 a as b 与 *（全部导出）
-    var out = ""
+    var out = []
     if names == "*"
         var list0 = strcut(syms, 1, len(syms))
         var j0 = 0
@@ -2414,9 +2406,9 @@ def mi_bind_from(names, syms, prefix)
                 break
             var n0 = strcut(list0, j0, j0 + bar0)
             if len(n0) > 0
-                set out = out + "var " + n0 + " = " + prefix + n0 + "\n"
+                set out = arrappend(out, "var " + n0 + " = " + prefix + n0 + "\n")
             set j0 = j0 + bar0 + 1
-        return out
+        return strjoin(out, "")
     var n = len(names)
     var i = 0
     var cur = ""
@@ -2431,19 +2423,19 @@ def mi_bind_from(names, syms, prefix)
                 if apos >= 0
                     var orig = mi_trim(strcut(item, 0, apos))
                     var localname = mi_trim(strcut(item, apos + 4, len(item)))
-                    set out = out + "var " + localname + " = " + prefix + orig + "\n"
+                    set out = arrappend(out, "var " + localname + " = " + prefix + orig + "\n")
                 else
-                    set out = out + "var " + item + " = " + prefix + item + "\n"
+                    set out = arrappend(out, "var " + item + " = " + prefix + item + "\n")
             set cur = ""
         else
             set cur = cur + ch
         set i = i + 1
-    return out
+    return strjoin(out, "")
 
 def mi_bind_module_imports(body, script)
     # 被内联的模块自己也可能 import；这些别名不会由外层展开生成，
     # 这里把模块体内的 import 行换成 alias = imporc_module(...) 绑定。
-    var out = ""
+    var out = []
     var pre = ""
     var n = len(body)
     var i = 0
@@ -2475,27 +2467,26 @@ def mi_bind_module_imports(body, script)
         if strfind(t, "from ") == 0
             set handled = true
         if not handled
-            set out = out + line
+            set out = arrappend(out, line)
             if end < n
-                set out = out + "\n"
+                set out = arrappend(out, "\n")
         set i = end + 1
         if end >= n
             break
-    return pre + out
+    return pre + strjoin(out, "")
 
 def mi_expand_imports(src, script)
     var n = len(src)
     var i = 0
-    var out = ""
+    var out = []
     var head = ""
     var seen = "|"
     while i <= n
-        var nl = strfind(strcut(src, i, n), "\n")
+        var nl = strfind(src, "\n", i)
         var end = n
-        var line = strcut(src, i, n)
         if nl >= 0
-            set end = i + nl
-            set line = strcut(src, i, end)
+            set end = nl
+        var line = strcut(src, i, end)
         var t = mi_trim(line)
         var is_imp = false
         # v4.3：from mod import a / a as b / *
@@ -2504,9 +2495,9 @@ def mi_expand_imports(src, script)
             var frest = mi_trim(strcut(t, 5, len(t)))
             var fparts = mi_split_from(frest)
             if fparts == ""
-                set out = out + line
+                set out = arrappend(out, line)
                 if end < n
-                    set out = out + "\n"
+                    set out = arrappend(out, "\n")
             else
                 var fbar = strfind(fparts, "|")
                 var fmod = strcut(fparts, 0, fbar)
@@ -2517,9 +2508,9 @@ def mi_expand_imports(src, script)
                     var fsrc = mi_read_module(fmod, script)
                     if len(fsrc) == 0
                         print("imporc: 找不到模块 ", fmod, "（from 导入）")
-                        set out = out + line
+                        set out = arrappend(out, line)
                         if end < n
-                            set out = out + "\n"
+                            set out = arrappend(out, "\n")
                     else
                         set seen = seen + fmod + "|"
                         var fbody = mi_strip_header(fsrc)
@@ -2554,9 +2545,9 @@ def mi_expand_imports(src, script)
                     var msrc = mi_read_module(modname, script)
                     if len(msrc) == 0
                         print("imporc: 找不到模块 ", modname, "（import）")
-                        set out = out + line
+                        set out = arrappend(out, line)
                         if end < n
-                            set out = out + "\n"
+                            set out = arrappend(out, "\n")
                     else
                         set seen = seen + modname + "|"
                         var body = mi_strip_header(msrc)
@@ -2578,17 +2569,17 @@ def mi_expand_imports(src, script)
                         set syms = mi_decl_symbols(body2)
                     set head = head + "var " + alias + " = imporc_module(\"" + modname + "\", " + mi_attrs_of(syms, prefix) + ")\n"
             else
-                set out = out + line
+                set out = arrappend(out, line)
                 if end < n
-                    set out = out + "\n"
+                    set out = arrappend(out, "\n")
         if is_imp
             var ind = mi_indent_of(line)
             if len(ind) > 0
-                set out = out + ind + "var mi_import_dummy = 0\n"
+                set out = arrappend(out, ind + "var mi_import_dummy = 0\n")
         set i = end + 1
         if end >= n
             break
-    return head + out
+    return head + strjoin(out, "")
 
 var gm = ""
 # v3.8.1：优先读真实进程参数；直接运行 imporc.exe 时不再依赖 imporc_args.txt。
@@ -2613,7 +2604,7 @@ var goutname = "out2.exe"
 if len(gt2) > 0
     set gmode = gt2
     if gmode == "version" or gmode == "--version"
-        print("imporc (Impor 自举编译器) v5.17.0 · 子集模式")
+        print("imporc (Impor 自举编译器) v5.14.0 · 子集模式")
         exit(0)
     if gmode == "" or gmode == "help" or gmode == "--help"
         print("用法：imporc [run|build] <脚本> [-o 输出]  或  imporc version")
@@ -2721,9 +2712,9 @@ set gpos = 0
 set gprev_nl = true
 set gindstack = "0|"
 set gvars = ""
-set gout = ""
-set gfuncs = ""
-set gclosure = ""
+set gout = []
+set gfuncs = []
+set gclosure = []
 set gdecls = ""
 set gcaps = ""
 set gclos_seq = 0
@@ -2783,9 +2774,9 @@ else
             set vn = vn + c
         set i = i + 1
     # 函数定义（文件作用域）
-    set ccode = ccode + gfuncs
-    set ccode = ccode + gclosure
-    set ccode = ccode + "int main(int argc, char **argv) {\n    rt_args_init(argc, argv);\n" + gout + "    return 0;\n}\n"
+    set ccode = ccode + strjoin(gfuncs, "")
+    set ccode = ccode + strjoin(gclosure, "")
+    set ccode = ccode + "int main(int argc, char **argv) {\n    rt_args_init(argc, argv);\n" + strjoin(gout, "") + "    return 0;\n}\n"
 
     filewrite("out2.c", ccode)
     # v3.8.3 中文路径修复：C 编译器多半是 ANSI 程序，直接接收中文绝对输出路径会写成 ??。

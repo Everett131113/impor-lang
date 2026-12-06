@@ -43,6 +43,9 @@ class Parser:
         self._enum_order = {}     # 类型名 -> [成员名]（声明顺序，供穷尽性检查）
         # 3.2.1：带载荷 ADT。类型名 -> {成员名: [字段名]}；空表示无载荷变体。
         self._adt_types = {}
+        # 最近一次 _parse_block 是否为大括号块。_peek_continuation 据此决定
+        # 能不能跨 DEDENT 找 else / elif（缩进块不许跨层）。
+        self._blk_brace = False
 
     def _peek_ln_col(self, offset=0):
         """v2.10：当前（或偏移）token 的 (行号, 列号)。"""
@@ -102,6 +105,75 @@ class Parser:
         """
         while self.peek().type in (TOK_NEWLINE, TOK_INDENT, TOK_DEDENT):
             self.consume()
+
+    def _peek_continuation(self, words):
+        """块收尾后探测：换行之后紧跟的是不是 words 里的关键字。
+
+        5.17.3：修「`}` 之后换行写 else / elif 报 E2002」。
+        块解析完游标停在 NEWLINE（多行块还可能残留 INDENT / DEDENT）上，
+        直接找 elif/else 永远找不到，于是块被提前收束、下一行的关键字成了孤儿。
+
+        这里先临时跳过排版记号看下一个 token；命中就停在那里由调用方 consume，
+        不命中就把游标原样恢复——**必须恢复**，否则会把「块结束的换行」一起吃掉，
+        让 `if c { ... }` 后面紧跟的独立语句和 if 粘连（这是照抄 try 的
+        _skip_fill 会踩的坑：try 后面 catch 必须存在，吃掉换行没副作用，if 不是）。
+        """
+        saved = self.pos
+        if getattr(self, "_blk_brace", False):
+            # 大括号块：`}` 内部的缩进会留下 INDENT / DEDENT 残留，必须一并跳过
+            self._skip_layout()
+        else:
+            # 缩进块：**不许跳 DEDENT**。块收尾已经消耗掉自己那一层 DEDENT，
+            # 所以同层的 else / elif 前面必然是 0 个 DEDENT；一旦出现 DEDENT，
+            # 说明这个关键字属于更外层的 if，跨层抢夺会导致后续 else 连锁错位。
+            # 5.17.3 之前的 `_skip_layout()` 在这里不看层级，是 E2002 的真因。
+            while self.peek().type in (TOK_NEWLINE, TOK_INDENT):
+                self.consume()
+        if self._is_key(words):
+            return True
+        self.pos = saved
+        return False
+
+    def _parse_catch_head(self):
+        """解析 `catch` 之后、块之前的部分：类型名与变量名都可省略。
+
+        认这几种写法：`catch { }`、`catch e { }`、`catch T e { }`、`catch T, e { }`、
+        `catch (T, e) { }`、`catch (e) { }`。返回 (err_type|None, err_var)。
+        省略变量时用内部名 __err 接收异常，catch 体照常执行。
+
+        5.17.3 从 try 分支里抽出来，供多 catch 循环复用。
+        """
+        et, ev = None, None
+        self._skip_fill()
+        # v3.4：catch 后的变量可省略，也可加括号：catch { } / catch (e) { }
+        if self._is_op("("):
+            self.consume()
+            self._skip_fill()
+            first = self.expect(TOK_ID).value
+            self._skip_fill()
+            if self._is_op(","):
+                self.consume()
+                self._skip_fill()
+                et = first
+                ev = self.expect(TOK_ID).value
+            else:
+                ev = first
+            self._skip_fill()
+            self.expect(TOK_OP, ")")
+        else:
+            nxt1 = self.peek()
+            if nxt1.type == TOK_ID:
+                nxt2 = self.peek(1)
+                if nxt2.type == TOK_ID:
+                    et = self.expect(TOK_ID).value
+                    ev = self.expect(TOK_ID).value
+                elif nxt2.type == TOK_OP and nxt2.value == ",":
+                    et = self.expect(TOK_ID).value
+                    self.expect(TOK_OP, ",")
+                    ev = self.expect(TOK_ID).value
+                else:
+                    ev = self.expect(TOK_ID).value
+        return et, (ev or "__err")  # 省略变量时用内部名接收异常
 
     def _skip_type_annotation(self):
         """v7.3：读取类型注解并返回规范化文本（不再丢弃）。
@@ -278,6 +350,23 @@ class Parser:
         self.expect(TOK_OP, "]")
         return Slice(node, start, end, step, ln, cl)
 
+    def _postfix(self, node):
+        """通用后缀链：任何表达式后面都能接 ()、[]、. ——
+        之前只有标识符/字符串/this 走了后缀链，`[1,2,3][0]` 会被拆成两个实参，
+        于是 print 直接打出 [1, 2, 3] [0]，退出码还是 0。这里统一收口。"""
+        while self._is_op(("(", "[", ".")):
+            ln, cl = self._peek_ln_col()
+            if self._is_op("("):
+                args = self._parse_call_args()
+                node = Call(node, args, ln, cl)
+            elif self._is_op("["):
+                node = self._parse_index_or_slice(node, ln, cl)
+            else:
+                self.consume()
+                attr = self.expect(TOK_ID).value
+                node = AttrGet(node, attr, ln, cl)
+        return node
+
     def primary(self):
         t = self.peek()
 
@@ -300,7 +389,10 @@ class Parser:
             self.consume()
             cn = self.expect(TOK_ID).value
             args = self._parse_call_args() if self._is_op("(") else []  # v3.4：new A 可省括号
-            return NewInstance(cn, args, ln, cl)
+            # 5.17.1：new A().方法() / new A().字段 是 OOP 最常用的一行长写法，
+            # 原先解析器在 NewInstance 处直接返回，后面的 . 无处可接，只能报 E2002，
+            # 逼用户先 var x = new A() 再 x.m()。这里接上通用后缀链。
+            return self._postfix(NewInstance(cn, args, ln, cl))
 
         if t.type == TOK_KEY and t.value == "super":
             ln, cl = t.line, t.col
@@ -327,15 +419,12 @@ class Parser:
 
         if t.type == TOK_NUM:
             self.consume()
-            return Num(t.value, t.line, t.col)
+            return self._postfix(Num(t.value, t.line, t.col))
         if t.type == TOK_STR:
             self.consume()
             node = Str(t.value, t.line, t.col)
-            # v3.3：字符串字面量后允许下标（"你好"[1] 取字符），此前被误解析为 print 第二个参数
-            while self._is_op("["):
-                sln, scl = self._peek_ln_col()
-                node = self._parse_index_or_slice(node, sln, scl)
-            return node
+            # v3.3：字符串字面量后允许下标（"你好"[1] 取字符）
+            return self._postfix(node)
         if t.type == TOK_FSTR:
             ln, cl = t.line, t.col
             self.consume()
@@ -425,7 +514,7 @@ class Parser:
             self.consume()
             e = self.expr()
             self.expect(TOK_OP, ")")
-            return e
+            return self._postfix(e)
 
         if t.type == TOK_OP and t.value == "[":
             ln, cl = t.line, t.col
@@ -444,7 +533,7 @@ class Parser:
                     self.consume()
                     self._skip_layout()
             self.expect(TOK_OP, "]")
-            return ListLit(items, ln, cl)
+            return self._postfix(ListLit(items, ln, cl))
 
         if t.type == TOK_OP and t.value == "{":
             ln, cl = t.line, t.col
@@ -468,7 +557,7 @@ class Parser:
                     self.consume()
                     self._skip_layout()
             self.expect(TOK_OP, "}")
-            return DictLit(kv, ln, cl)
+            return self._postfix(DictLit(kv, ln, cl))
 
         if t.type in (TOK_NEWLINE, TOK_DEDENT, TOK_EOF):
             raise ImporSyntaxError("表达式缺失（该处需要一个值或表达式）", t.line, t.col, self.filename, hint_for("expr_missing"))
@@ -528,6 +617,7 @@ class Parser:
         if self._is_op("{"):
             bln, bcl = self._peek_ln_col()
             self.consume()
+            self._blk_brace = True
             return self._brace_block(bln)
         if self.peek().type == TOK_NEWLINE:
             self.consume()
@@ -535,12 +625,15 @@ class Parser:
             if self._is_op("{"):
                 bln, bcl = self._peek_ln_col()
                 self.consume()
+                self._blk_brace = True
                 return self._brace_block(bln)
+            self._blk_brace = False
             self.expect(TOK_INDENT)
             bd = self.block()
             self.expect(TOK_DEDENT)
             return bd
         # quick 单行：同一行剩余内容作为语句块体（v3.4 支持 ; 分隔多条）
+        self._blk_brace = False
         return self._quick_block()
 
     def _reject_defer_control(self, body, ln, cl):
@@ -1087,6 +1180,16 @@ class Parser:
         if t.type == TOK_KEY and t.value == "raise":
             ln, cl = t.line, t.col
             self.consume()
+            nxt = self.peek()
+            # 5.17.1：raise 后面必须是异常类型名。原先写 raise 1 只会得到
+            # "期望ID，得到 1"，读者不知道自己错在"语法"还是"语义"，容易误以为
+            # 是 catch 写坏了。这里直接说清楚它要什么。
+            if not (nxt.type in (TOK_ID, TOK_KEY) and self.peek(1).type == TOK_OP
+                    and self.peek(1).value == "("):
+                raise ImporSyntaxError(
+                    "raise 后面要写「异常类型(消息)」，例如 raise 我的错误(\"出事了\")；"
+                    "不能直接抛数字或字符串——那样 catch 分不清是哪一类错误",
+                    nxt.line, nxt.col, self.filename, hint_for("expect"))
             exc_typename = self.expect(TOK_ID).value
             self.expect(TOK_OP, "(")
             msg_expr = self.expr()
@@ -1136,7 +1239,8 @@ class Parser:
             self._opt_colon()
             bd = self._parse_block()
             eif_list = []
-            while self._is_key(("elseif", "elif")):
+            # 5.17.3：允许 `}` 换行后再写 elif / else（原来只认同一行的 `} elif {`）
+            while self._peek_continuation(("elseif", "elif")):
                 eln, cl = self._peek_ln_col()
                 self.consume()
                 ec = self.expr()
@@ -1144,7 +1248,7 @@ class Parser:
                 ebd = self._parse_block()
                 eif_list.append((ec, ebd))
             elsbd = []
-            if self._is_key("else"):
+            if self._peek_continuation("else"):
                 self.consume()
                 self._opt_colon()
                 elsbd = self._parse_block()
@@ -1286,46 +1390,43 @@ class Parser:
             trybd = self._parse_block()
             self._skip_fill()
             self.expect(TOK_KEY, "catch")
-            et, ev = None, None
-            self._skip_fill()
-            # v3.4：catch 后的变量可省略，也可加括号：catch { } / catch (e) { }
-            if self._is_op("("):
+            # 5.17.3：一个 try 可以挂多个 catch，按书写顺序匹配（原来只认一个）。
+            # 第一个 catch 仍由上面的 expect 保证必须存在，语义与旧版一致。
+            handlers = []
+            while True:
+                et, ev = self._parse_catch_head()
+                self._opt_colon()
+                catchbd = self._parse_block()
+                handlers.append((et, ev, catchbd))
+                self._skip_fill()
+                if not self._is_key("catch"):
+                    break
                 self.consume()
-                self._skip_fill()
-                first = self.expect(TOK_ID).value
-                self._skip_fill()
-                if self._is_op(","):
-                    self.consume()
-                    self._skip_fill()
-                    et = first
-                    ev = self.expect(TOK_ID).value
-                else:
-                    ev = first
-                self._skip_fill()
-                self.expect(TOK_OP, ")")
-            else:
-                nxt1 = self.peek()
-                if nxt1.type == TOK_ID:
-                    nxt2 = self.peek(1)
-                    if nxt2.type == TOK_ID:
-                        et = self.expect(TOK_ID).value
-                        ev = self.expect(TOK_ID).value
-                    elif nxt2.type == TOK_OP and nxt2.value == ",":
-                        et = self.expect(TOK_ID).value
-                        self.expect(TOK_OP, ",")
-                        ev = self.expect(TOK_ID).value
-                    else:
-                        ev = self.expect(TOK_ID).value
-            ev = ev or "__err"  # 省略变量时用内部名接收异常，catch 体照常执行
-            self._opt_colon()
-            catchbd = self._parse_block()
             finallybd = []
-            self._skip_fill()
-            if self._is_key("finally"):
+            if self._peek_continuation("finally"):
                 self.consume()
                 self._opt_colon()
                 finallybd = self._parse_block()
-            return TryCatch(trybd, et, ev, catchbd, finallybd, ln, cl)
+            et0, ev0, cb0 = handlers[0]
+            node = TryCatch(trybd, et0, ev0, cb0, finallybd, ln, cl)
+            # handlers 保持完整列表；其它后端只读 err_type/catch_body，即第一个 catch，
+            # 行为与 5.17.2 完全一致（多 catch 的解释器语义见 visit_TryCatch）。
+            node.handlers = handlers
+            return node
+
+        # 5.18.0（系统语言 S2）：raw 块——裸内存操作的唯一合法边界。
+        # 同为软关键字，只认 `raw {`，不增加关键字总量。
+        # 语义：块内允许 alloc/peek*/poke*/memzero/memcpy；块外一律编译期拒绝，
+        # 让"能直接改内存"这件事在源码里一眼可见、可 grep、可审计。
+        if t.type == TOK_ID and t.value == "raw" \
+                and self.peek(1).type == TOK_OP and self.peek(1).value == "{":
+            self.consume()                      # raw
+            bln, bcl = self._peek_ln_col()
+            self.consume()                      # {
+            body = self._brace_block(bln)
+            blk = Block(body, t.line, t.col)
+            blk.is_raw = True
+            return blk
 
         # v3.7：struct 是“显式字段记录”的语法糖：字段仍按声明顺序初始化，
         # 构造参数即字段名（struct Point { var x = 0 var y = 0 } → new Point(3, 4)）。

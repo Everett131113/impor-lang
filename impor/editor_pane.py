@@ -250,6 +250,7 @@ class EditorPane(tk.Frame):
         self._bind_events()
         self._mc_marks = []
         self._key_line_state = None
+        self._key_job = None
         self._key_ui_job = None
         self._status_job = None
         self._outline_job = None
@@ -272,11 +273,27 @@ class EditorPane(tk.Frame):
         self._sync_job = None
         self._curline_no = None
         self._curline_tag = None
+        self._scrolling = False
+        self._scroll_end_job = None
+        self._ln_map = {}
+        self._ln_deco = None
+        self._ln_span = None
+        self._ln_cur_items = []
+        self._map_lines_key = None
+        self._map_lines_cache = None
         self.text.insert("1.0", content)
         self.text.edit_reset()
         self.text.edit_modified(False)
-        self.after(50, self.highlight)
-        self.redraw_lineno()
+        # 5.17.3：首帧优先。大文档先把纯文本交给 Tk 画出来（这一步 Tk 只处理可见行），
+        # 行号和语法着色排到首帧之后——用户先看到内容，再看到颜色。
+        big_doc = len(content) > 120_000 or content.count("\n") > 1200
+        if big_doc:
+            # after(1) 而不是 after_idle：idle 会在首帧重绘之前就执行，等于没延后
+            self.after(1, self.redraw_lineno)
+            self.after(1, self.highlight)
+        else:
+            self.after(50, self.highlight)
+            self.redraw_lineno()
 
     # ---------- 标签 ----------
     def _configure_tags(self):
@@ -456,19 +473,61 @@ class EditorPane(tk.Frame):
 
     def _on_yscroll(self, first, last):
         self.scroll.set(first, last)
-        self.redraw_lineno()
+        # 滚动降级：滚动期间只做最便宜的跟随，缩略图视口、行号整屏重画、
+        # 可见区高亮补算都推到「停手 120ms」后一次性补齐。
+        self._scrolling = True
+        if getattr(self, "_scroll_end_job", None):
+            try:
+                self.after_cancel(self._scroll_end_job)
+            except Exception:
+                pass
+        self._scroll_end_job = self.after(120, self._end_scroll)
+        # 行号仍要跟着走（否则数字和正文错位），但合并到 40ms 一次；
+        # redraw_lineno 命中「纯滚动」快路径时只做一次 canvas move，约 1ms。
+        if getattr(self, "_ln_job", None):
+            try:
+                self.after_cancel(self._ln_job)
+            except Exception:
+                pass
+        self._ln_job = self.after(40, self.redraw_lineno)
         try:
             total = int(self.text.index("end-1c").split(".")[0])
-            if getattr(self, "_hl_range", None) is not None or total > 400:
+            # 滚动不改变文本，标签无需重打：只有可视区快要走出已着色区间时才补算
+            if self._need_highlight_for_view():
                 if getattr(self, "_vh_job", None):
-                    self.after_cancel(self._vh_job)
-                self._vh_job = self.after(80, self.highlight)
+                    try:
+                        self.after_cancel(self._vh_job)
+                    except Exception:
+                        pass
+                self._vh_job = self.after(150, self.highlight)
+        except Exception:
+            pass
+
+    def _end_scroll(self):
+        """滚动停手：补齐行号整屏与缩略图视口。"""
+        self._scroll_end_job = None
+        self._scrolling = False
+        try:
+            self.redraw_lineno()
         except Exception:
             pass
         try:
             self.minimap.redraw_view()
         except Exception:
             pass
+
+    def _need_highlight_for_view(self):
+        """可视区是否已超出上次高亮区间（留 30 行余量）。"""
+        rng = getattr(self, "_hl_range", None)
+        if rng is None:
+            return True
+        try:
+            t = self.text
+            top = int(t.index("@0,0").split(".")[0])
+            bottom = int(t.index("@0,%d" % max(1, t.winfo_height())).split(".")[0])
+        except Exception:
+            return True
+        return top < rng[0] + 30 or bottom > rng[1] - 30
 
     def _on_modified(self, e=None):
         if self._suspend:
@@ -514,7 +573,7 @@ class EditorPane(tk.Frame):
             pass
 
     def _on_key(self, e=None):
-        """按键热路径：只做常数级标记，绘制/状态栏/大纲全部推到空闲帧。"""
+        """按键热路径：只做常数级标记，绘制/状态栏/大纲全部合并到一个 30ms 任务。"""
         try:
             line = int(self.text.index("insert").split(".")[0])
             total = int(self.text.index("end-1c").split(".")[0])
@@ -523,36 +582,17 @@ class EditorPane(tk.Frame):
         state = (line, total)
         if state != getattr(self, "_key_line_state", None):
             self._key_line_state = state
-            self._update_current_line()
-            if self._key_ui_job:
-                try:
-                    self.after_cancel(self._key_ui_job)
-                except Exception:
-                    pass
-            self._key_ui_job = self.after_idle(self._flush_key_ui)
-        if self._status_job:
+        # 旧版一次按键要 cancel+after 四组定时器（行号/状态栏/括号/大纲），
+        # 相当于每键 8 次 Tcl 往返；现在只维护一个合并任务。
+        if self._key_job:
             try:
-                self.after_cancel(self._status_job)
+                self.after_cancel(self._key_job)
             except Exception:
                 pass
-        self._status_job = self.after(50, self._flush_status)
-        if self._outline_job:
-            try:
-                self.after_cancel(self._outline_job)
-            except Exception:
-                pass
-        self._outline_job = self.after(500, self._flush_outline)
+        self._key_job = self.after(30, self._flush_key_all)
 
         keysym = getattr(e, "keysym", "") if e is not None else ""
         char = getattr(e, "char", "") if e is not None else ""
-        if char in "()[]{}" or keysym in ("BackSpace", "Delete", "Left", "Right", "Up", "Down", "Home", "End"):
-            if self._bracket_job:
-                try:
-                    self.after_cancel(self._bracket_job)
-                except Exception:
-                    pass
-            self._bracket_job = self.after_idle(self._flush_bracket)
-
         if e is not None and getattr(self, "auto_complete", False) and (
                 char.isalnum() or char in "_、" or keysym in ("BackSpace", "Delete")):
             if self._completion_job:
@@ -568,6 +608,28 @@ class EditorPane(tk.Frame):
                 except Exception:
                     pass
             self._param_job = self.after(20, self._flush_param_hint)
+
+    def _flush_key_all(self):
+        """按键合并任务：光标行高亮、行号、括号匹配、状态栏一次做完。"""
+        self._key_job = None
+        try:
+            self._update_current_line()
+        except Exception:
+            pass
+        try:
+            self.redraw_lineno()
+        except Exception:
+            pass
+        try:
+            self._match_bracket()
+        except Exception:
+            pass
+        try:
+            self.app.update_status()
+        except Exception:
+            pass
+        if self._outline_job is None:
+            self._outline_job = self.after(400, self._flush_outline)
 
     def _flush_key_ui(self):
         self._key_ui_job = None
@@ -1065,11 +1127,12 @@ class EditorPane(tk.Frame):
         except Exception:
             rows = []
         want_hint = bool(getattr(self.app, "inlay_hints", True)) and not getattr(self, "_large_file", False)
-        hints = []
         if want_hint:
+            hint_key = []
             for ln in range(top, bottom + 1):
                 k = ln - top
-                hints.append(self._inlay_type(ln, rows[k] if k < len(rows) else ""))
+                hint_key.append(self._inlay_type(ln, rows[k] if k < len(rows) else ""))
+            hints = hint_key
         else:
             hints = [""] * (bottom - top + 1)
         diag = {}
@@ -1084,68 +1147,105 @@ class EditorPane(tk.Frame):
         cov_target = getattr(self.app, "_coverage_target", None)
         cov_ok = bool(cov and cov_target and self.path and
                       os.path.abspath(cov_target) == os.path.abspath(self.path))
-        # 内容不变就不重建 Canvas：整屏 delete+create 一屏 40 个图元约 4ms
-        sig = (top, bottom, cur, total, y0, yb, cw, ch, cov_ok, cov_offset,
-               tuple(hints), tuple(sorted(diag.items())),
-               tuple(sorted(self.breakpoints)), tuple(sorted(self._folded)),
-               tuple(sorted(getattr(self, "test_fails", ()) or ())),
-               self._exec_line,
-               id(cov) if cov_ok else 0)
-        if sig == getattr(self, "_lineno_sig", None):
-            return
-        self._lineno_sig = sig
-
+        # 装饰签名：不含滚动位置和光标行。只要装饰没变，纯滚动就不必重建整屏。
+        deco = (cw, ch, want_hint, cov_ok, cov_offset, tuple(sorted(diag.items())),
+                tuple(sorted(self.breakpoints)), tuple(sorted(self._folded)),
+                tuple(sorted(getattr(self, "test_fails", ()) or ())), self._exec_line,
+                id(cov) if cov_ok else 0, total)
+        if (deco == self._ln_deco and self._ln_span and self._ln_map and y0 >= 0
+                and not getattr(self.app, "word_wrap", False)):
+            span_top, span_bottom, span_y0 = self._ln_span
+            if span_bottom >= top and span_top <= bottom:
+                # —— 纯滚动快路径：整体平移 + 只补新露出/删掉滚出的行 ——
+                dy = y0 - span_y0
+                if dy:
+                    c.move("all", 0, dy)
+                for ln in [x for x in self._ln_map if x < top or x > bottom]:
+                    for item in self._ln_map.pop(ln):
+                        c.delete(item)
+                new_lines = [ln for ln in range(top, bottom + 1) if ln not in self._ln_map]
+                self._ln_draw(new_lines, diag, cov_exec, cov_ok, cov, cov_offset,
+                              hints, top, want_hint)
+                self._ln_span = (top, bottom, y0)
+                self._ln_cursor(cur, cw, ch)
+                return
+        # —— 全量重建 ——
+        self._ln_map = {}
+        self._ln_span = (top, bottom, y0)
+        self._ln_deco = deco
         c.delete("all")
         c.create_line(cw - 1, 0, cw - 1, ch, fill=THEME["border_soft"])
+        self._ln_draw(list(range(max(1, top), bottom + 1)), diag, cov_exec, cov_ok, cov,
+                      cov_offset, hints, top, want_hint)
+        self._ln_cursor(cur, cw, ch)
+
+    def _ln_cursor(self, cur, cw, ch):
+        """光标行高亮单独一组图元：换行/移光标只动这一组，不重建整屏。"""
+        c = self.lineno
+        for item in getattr(self, "_ln_cur_items", []):
+            try:
+                c.delete(item)
+            except Exception:
+                pass
+        self._ln_cur_items = []
+        if cur < 1:
+            return
+        info = self.text.dlineinfo(f"{cur}.0")
+        if not info:
+            return
+        y, hh = info[1], info[3]
+        self._ln_cur_items = [
+            c.create_rectangle(0, y, cw - 1, y + hh, fill=THEME["hover_soft"], width=0),
+            c.create_rectangle(0, y, 2, y + hh, fill=THEME["curline_mark"], width=0),
+            c.create_text(cw - 12, y + hh // 2, text=str(cur), anchor="e",
+                          fill=THEME["accent"], font=(self.app.mono, self.app.font_size - 1, "bold")),
+        ]
+
+    def _ln_draw(self, lines, diag, cov_exec, cov_ok, cov, cov_offset, hints, top, want_hint):
+        """按行画行号与左侧装饰，并把生成的图元登记到 _ln_map[行号]，供快路径平移复用。"""
+        c = self.lineno
+        t = self.text
         mono = self.app.mono
         fsize = self.app.font_size
-        for ln in range(max(1, top), bottom + 1):
+        cw = max(c.winfo_width(), 92 if getattr(self.app, "inlay_hints", True) else 62)
+        for ln in lines:
             info = t.dlineinfo(f"{ln}.0")
             if not info:
                 continue
             y, hh = info[1], info[3]
+            items = []
             if ln == self._exec_line:
-                c.create_text(21, y + hh / 2, text="▶", anchor="w", fill=THEME["green"],
-                              font=(mono, fsize - 2, "bold"))
+                items.append(c.create_text(21, y + hh / 2, text="▶", anchor="w", fill=THEME["green"],
+                                           font=(mono, fsize - 2, "bold")))
             if ln in self.breakpoints:
                 cond = ln in getattr(self, "bp_conditions", {})
-                c.create_oval(7, y + hh / 2 - 4, 15, y + hh / 2 + 4,
-                              fill=THEME["red"], outline=THEME["yellow"] if cond else "",
-                              width=1 if cond else 0)
+                items.append(c.create_oval(7, y + hh / 2 - 4, 15, y + hh / 2 + 4,
+                                           fill=THEME["red"], outline=THEME["yellow"] if cond else "",
+                                           width=1 if cond else 0))
             if ln in getattr(self, "test_fails", ()):
-                c.create_text(6, y + hh / 2, text="✖", anchor="w", fill=THEME["red"],
-                              font=(mono, max(7, fsize - 2), "bold"))
+                items.append(c.create_text(6, y + hh / 2, text="✖", anchor="w", fill=THEME["red"],
+                                           font=(mono, max(7, fsize - 2), "bold")))
             if ln in self._fold_ranges:
-                c.create_text(25, y + hh / 2,
-                              text="▾" if ln in self._folded else "▸",
-                              anchor="w", fill=THEME["accent"],
-                              font=(mono, fsize - 2, "bold"))
-            if ln == cur:
-                c.create_rectangle(0, y, cw - 1, y + hh, fill=THEME["hover_soft"], width=0)
-                c.create_rectangle(0, y, 2, y + hh, fill=THEME["curline_mark"], width=0)
-            # 3.2.3 覆盖率行号栏：绿=命中，红=可执行但未命中
+                items.append(c.create_text(25, y + hh / 2,
+                                           text="▾" if ln in self._folded else "▸",
+                                           anchor="w", fill=THEME["accent"],
+                                           font=(mono, fsize - 2, "bold")))
             if cov_ok and (ln - cov_offset) in cov_exec:
                 hit = (cov or {}).get(ln - cov_offset, 0)
-                c.create_rectangle(3, y + 1, 5, y + max(2, hh - 1),
-                                   fill=THEME["green"] if hit else THEME["red"], width=0)
-            # 3.2.3 诊断标记：错误红色下划线，警告黄色下划线
+                items.append(c.create_rectangle(3, y + 1, 5, y + max(2, hh - 1),
+                                                fill=THEME["green"] if hit else THEME["red"], width=0))
             if ln in diag:
-                c.create_rectangle(6, y + max(1, hh - 2), cw - 14, y + max(1, hh - 1),
-                                   fill=THEME["red"] if diag[ln] == "err" else THEME["yellow"], width=0)
+                items.append(c.create_rectangle(6, y + max(1, hh - 2), cw - 14, y + max(1, hh - 1),
+                                                fill=THEME["red"] if diag[ln] == "err" else THEME["yellow"],
+                                                width=0))
             if want_hint:
-                hint = hints[ln - top] if ln - top < len(hints) else ""
+                hint = hints[ln - top] if 0 <= ln - top < len(hints) else ""
                 if hint:
-                    c.create_text(cw - 38, y + hh // 2, text=hint, anchor="e",
-                                  fill=THEME["doc"],
-                                  font=(mono, max(7, fsize - 3)))
-            if ln == cur:
-                c.create_text(cw - 12, y + hh // 2, text=str(ln), anchor="e",
-                              fill=THEME["accent"],
-                              font=(mono, fsize - 1, "bold"))
-            else:
-                c.create_text(cw - 12, y + hh // 2, text=str(ln), anchor="e",
-                              fill=THEME["muted_dim"],
-                              font=(mono, fsize - 1))
+                    items.append(c.create_text(cw - 38, y + hh // 2, text=hint, anchor="e",
+                                               fill=THEME["doc"], font=(mono, max(7, fsize - 3))))
+            items.append(c.create_text(cw - 12, y + hh // 2, text=str(ln), anchor="e",
+                                       fill=THEME["muted_dim"], font=(mono, fsize - 1)))
+            self._ln_map[ln] = items
 
     # ---------- 高亮 ----------
     def highlight(self, start_line=None, end_line=None):

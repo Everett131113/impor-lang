@@ -718,6 +718,129 @@ def _parse_query(qs) {
     return out
 }
 
+# ---------- multipart/form-data ----------
+#
+# 取舍写在前面：这一层只做「文本安全」的 multipart。
+# - 文本字段（name= 无 filename=）和文本文件部件（CSV/JSON/txt 这类）直接解出来；
+# - 真二进制部件（PNG/ZIP 含 NUL）交给 httpdbin 的 body_file 通道按原始字节落盘，
+#   不走这里的字符串往返 —— fileread 遇 NUL 会截断，这是运行时事实。
+# 边界串按 RFC 7578 取：--boundary 分隔、--boundary-- 结尾、部件头与正文之间空一行。
+
+# 取 s 的 [i, i+n) 一段；越界自动夹紧，返回 ""。strcut 越界会报错，所以统一走这里。
+def _mp_at(s, i, n) {
+    if i < 0 or i >= len(s) {
+        return ""
+    }
+    var e = i + n
+    if e > len(s) {
+        set e = len(s)
+    }
+    return strcut(s, i, e)
+}
+
+# 从 Content-Type 里抠 boundary。注意 boundary 大小写敏感，必须用原始头值，
+# 不能用小写后的那份去做比较。
+def _mp_boundary(ctype) {
+    var at = strfind(ctype, "boundary=")
+    if at < 0 {
+        return ""
+    }
+    var v = trim(strcut(ctype, at + 9, len(ctype)))
+    if len(v) > 1 and strcut(v, 0, 1) == "\"" {
+        set v = strcut(v, 1, len(v))
+        var q = strfind(v, "\"")
+        if q >= 0 {
+            set v = strcut(v, 0, q)
+        }
+        return trim(v)
+    }
+    var semi = strfind(v, ";")
+    if semi >= 0 {
+        set v = strcut(v, 0, semi)
+    }
+    return trim(v)
+}
+
+# 取部件头里的 name="xxx" / filename="xxx"；没有返回 ""
+def _mp_attr(head, key) {
+    var k = key + "=\""
+    var at = strfind(head, k)
+    if at < 0 {
+        return ""
+    }
+    var start = at + len(k)
+    var end = strfind(head, "\"", start)
+    if end < 0 {
+        return strcut(head, start, len(head))
+    }
+    return strcut(head, start, end)
+}
+
+# 取部件头里某一行的值（行名小写比较）。Content-Type 这种没有引号的字段走这里。
+def _mp_header(head, name) {
+    for line in strlines(head) {
+        var at = strfind(line, ":")
+        if at > 0 {
+            if lower(trim(strcut(line, 0, at))) == name {
+                return trim(strcut(line, at + 1, len(line)))
+            }
+        }
+    }
+    return ""
+}
+
+# 解析 multipart/form-data 正文，返回 {"fields": {...}, "files": [...]}。
+# files 每项：{"name","filename","ctype","data"}，data 是文本（文本安全的情形）。
+export def multipart_parse(body, ctype) {
+    var fields = { }
+    var files = []
+    var boundary = _mp_boundary(ctype)
+    if len(boundary) == 0 or len(body) == 0 {
+        return { "fields": fields, "files": files }
+    }
+    var delim = "--" + boundary
+    var pos = strfind(body, delim, 0)
+    while pos >= 0 {
+        var p = pos + len(delim)
+        if _mp_at(body, p, 2) == "--" {
+            break
+        }
+        if _mp_at(body, p, 2) == "\r\n" {
+            set p = p + 2
+        }
+        var nxt = strfind(body, delim, p)
+        if nxt < 0 {
+            break
+        }
+        var raw = strcut(body, p, nxt)
+        var rlen = len(raw)
+        if rlen >= 2 and strcut(raw, rlen - 2, rlen) == "\r\n" {
+            set raw = strcut(raw, 0, rlen - 2)
+        }
+        var sep = strfind(raw, "\r\n\r\n")
+        var head = raw
+        var data = ""
+        if sep >= 0 {
+            set head = strcut(raw, 0, sep)
+            set data = strcut(raw, sep + 4, len(raw))
+        }
+        var name = _mp_attr(head, "name")
+        if len(name) > 0 {
+            var filename = _mp_attr(head, "filename")
+            if len(filename) > 0 {
+                files = arrappend(files, {
+                    "name": name, "filename": filename,
+                    "ctype": _mp_header(head, "content-type"), "data": data
+                })
+            } else {
+                fields[name] = data
+            }
+        }
+        set pos = nxt
+    }
+    return { "fields": fields, "files": files }
+}
+
 # 读一个完整请求；nil 表示连接该关了（对端关了 / 超时 / 报文不合法）
 def _read_line(c, rest) {
     while strfind(rest, "\r\n") < 0 {
@@ -939,9 +1062,15 @@ def _read_request(c) {
     }
 
     var form = { }
-    var ctype = lower(to_str(json.get(headers, "content-type", "")))
+    var files = []
+    var raw_ctype = to_str(json.get(headers, "content-type", ""))
+    var ctype = lower(raw_ctype)
     if strfind(ctype, "application/x-www-form-urlencoded") >= 0 and len(body) > 0 {
         set form = _parse_query(body)
+    } else if strfind(ctype, "multipart/form-data") >= 0 and len(body) > 0 {
+        var mp = multipart_parse(body, raw_ctype)
+        set form = mp["fields"]
+        set files = mp["files"]
     }
 
     return {
@@ -954,6 +1083,7 @@ def _read_request(c) {
         "cookies": cookies,
         "body": body,
         "form": form,
+        "files": files,
         "version": version,
         "peer": sock.peer(c),
         "params": { },

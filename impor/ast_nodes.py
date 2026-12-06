@@ -375,6 +375,10 @@ class TryCatch(AST):
         self.finally_body = fb
         self.lineno = lineno
         self.col = col
+        # 多 catch（5.17.3）：[(err_type|None, err_var, catch_body), ...]，按书写顺序匹配。
+        # 空列表表示"单 catch 老路径"，此时上面对 err_type/err_var/catch_body 才是权威，
+        # 其它后端（C / IR / NATIVE / transpiler）继续只读那三个字段，行为完全不变。
+        self.handlers = []
 
 class ClassDef(AST):
     def __init__(self, cn, bn, body, lineno=0, col=0, interfaces=None):

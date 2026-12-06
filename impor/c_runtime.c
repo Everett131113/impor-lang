@@ -233,6 +233,56 @@ static long long g_rt_arr_n = 0;
 typedef struct RtGcStr { char *s; int mark; struct RtGcStr *prev, *next; } RtGcStr;
 static RtGcStr *g_rt_str_head = NULL;
 static long long g_rt_str_n = 0;
+/* 5.28 诊断：v_str 是唯一的“新字符串”入口，每次 strdup + 登记，且不回收。
+   这里按长度分桶计数，用来回答「1 GB 是谁吃的」——只读计数器，不影响语义。 */
+static long long g_dbg_str_calls = 0;
+static long long g_dbg_str_bytes = 0;
+static long long g_dbg_b0 = 0, g_dbg_b1 = 0, g_dbg_b2 = 0;
+static long long g_dbg_b3 = 0, g_dbg_b4 = 0, g_dbg_b5 = 0;
+static long long g_dbg_b0b = 0, g_dbg_b1b = 0, g_dbg_b2b = 0;
+static long long g_dbg_b3b = 0, g_dbg_b4b = 0, g_dbg_b5b = 0;
+static void rt_dbg_str(size_t n) {
+    g_dbg_str_calls++;
+    g_dbg_str_bytes += (long long)n;
+    if (n <= 16) { g_dbg_b0++; g_dbg_b0b += (long long)n; }
+    else if (n <= 64) { g_dbg_b1++; g_dbg_b1b += (long long)n; }
+    else if (n <= 256) { g_dbg_b2++; g_dbg_b2b += (long long)n; }
+    else if (n <= 1024) { g_dbg_b3++; g_dbg_b3b += (long long)n; }
+    else if (n <= 8192) { g_dbg_b4++; g_dbg_b4b += (long long)n; }
+    else { g_dbg_b5++; g_dbg_b5b += (long long)n; }
+}
+/* 5.29 诊断：字符串 +（rt_add）的分配分布。v_str 只覆盖 strdup 那条路，
+   而 `set x = x + y` 走的是 rt_add 的 malloc，是 O(n^2) 累加的真实账单。 */
+static long long g_dbg_cat_n = 0, g_dbg_cat_bytes = 0, g_dbg_cat_max = 0;
+static long long g_dbg_c0 = 0, g_dbg_c1 = 0, g_dbg_c2 = 0, g_dbg_c3 = 0, g_dbg_c4 = 0;
+static long long g_dbg_c0b = 0, g_dbg_c1b = 0, g_dbg_c2b = 0, g_dbg_c3b = 0, g_dbg_c4b = 0;
+static void rt_dbg_cat(size_t n) {
+    g_dbg_cat_n++;
+    g_dbg_cat_bytes += (long long)n;
+    if ((long long)n > g_dbg_cat_max) g_dbg_cat_max = (long long)n;
+    if (n <= 64) { g_dbg_c0++; g_dbg_c0b += (long long)n; }
+    else if (n <= 1024) { g_dbg_c1++; g_dbg_c1b += (long long)n; }
+    else if (n <= 8192) { g_dbg_c2++; g_dbg_c2b += (long long)n; }
+    else if (n <= 65536) { g_dbg_c3++; g_dbg_c3b += (long long)n; }
+    else { g_dbg_c4++; g_dbg_c4b += (long long)n; }
+}
+/* 5.29 诊断：大拼接按“结果前缀”分组，直接指出是哪个累加器在吃内存。 */
+static struct { char key[40]; long long cnt, bytes; } g_dbg_cat_tab[24];
+static void rt_dbg_cat_big(size_t n, const char *s) {
+    int i, k;
+    if (n <= 65536) return;
+    for (i = 0; i < 24; i++)
+        if (g_dbg_cat_tab[i].cnt && strncmp(g_dbg_cat_tab[i].key, s, 24) == 0) {
+            g_dbg_cat_tab[i].cnt++; g_dbg_cat_tab[i].bytes += (long long)n; return;
+        }
+    for (i = 0; i < 24; i++)
+        if (!g_dbg_cat_tab[i].cnt) {
+            for (k = 0; k < 24 && s[k]; k++)
+                g_dbg_cat_tab[i].key[k] = (s[k] >= 32 && s[k] < 127) ? s[k] : '.';
+            g_dbg_cat_tab[i].key[k] = 0;
+            g_dbg_cat_tab[i].cnt = 1; g_dbg_cat_tab[i].bytes = (long long)n; return;
+        }
+}
 /* GC：对象 / 模块 / 堆闭包（静态 fob_* 不入表，由代码段长期持有）登记表 */
 static Obj *g_rt_obj_head = NULL;
 static long long g_rt_obj_n = 0;
@@ -284,6 +334,23 @@ static void rt_leak_report(void) {
     g_rt_leak_live = live;
     fprintf(stderr, "[leaks] 分配 %lld 次 / 释放 %lld 次 / 未释放 %lld 块\n",
             g_rt_allocs, g_rt_frees, live);
+    fprintf(stderr, "[strs ] v_str %lld 次 / %lld 字节\n", g_dbg_str_calls, g_dbg_str_bytes);
+    fprintf(stderr, "[strs ]   ≤16: %lld 次 %lld B\n", g_dbg_b0, g_dbg_b0b);
+    fprintf(stderr, "[strs ]   ≤64: %lld 次 %lld B\n", g_dbg_b1, g_dbg_b1b);
+    fprintf(stderr, "[strs ]  ≤256: %lld 次 %lld B\n", g_dbg_b2, g_dbg_b2b);
+    fprintf(stderr, "[strs ]   ≤1K: %lld 次 %lld B\n", g_dbg_b3, g_dbg_b3b);
+    fprintf(stderr, "[strs ]   ≤8K: %lld 次 %lld B\n", g_dbg_b4, g_dbg_b4b);
+    fprintf(stderr, "[strs ]   >8K: %lld 次 %lld B\n", g_dbg_b5, g_dbg_b5b);
+    fprintf(stderr, "[cat  ] 字符串+ %lld 次 / %lld 字节 / 单次最大 %lld B\n",
+            g_dbg_cat_n, g_dbg_cat_bytes, g_dbg_cat_max);
+    fprintf(stderr, "[cat  ]    ≤64: %lld 次 %lld B\n", g_dbg_c0, g_dbg_c0b);
+    fprintf(stderr, "[cat  ]   ≤1K: %lld 次 %lld B\n", g_dbg_c1, g_dbg_c1b);
+    fprintf(stderr, "[cat  ]   ≤8K: %lld 次 %lld B\n", g_dbg_c2, g_dbg_c2b);
+    fprintf(stderr, "[cat  ]  ≤64K: %lld 次 %lld B\n", g_dbg_c3, g_dbg_c3b);
+    fprintf(stderr, "[cat  ]   >64K: %lld 次 %lld B\n", g_dbg_c4, g_dbg_c4b);
+    { int i; for (i = 0; i < 24; i++) if (g_dbg_cat_tab[i].cnt)
+        fprintf(stderr, "[big  ] %6lld 次 %10lld B | %s\n",
+                g_dbg_cat_tab[i].cnt, g_dbg_cat_tab[i].bytes, g_dbg_cat_tab[i].key); }
     fflush(stderr);
 }
 static void rt_arr_reg(Arr *a) {
@@ -499,7 +566,7 @@ static void rt_print_snippet(void) {
 static const char *rt_diag_why(const char *t) {
     if (strcmp(t, "ZeroDivisionError") == 0) return "除数是 0，数学上没有定义，运行无法继续。";
     if (strcmp(t, "TypeError") == 0) return "操作数的类型不匹配；Impor 不做隐式类型转换。";
-    if (strcmp(t, "IndexError") == 0) return "下标超出了容器的有效范围（Impor 下标从 0 开始，-1 表示最后一项）。";
+    if (strcmp(t, "IndexError") == 0) return "下标超出了容器的有效范围（Impor 下标从 0 开始，不支持负数下标）。";
     if (strcmp(t, "KeyError") == 0) return "字典里没有这个键；读取前应先确认键存在。";
     if (strcmp(t, "ValueError") == 0) return "传入的值不符合该函数或操作的要求。";
     if (strcmp(t, "AttributeError") == 0) return "这个对象 / 类 / 实例上没有该属性。";
@@ -638,7 +705,7 @@ static Val v_null(void) { Val v; v.t = V_NULL; v.i = 0; return v; }
 static Val v_int(long long x) { Val v; v.t = V_INT; v.i = x; return v; }
 static Val v_float(double x) { Val v; v.t = V_FLOAT; v.f = x; return v; }
 static Val v_bool(int b) { Val v; v.t = V_BOOL; v.i = b ? 1 : 0; return v; }
-static Val v_str(const char *s) { Val v; v.t = V_STR; v.s = strdup(s ? s : ""); rt_str_reg(v.s); return v; }
+static Val v_str(const char *s) { Val v; v.t = V_STR; rt_dbg_str(s ? strlen(s) + 1 : 1); v.s = strdup(s ? s : ""); rt_str_reg(v.s); return v; }
 /* 接管一块已 malloc 的字符串缓冲并纳入 GC 登记（拼接/切分等自建缓冲路径用） */
 static Val rt_str_own(char *buf) { Val v; v.t = V_STR; v.s = buf; rt_str_reg(buf); return v; }
 /* v3.2：字符串字面量走驻留池（相同常量复用同一块内存；该指针不会被 rt_val_free 释放） */
@@ -1222,10 +1289,12 @@ static Val rt_add(Val a, Val b) {
         sa = a; sb = b;
         na = strlen(sa.s ? sa.s : ""); nb = strlen(sb.s ? sb.s : "");
         n = na + nb + 1;
+        rt_dbg_cat(n);
         buf = (char *)malloc(n);
         if (!buf) rt_abort("内存不足");
         memcpy(buf, sa.s ? sa.s : "", na);
         memcpy(buf + na, sb.s ? sb.s : "", nb + 1);
+        rt_dbg_cat_big(n, buf);
         return rt_str_own(buf);
     }
     if (a.t == V_FLOAT || b.t == V_FLOAT) return v_float(rt_num(a) + rt_num(b));
@@ -1516,7 +1585,19 @@ static Val rt_objget(Obj *o, const char *name) {
     if (!o) rt_abort("空对象访问属性");
     int k = obj_find(o, name);
     if (k >= 0) return o->fs[k].v;
-    rt_abort("对象无属性");
+    {
+        /* 5.17.1：报错带上"哪个对象、缺哪个名字"，否则读者只能靠猜。 */
+        static char _buf[256];
+        const char *cn = (o->cls_id >= 0 && o->cls_id < g_cls_n && g_cls_tab[o->cls_id])
+                             ? (g_cls_tab[o->cls_id]->disp ? g_cls_tab[o->cls_id]->disp
+                                                           : g_cls_tab[o->cls_id]->name)
+                             : "对象";
+        snprintf(_buf, sizeof(_buf),
+                 "%s 的实例没有属性 %s（检查拼写与大小写；类字段要在类里声明；"
+                 "若这是异常实例，消息在 .msg）",
+                 cn, name ? name : "");
+        rt_abort(_buf);
+    }
     return v_null();
 }
 static Val rt_objset(Obj *o, const char *name, Val v) {
@@ -1563,6 +1644,7 @@ static int mod_find(Mod *m, const char *name, Val *out) {
     }
     return 0;
 }
+static Val rt_type(Val v);
 static Val rt_getattr(Val self, const char *name) {
     if (self.t == V_OBJ) return rt_objget(self.o, name);
     if (self.t == V_DICT) return rt_dict_get(self, v_str(name));
@@ -1574,7 +1656,13 @@ static Val rt_getattr(Val self, const char *name) {
         rt_abort(buf);
         return v_null();
     }
-    rt_abort("这个值没有属性");
+    char buf[256];
+    Val _tv = rt_type(self);
+    snprintf(buf, sizeof(buf),
+             "%s 这个值没有属性 %s（属性名区分大小写；字典取键用 [\"%s\"]，不是 .%s）",
+             (_tv.t == V_STR && _tv.s) ? _tv.s : "值",
+             name ? name : "", name ? name : "", name ? name : "");
+    rt_abort(buf);
     return v_null();
 }
 static const Method *cls_methods(int cls_id) {

@@ -1,0 +1,6 @@
+fpu: idt + pic + pit(100Hz) ready
+fpu: 40 ticks of preemption, two streams each doing float work
+handler float accumulator: nonzero (handler really used xmm)
+stream1 float check: ok (acc - mirror == 1.0 after each step)
+stream2 float check: ok (acc - mirror == 1.0 after each step)
+xmm preserved across preemption: ok

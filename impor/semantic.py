@@ -228,6 +228,10 @@ class SemanticChecker(TypeChecker):
             ret = normalize_type(getattr(fn, "ret_type", ""))
             if ret in VOIDISH:
                 continue
+            # 5.17.1：interface 里的方法、abstract 方法本来就只有签名没有函数体，
+            # 报"没有 return"是噪音，还会把真正的契约错误（没实现）淹掉。
+            if getattr(fn, "is_abstract", False):
+                continue
             if _has_any(fn.body, (Return, Raise)):
                 continue
             self.diags.append(SemDiag(

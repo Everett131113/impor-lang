@@ -10,7 +10,6 @@ a = Analysis(
     datas=[
         ('VERSION', '.'),
         ('impor/c_runtime.c', 'impor'),
-        ('impor/std', 'impor/std'),
         ('impor/tcc', 'impor/tcc'),
         ('impor/assets/icons/impor.ico', 'impor/assets/icons'),
         ('impor-lang.ico', '.'),

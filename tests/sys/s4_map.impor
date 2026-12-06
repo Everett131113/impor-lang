@@ -1,0 +1,29 @@
+// S4 第三刀：定位、量尺寸、把文件当内存用。
+// 全部在同一份自建文件上闭环：写 6 字节 → stat 量大小 → lseek 跳位读 → 映射后直接读地址
+raw {
+    var fd = os_open("s4_c.txt", 577, 420)          // O_WRONLY|O_CREAT|O_TRUNC
+    os_write(fd, "abc123", 6)
+    os_close(fd)
+
+    // 1) stat：拿大小（偏移由编译器持有，不写在用户代码里）
+    var st = alloc(256)
+    var rc = os_stat("s4_c.txt", st)
+    print(rc)                 // 0
+    print(os_stat_size(st))   // 6
+
+    // 2) lseek：跳到第 3 字节再读，验证定位真的生效
+    var fd2 = os_open("s4_c.txt", 0, 0)
+    os_lseek(fd2, 3, 0)                             // SEEK_SET
+    var buf = alloc(16)
+    var n = os_read(fd2, buf, 3)
+    os_close(fd2)
+    print(n)                  // 3
+    print(peek8(buf))         // '1' = 49
+
+    // 3) 文件映射：不读，直接按地址取字节
+    var fd3 = os_open("s4_c.txt", 0, 0)
+    var m = os_mmap_file(fd3, 6, 0)
+    print(peek8(m))           // 'a' = 97
+    print(peek8(m + 5))       // '3' = 51
+}
+exit(0)

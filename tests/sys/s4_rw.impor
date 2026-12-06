@@ -1,0 +1,18 @@
+// S4 第二刀：写→读回，全链路自证。
+// 不依赖任何外部文件：自己创建、自己写入、自己读回、逐字节核对。
+// flags 577 = O_WRONLY(1) | O_CREAT(0x40) | O_TRUNC(0x200)
+raw {
+    var fd = os_open("s4_tmp.txt", 577, 420)      // 420 = 0644
+    var w = os_write(fd, "abc123", 6)
+    os_close(fd)
+    print(w)
+
+    var fd2 = os_open("s4_tmp.txt", 0, 0)          // O_RDONLY
+    var buf = alloc(64)
+    var n = os_read(fd2, buf, 63)
+    os_close(fd2)
+    print(n)
+    print(peek8(buf))        // 'a' = 97
+    print(peek8(buf + 5))    // '3' = 51
+}
+exit(0)

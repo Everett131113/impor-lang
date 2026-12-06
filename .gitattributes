@@ -1,0 +1,15 @@
+# 统一行尾：源码 LF，批处理 CRLF
+* text=auto
+*.py   text eol=lf
+*.impor text eol=lf
+*.md   text eol=lf
+*.c    text eol=lf
+*.h    text eol=lf
+*.bat  text eol=crlf
+*.cmd  text eol=crlf
+*.exe  binary
+*.dll  binary
+*.a    binary
+*.zip  binary
+*.png  binary
+*.ico  binary

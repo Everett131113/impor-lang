@@ -1,0 +1,689 @@
+// S7 · 第二刀：加载**真实产物**。k8 吃的是手搓的 218 字节 ELF（1 段、62 字节代码）；
+// 这一刀吃 `impor native build --elf` 的输出：3 个 PT_LOAD、360 KB、入口 0x404A5C，
+// 里面是完整的运行时（_start 读 argc/argv、print 走 write(1,buf,len)、退出走 exit_group）。
+//
+// 差的不是"能不能映射"，而是三件很具体的事：
+//   1. 多段：每个 PT_LOAD 都要按自己的 p_vaddr/p_filesz 铺，段与段之间不能串味；
+//   2. memsz > filesz 的部分必须清零（BSS），不清零就是"随机初始值的全局变量"；
+//   3. 入口不是 _start 风格的裸跳，而是 SysV 栈：rsp 上必须躺着 argc / argv / NULL。
+//      不给栈帧，_start 第一条 `mov rax,[rbp+8]` 就把垃圾当 argc。
+//
+// 系统调用这一侧也跟着升级成 Linux ABI：rax=1 write(fd,buf,len) / 9 mmap / 11 munmap / 231 exit_group。
+// 之前 k7/k9 里"rdi=一个字符"的写法是这个内核自己的土约定，真实产物不认。
+//
+// 5.32.0 起这一段又加了一层：低端 64 MB 从 2 MB 大页换成 4 KB 叶子 PTE，
+// 每个 PT_LOAD 按自己的 p_flags 定权限（代码 R+X、只读 R、数据 RW，后两者 NX）——
+// "加载器"和"把字节拷进去"的区别就在这一层。反面证明见 k11_wx。
+def kputc(c) {
+    raw {
+        var busy = 1
+        while busy == 1 {
+            if inb(0x3FD) % 64 >= 32 {
+                busy = 0
+            }
+        }
+        outb(0x3F8, c)
+    }
+}
+
+def kputs(s) {
+    raw {
+        var n = os_strlen(s)
+        var i = 0
+        while i < n {
+            outb(0x3F8, peek8(s + i))
+            i = i + 1
+        }
+    }
+}
+
+def kdig(v, p) {
+    var d = 0
+    while v >= p {
+        v = v - p
+        d = d + 1
+    }
+    if d < 10 {
+        kputc(48 + d)
+    } else {
+        kputc(55 + d)
+    }
+    return v
+}
+
+def khex(v) {
+    v = kdig(v, 0x10000000)
+    v = kdig(v, 0x1000000)
+    v = kdig(v, 0x100000)
+    v = kdig(v, 0x10000)
+    v = kdig(v, 0x1000)
+    v = kdig(v, 0x100)
+    v = kdig(v, 0x10)
+    v = kdig(v, 1)
+}
+
+def krem(a, m) {
+    while a >= m {
+        a = a - m
+    }
+    return a
+}
+
+def kquo(a, m) {
+    var q = 0
+    while a >= m {
+        a = a - m
+        q = q + 1
+    }
+    return q
+}
+
+var MBI = 0x67500
+var IDT = 0x65000
+var IDTR = 0x66000
+var SLOT_FRAME = 0x67000
+var SLOT_VEC = 0x67008
+var CUR_SLOT = 0x67010
+var GDT = 0x68000
+var GDTR = 0x68500
+var TSS = 0x69000
+var KSP = 0x67020
+
+// 用户栈放在 0x800000 往下（k10 的产物入口在 0x404A5C，栈要离它远一点）
+var USER_STACK_TOP = 0x800000
+var ARGV0_BUF = 0x5FF000
+var KSTACK3 = 0x5A0000
+
+// ---- 4 KB 页表池 ----
+// TSS 只占到 0x69067，往上到内核映像 0x100000 之间全是空的。32 张 PT × 4 KB = 128 KB，
+// 正好把 0..64 MB 铺满；64 MB 以上继续吃引导前缀留下的 2 MB 大页（那里没有用户态的东西）。
+var PT_BASE = 0x6A000
+var PT_COUNT = 32
+var LOW_LIMIT = 0x4000000
+
+// 链接器刻在映像第 0 页 0xF00 处的段表（magic + text[2] + rodata[2] + data[2]）
+var SEGTAB = 0x100F00
+var SEG_MAGIC = 0x5345475441423031
+
+var bytes_out = 0
+var heap_cur = 0x1000000
+var syscalls = 0
+var irq_probe = 0
+var mod_start = 0
+var mod_end = 0
+var entry = 0
+var segs = 0
+var seg_src = 0
+var seg_dst = 0
+var seg_n = 0
+var seg_z = 0
+var seg_i = 0
+var seg_flags = 5
+var seg_nx = 1
+var user_sp = 0
+
+def kgate(vec, addr, attr) {
+    var lo = krem(addr, 65536)
+    var hi = kquo(addr, 65536)
+    var mid = krem(hi, 65536)
+    var high = kquo(hi, 65536)
+    var w0 = lo + 0x08 * 65536 + attr * 0x10000000000 + mid * 0x1000000000000
+    raw {
+        poke64(IDT + vec * 16, w0)
+        poke64(IDT + vec * 16 + 8, high)
+    }
+}
+
+// ---- 4 KB 叶子 PTE ----
+// 中间三级（PML4 / PDPT / PD）一律带 U，真正的门禁放在叶子上：
+// x86 的规矩是"任何一级 U=0 就把整棵树对 CPL3 关死"，所以叶子才是开关。
+// flags 只取低三位（P=1 W=2 U=4），NX 单独走 nx 参数写高 32 位——
+// 0x8000000000000000 这类字面量在这个后端里一路是 i64，容易被当成负数，
+// 拆成"低半写地址+权限、高半写 0x80000000"既避开这个坑，也省一次 64 位加法。
+def umap(addr, flags, nx) {
+    var slot = PT_BASE + kquo(addr, 0x200000) * 0x1000 + kquo(krem(addr, 0x200000), 0x1000) * 8
+    var page = addr - krem(addr, 0x1000)
+    raw {
+        poke64(slot, page + flags)
+        if nx == 1 {
+            poke32(slot + 4, 0x80000000)
+        }
+    }
+}
+
+// 半开区间 [a, b) 里的每一页都按同一套权限铺（b 必须大于 a，边界自己算好）
+def umap_range(a, b, flags, nx) {
+    var p = a - krem(a, 0x1000)
+    while p < b {
+        umap(p, flags, nx)
+        p = p + 0x1000
+    }
+}
+
+// 拆一页：把 PTE 整个写 0。之后任何一次访问都是 #PF，err 里 P=0——
+// 这和"映射着但不许访问"（P=1、W/U 位不全）是两种完全不同的错，日志里一眼能分开。
+def unmap(addr) {
+    var slot = PT_BASE + kquo(addr, 0x200000) * 0x1000 + kquo(krem(addr, 0x200000), 0x1000) * 8
+    raw {
+        poke64(slot, 0)
+    }
+}
+
+def unmap_range(a, b) {
+    var p = a - krem(a, 0x1000)
+    while p < b {
+        unmap(p)
+        p = p + 0x1000
+    }
+}
+
+// ---- 把 0..64 MB 从 2 MB 大页换成 4 KB 页 ----
+// 顺序是这套东西唯一的讲究：**先填满 PT，再翻 PD**。翻的那一刻 TLB 里还是老的
+// 2 MB 项，新旧映射指向同一片物理内存，所以正在跑的这一段代码不会在半路踩空。
+// 内层给的是 P|RW、U=0、可执行——内核自己的页；要开给用户的页，事后用 umap 单独改。
+def p4build() {
+    var mi = 0
+    var pt = 0
+    var a = 0
+    var j = 0
+    raw {
+        while mi < PT_COUNT {
+            pt = PT_BASE + mi * 0x1000
+            a = mi * 0x200000
+            j = 0
+            while j < 512 {
+                poke64(pt + j * 8, a + 3)
+                a = a + 0x1000
+                j = j + 1
+            }
+            poke64(0x62000 + mi * 8, pt + 7)   // P|RW|U：叶子自己把关
+            mi = mi + 1
+        }
+        tlb_flush()
+    }
+}
+
+def k_irq() {
+    var frame = 0
+    var vec = 0
+    raw {
+        frame = peek64(SLOT_FRAME)
+        vec = peek64(SLOT_VEC)
+    }
+    if vec == 129 {
+        var num = 0
+        var a0 = 0
+        var a1 = 0
+        var a2 = 0
+        var from_cs = 0
+        raw {
+            num = peek64(frame + 112)      // rax = 调用号
+            a0 = peek64(frame + 80)        // rdi
+            a1 = peek64(frame + 88)        // rsi
+            a2 = peek64(frame + 96)        // rdx
+            from_cs = peek64(frame + 136)
+        }
+        if krem(from_cs, 4) != 3 {
+            kputs("syscall from non-ring3, cs=0x")
+            khex(from_cs)
+            kputs("\n")
+            raw {
+                outb(0xF4, 6)
+            }
+            while 1 {
+            }
+        }
+        if num == 1 {
+            // write(fd, buf, len)：真实产物的 print 走这条，fd=1/2 都是串口
+            var i = 0
+            var n = a2
+            while i < n {
+                raw {
+                    kputc(peek8(a1 + i))
+                }
+                i = i + 1
+            }
+            bytes_out = bytes_out + n
+            syscalls = syscalls + 1
+            raw {
+                poke64(frame + 112, a2)     // 返回值 = 字节数
+            }
+            return frame
+        }
+        if num == 9 {
+            // mmap(addr, len, prot, flags, fd, off)：运行时给堆要内存。
+            // 还是最土但最诚实的 bump 分配（从 16 MB 往上切，addr 参数不管），
+            // 但粒度从 2 MB 变成 4 KB，权限也真的照 prot 给了：
+            // PROT_WRITE→可写、PROT_EXEC→可执行，其余一律 NX。
+            // 切过 64 MB 页表池就是越界，返回 -1——宁可让进程拿到错误，
+            // 也不把一张没登记的页表项当成"内存"发出去。
+            var len = a1
+            var p = heap_cur
+            var end = p + len
+            var i = 0
+            var fl = 5
+            var nx = 1
+            if a2 % 4 >= 2 {
+                fl = 7
+            }
+            if a2 % 8 >= 4 {
+                nx = 0
+            }
+            if end > LOW_LIMIT {
+                kputs("\nmmap: out of heap, asked 0x")
+                khex(end)
+                kputs("\n")
+                raw {
+                    poke64(frame + 112, 0 - 1)
+                }
+                syscalls = syscalls + 1
+                return frame
+            }
+            raw {
+                // 清零：malloc 回来的内存里有上一个进程的残留是安全 bug，不是性能问题
+                while i + 8 <= len {
+                    poke64(p + i, 0)
+                    i = i + 8
+                }
+                while i < len {
+                    poke8(p + i, 0)
+                    i = i + 1
+                }
+            }
+            umap_range(p, end, fl, nx)
+            heap_cur = kquo(end + 0xFFF, 0x1000) * 0x1000
+            raw {
+                tlb_flush()
+                poke64(frame + 112, p)
+            }
+            syscalls = syscalls + 1
+            return frame
+        }
+        if num == 11 {
+            // munmap(addr, len)：现在真的拆。以前这里是"直接承认成功"，
+            // 因为映射粒度是 2 MB、拆不动。有了 4 KB 叶子就必须拆——
+            // 一个嘴上说释放了、其实还通着的地址，是留给"释放后使用"的活门。
+            // 还没做的：拆掉的页不回收（bump 分配器没有 free list）。
+            unmap_range(a0, a0 + a1)
+            syscalls = syscalls + 1
+            raw {
+                tlb_flush()
+                poke64(frame + 112, 0)
+            }
+            return frame
+        }
+        if num == 231 {
+            // exit_group：真实产物的出口
+            kputs("\nreal: program exited, status=")
+            khex(a0)
+            kputs(" bytes=")
+            khex(bytes_out)
+            kputs(" syscalls=")
+            khex(syscalls)
+            kputs("\n")
+            if bytes_out == 14 {
+                kputs("real: an impor native build product ran at cpl3: ok\n")
+                raw {
+                    outb(0xF4, 0)
+                }
+            } else {
+                kputs("real: FAILED (expected the 14-byte greeting)\n")
+                raw {
+                    outb(0xF4, 5)
+                }
+            }
+            while 1 {
+            }
+        }
+        if num == 60 {
+            kputs("\nreal: exit(60) status=")
+            khex(a0)
+            kputs("\n")
+            raw {
+                outb(0xF4, 5)
+            }
+            while 1 {
+            }
+        }
+        kputs("unknown syscall ")
+        khex(num)
+        kputs("\n")
+        raw {
+            outb(0xF4, 8)
+        }
+        while 1 {
+        }
+    }
+    kputs("unexpected vector ")
+    khex(vec)
+    raw {
+        kputs("\n  cs=0x")
+        khex(peek64(frame + 136))
+        kputs(" rip=0x")
+        khex(peek64(frame + 128))
+        kputs(" err=0x")
+        khex(peek64(frame + 120))
+        kputs("\n")
+    }
+    raw {
+        outb(0xF4, 3)
+    }
+    while 1 {
+    }
+}
+
+if irq_probe == 1 {
+    k_irq()
+}
+
+raw {
+    kgate(8, isr_addr(8), 0x8E)
+    kgate(13, isr_addr(13), 0x8E)
+    kgate(14, isr_addr(14), 0x8E)
+    kgate(32, isr_addr(32), 0x8E)
+    kgate(128, isr_addr(128), 0xEE)
+    poke16(IDTR, 4095)
+    poke64(IDTR + 2, IDT)
+    lidt(IDTR)
+}
+
+// PIC 重映射 + 全屏蔽：不做的后果见 docs/内核-快速系统调用-5.30.md 第 5 节
+raw {
+    outb(0x20, 0x11)
+    outb(0xA0, 0x11)
+    outb(0x21, 0x20)
+    outb(0xA1, 0x28)
+    outb(0x21, 0x04)
+    outb(0xA1, 0x02)
+    outb(0x21, 0x01)
+    outb(0xA1, 0x01)
+    outb(0x21, 0xFF)
+    outb(0xA1, 0xFF)
+}
+
+raw {
+    poke64(GDT + 0x00, 0)
+    poke64(GDT + 0x08, 0x00AF9A000000FFFF)
+    poke64(GDT + 0x10, 0x00CF92000000FFFF)
+    poke64(GDT + 0x18, 0x00AFFA000000FFFF)
+    poke64(GDT + 0x20, 0x00CFF2000000FFFF)
+    poke64(GDT + 0x28, 0x0000890690000067)
+    poke64(GDT + 0x30, 0)
+    poke16(GDTR, 55)
+    poke64(GDTR + 2, GDT)
+}
+
+raw {
+    var i = 0
+    while i < 13 {
+        poke64(TSS + i * 8, 0)
+        i = i + 1
+    }
+    poke32(TSS + 4, KSTACK3)
+    poke16(TSS + 102, 104)
+    poke64(CUR_SLOT, 1)
+}
+
+raw {
+    lgdt(GDTR)
+    ltr(0x28)
+}
+
+raw {
+    poke64(KSP, KSTACK3)
+}
+
+var sentry = 0
+raw {
+    sentry = syscall_enable()
+}
+
+// ---- 先把低端 64 MB 换成 4 KB 页，再谈"每段各自的权限" ----
+// 引导前缀只给 2 MB 大页，一个 2 MB 页里躺着产物段、FXSAVE 区、ring3 栈顶槽三家人；
+// 粒度不细，"代码段只读可执行 / 数据段不可执行"根本无从谈起。这一步是后面的前提。
+raw {
+    p4build()
+}
+
+// ---- 内核先收自己的权（5.34.0）----
+// 段边界只有链接器知道，它把三段写进映像第 0 页 0xF00 处。读出来按页收：
+// .text 只读可执行、.rodata 只读不可执行、.data 可写不可执行。
+// 收完再开 WP，内核自己写 .text 也会 #PF——这是"内核也守 W^X"的意思。
+// 反面全过程（含 cr2 断言）见 k13_ktext。
+var seg_magic = 0
+var seg_ok = 0
+var seg_t0 = 0
+var seg_t1 = 0
+var seg_r0 = 0
+var seg_r1 = 0
+var seg_d0 = 0
+var seg_d1 = 0
+
+raw {
+    seg_magic = peek64(SEGTAB)
+    if seg_magic == SEG_MAGIC {
+        seg_t0 = peek64(SEGTAB + 8)
+        seg_t1 = peek64(SEGTAB + 16)
+        seg_r0 = peek64(SEGTAB + 24)
+        seg_r1 = peek64(SEGTAB + 32)
+        seg_d0 = peek64(SEGTAB + 40)
+        seg_d1 = peek64(SEGTAB + 48)
+        if seg_t1 == seg_r0 {
+            if seg_r1 == seg_d0 {
+                seg_ok = 1
+            }
+        }
+    }
+}
+if seg_ok != 1 {
+    kputs("real: FAILED — 内核段表缺失或边界不连续\n")
+    raw {
+        outb(0xF4, 7)
+    }
+    while 1 {
+    }
+}
+
+def kself() {
+    raw {
+        umap_range(seg_t0, seg_t1, 1, 0)       // .text   P，可执行
+        umap_range(seg_r0, seg_r1, 1, 1)       // .rodata P，NX
+        umap_range(seg_d0, seg_d1, 3, 1)       // .data   P|W，NX
+        umap_range(0x3F0000, 0x400000, 3, 1)   // 内核栈
+        umap_range(0x60000, 0x6A000, 3, 1)     // 页表区 + IDT/GDT/TSS 槽
+        umap_range(0x540000, 0x541000, 3, 1)   // FXSAVE
+        umap_range(0x5A0000, 0x5B0000, 3, 1)   // ring3 栈槽
+        tlb_flush()
+    }
+    kputs("real: kernel self w^x ok, .text 0x")
+    khex(seg_t0)
+    kputs("-0x")
+    khex(seg_t1)
+    kputs("\n")
+}
+
+raw {
+    kself()
+}
+
+// ---- 从 Multiboot 模块表里拿那个 ELF ----
+raw {
+    var mbi = peek64(MBI)
+    if mbi == 0 {
+        kputs("real: no multiboot info\n")
+        outb(0xF4, 4)
+        while 1 {
+        }
+    }
+    var cnt = kquo(peek64(mbi + 16), 0x100000000)
+    var mods = kquo(peek64(mbi + 20), 0x100000000)
+    if cnt == 0 {
+        kputs("real: no module (qemu -initrd)\n")
+        outb(0xF4, 4)
+        while 1 {
+        }
+    }
+    mod_start = peek64(mods) % 0x100000000
+    mod_end = kquo(peek64(mods), 0x100000000)
+    kputs("real: module 0x")
+    khex(mod_start)
+    kputs(" - 0x")
+    khex(mod_end)
+    kputs(", ...\n")
+
+    if peek64(mod_start) % 0x100000000 != 0x464C457F {
+        kputs("real: bad magic\n")
+        outb(0xF4, 4)
+        while 1 {
+        }
+    }
+    if peek8(mod_start + 4) != 2 {
+        kputs("real: not elf64\n")
+        outb(0xF4, 4)
+        while 1 {
+        }
+    }
+    if peek16(mod_start + 18) != 0x3E {
+        kputs("real: not x86-64\n")
+        outb(0xF4, 4)
+        while 1 {
+        }
+    }
+    entry = peek64(mod_start + 24)
+    var phoff = peek64(mod_start + 32)
+    var phnum = peek16(mod_start + 56)
+    var phent = peek16(mod_start + 54)
+    kputs("real: entry=0x")
+    khex(entry)
+    kputs(" phnum=")
+    khex(phnum)
+    kputs("\n")
+
+    var p = 0
+    while p < phnum {
+        var ph = mod_start + phoff + p * phent
+        var ptype = peek64(ph) % 0x100000000
+        if ptype == 1 {
+            var off = peek64(ph + 8)
+            var vaddr = peek64(ph + 16)
+            var filesz = peek64(ph + 32)
+            var memsz = peek64(ph + 40)
+            var pflags = peek32(ph + 4) % 8
+            // PF_X=1 PF_W=2 PF_R=4 → 叶子权限。
+            //   R+X（代码）：P|U，不写、可执行        → 0x5, nx=0
+            //   R+W（数据）：P|U|W，不可执行          → 0x7, nx=1
+            //   R  （只读）：P|U，不写、不可执行      → 0x5, nx=1
+            // 这就是 W^X：代码段写不进去、数据段跳不进去，两边的错各自立刻变成 #PF。
+            seg_flags = 5
+            seg_nx = 1
+            if pflags % 4 >= 2 {
+                seg_flags = 7
+            }
+            if pflags % 2 == 1 {
+                seg_nx = 0
+            }
+            kputs("real: PT_LOAD 0x")
+            khex(vaddr)
+            kputs(" filesz=0x")
+            khex(filesz)
+            kputs(" memsz=0x")
+            khex(memsz)
+            kputs(" flags=")
+            khex(pflags)
+            kputs("\n")
+            seg_src = mod_start + off
+            seg_dst = vaddr
+            seg_n = filesz
+            seg_z = memsz - filesz
+            // 一页对齐的段，源和目的都是 8 字节对齐，按 qword 搬：360 KB 少跑 8 倍
+            seg_i = 0
+            while seg_i + 8 <= seg_n {
+                poke64(seg_dst + seg_i, peek64(seg_src + seg_i))
+                seg_i = seg_i + 8
+            }
+            while seg_i < seg_n {
+                poke8(seg_dst + seg_i, peek8(seg_src + seg_i))
+                seg_i = seg_i + 1
+            }
+            seg_i = 0
+            while seg_i < seg_z {
+                poke8(seg_dst + seg_n + seg_i, 0)
+                seg_i = seg_i + 1
+            }
+            // 映射按页走：段边界本来就页对齐，但 memsz 不保证，
+            // 所以铺到 vaddr+memsz 为止（umap_range 会把起点先向下取整到页）
+            umap_range(vaddr, vaddr + memsz, seg_flags, seg_nx)
+            segs = segs + 1
+        }
+        p = p + 1
+    }
+    if segs == 0 {
+        kputs("real: no PT_LOAD\n")
+        outb(0xF4, 4)
+        while 1 {
+        }
+    }
+    // 用户栈：给 4 页（16 KB），可读写、不可执行——栈上不该有能执行的字节
+    umap_range(USER_STACK_TOP - 0x4000, USER_STACK_TOP, 7, 1)
+}
+
+// ---- 页表上面两级也要开放 ----
+// 4 级页表任何一级缺 U 位，CPL3 都走不进去，症状同样是 #PF err=0x5，
+// 而底下的叶子 PTE 看上去"明明已经给了权限"。
+raw {
+    if peek64(0x60000) % 8 < 4 {
+        poke64(0x60000, peek64(0x60000) + 4)
+    }
+    if peek64(0x61000) % 8 < 4 {
+        poke64(0x61000, peek64(0x61000) + 4)
+    }
+}
+
+// ---- SysV 入口栈：argc / argv[0] / NULL / NULL envp ----
+raw {
+    poke8(ARGV0_BUF, 0x69)
+    poke8(ARGV0_BUF + 1, 0x6D)
+    poke8(ARGV0_BUF + 2, 0x70)
+    poke8(ARGV0_BUF + 3, 0x6F)
+    poke8(ARGV0_BUF + 4, 0x72)
+    poke8(ARGV0_BUF + 5, 0)
+    user_sp = USER_STACK_TOP - 32
+    poke64(user_sp, 1)
+    poke64(user_sp + 8, ARGV0_BUF)
+    poke64(user_sp + 16, 0)
+    poke64(user_sp + 24, 0)
+    tlb_flush()
+}
+
+// 写完再收权：argv[0] 那串字符对用户只读、不可执行。
+// 这个"先写、后收权"的次序就是真内核的「先 map W 拷数据、再 mprotect 收权」——
+// WP 一开，把两步写反会当场 #PF，而不是"悄悄往只读页里写"（见下面 cr0.wp）。
+umap_range(ARGV0_BUF, ARGV0_BUF + 0x1000, 5, 1)
+
+// ---- CR0.WP：从这一刻起，ring0 写只读页同样 #PF ----
+// 位置极有讲究：所有"往用户页拷数据"的动作都在它之前，进 ring3 在它之后。
+// 前面那些拷贝之所以还能做，是因为那时候页还是内核 RW；收完权再开 WP，
+// 谁要是把次序搞反了，第一次写就炸——这正是这一行想留下的护栏。
+var cr0w = 0
+raw {
+    cr0w = cpu_wp_on()
+    tlb_flush()
+}
+kputs("real: cr0=0x")
+khex(cr0w)
+kputs(" (bit16 wp=1), w^x now holds for cpl0 too\n")
+
+kputs("real: 3-segment product mapped, argv frame at 0x")
+khex(user_sp)
+kputs(", syscall entry 0x")
+khex(sentry)
+kputs(", dropping to cpl3 ...\n")
+
+raw {
+    enter_user(entry, user_sp)
+}
+
+kputs("this line must never print\n")
+raw {
+    outb(0xF4, 9)
+}

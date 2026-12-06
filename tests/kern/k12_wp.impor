@@ -1,0 +1,289 @@
+// S7 · 第四刀：CR0.WP —— 让"只读"对内核自己也成立。
+//
+// k11 证明了 ring3 撞墙：写 R+X 页 → err=0x7，跳 NX 页 → err=0x15。
+// 但那张页表里 W=0 这件事，**对 CPL0 一直是无效的**：x86 的 CR0.WP 默认是 0，
+// 内核写只读页 CPU 装作没看见。也就是说上一刀的保护只挡住了用户态，
+// 内核自己任何一个野指针、任何一次"忘了先 mprotect 就拷段"，都照写不误。
+//
+// 这一刀把 WP 置上，并在同一个进程里演三件事：
+//   1. WP=0 时 ring0 往 R+X 页写一个字节 → 成功（这就是默认值的危险）
+//   2. WP=1 之后，内核照旧能写自己的页表页和 RW 页 → 没把自己锁死
+//   3. 同一个写动作再做一次 → #PF err=0x3（P|W，U=0：这是内核，不是用户）
+//
+// 第 3 步的 err 和 k11 的 0x7 差一个 U 位，正好是"同一个页、两种身份"的指纹。
+def kputc(c) {
+    raw {
+        var busy = 1
+        while busy == 1 {
+            if inb(0x3FD) % 64 >= 32 {
+                busy = 0
+            }
+        }
+        outb(0x3F8, c)
+    }
+}
+
+def kputs(s) {
+    raw {
+        var n = os_strlen(s)
+        var i = 0
+        while i < n {
+            outb(0x3F8, peek8(s + i))
+            i = i + 1
+        }
+    }
+}
+
+def kdig(v, p) {
+    var d = 0
+    while v >= p {
+        v = v - p
+        d = d + 1
+    }
+    if d < 10 {
+        kputc(48 + d)
+    } else {
+        kputc(55 + d)
+    }
+    return v
+}
+
+def khex(v) {
+    v = kdig(v, 0x10000000)
+    v = kdig(v, 0x1000000)
+    v = kdig(v, 0x100000)
+    v = kdig(v, 0x10000)
+    v = kdig(v, 0x1000)
+    v = kdig(v, 0x100)
+    v = kdig(v, 0x10)
+    v = kdig(v, 1)
+}
+
+def krem(a, m) {
+    while a >= m {
+        a = a - m
+    }
+    return a
+}
+
+def kquo(a, m) {
+    var q = 0
+    while a >= m {
+        a = a - m
+        q = q + 1
+    }
+    return q
+}
+
+var IDT = 0x65000
+var IDTR = 0x66000
+var SLOT_FRAME = 0x67000
+var SLOT_VEC = 0x67008
+
+var CODE = 0x400000       // R+X
+var RODATA = 0x401000     // R，不可执行
+var DATA = 0x402000       // RW，不可执行
+var PT_BASE = 0x6A000
+var PT_COUNT = 32
+var irq_probe = 0
+var stage = 0
+
+def kgate(vec, addr, attr) {
+    var lo = krem(addr, 65536)
+    var hi = kquo(addr, 65536)
+    var mid = krem(hi, 65536)
+    var high = kquo(hi, 65536)
+    var w0 = lo + 0x08 * 65536 + attr * 0x10000000000 + mid * 0x1000000000000
+    raw {
+        poke64(IDT + vec * 16, w0)
+        poke64(IDT + vec * 16 + 8, high)
+    }
+}
+
+def umap(addr, flags, nx) {
+    var slot = PT_BASE + kquo(addr, 0x200000) * 0x1000 + kquo(krem(addr, 0x200000), 0x1000) * 8
+    var page = addr - krem(addr, 0x1000)
+    raw {
+        poke64(slot, page + flags)
+        if nx == 1 {
+            poke32(slot + 4, 0x80000000)
+        }
+    }
+}
+
+def p4build() {
+    var mi = 0
+    var pt = 0
+    var a = 0
+    var j = 0
+    raw {
+        poke64(0x60000, 0x61000 + 7)
+        poke64(0x61000, 0x62000 + 7)
+        while mi < PT_COUNT {
+            pt = PT_BASE + mi * 0x1000
+            a = mi * 0x200000
+            j = 0
+            while j < 512 {
+                poke64(pt + j * 8, a + 3)
+                a = a + 0x1000
+                j = j + 1
+            }
+            poke64(0x62000 + mi * 8, pt + 7)
+            mi = mi + 1
+        }
+        tlb_flush()
+    }
+}
+
+def k_irq() {
+    var frame = 0
+    var vec = 0
+    raw {
+        frame = peek64(SLOT_FRAME)
+        vec = peek64(SLOT_VEC)
+    }
+    if vec == 14 {
+        var cr2 = 0
+        var err = 0
+        var from_cs = 0
+        raw {
+            cr2 = cpu_cr2()
+            err = peek64(frame + 120)
+            from_cs = peek64(frame + 136)
+        }
+        if krem(from_cs, 4) != 0 {
+            kputs("wp: fault came from cpl>0, cs=0x")
+            khex(from_cs)
+            kputs("\n")
+            raw {
+                outb(0xF4, 6)
+            }
+            while 1 {
+            }
+        }
+        if err == 3 {
+            kputs("wp[3] ring0 write to r-x page -> #PF err=0x")
+            khex(err)
+            kputs(" cr2=0x")
+            khex(cr2)
+            kputs("\n")
+            kputs("wp: cr0.wp enforced for cpl0 too: ok\n")
+            raw {
+                outb(0xF4, 0)
+            }
+            while 1 {
+            }
+        }
+        kputs("wp[3] unexpected err=0x")
+        khex(err)
+        kputs(" cr2=0x")
+        khex(cr2)
+        kputs("\n")
+        raw {
+            outb(0xF4, 9)
+        }
+        while 1 {
+        }
+    }
+    kputs("unexpected vector ")
+    khex(vec)
+    kputs("\n")
+    raw {
+        outb(0xF4, 3)
+    }
+    while 1 {
+    }
+}
+
+if irq_probe == 1 {
+    k_irq()
+}
+
+raw {
+    kgate(8, isr_addr(8), 0x8E)
+    kgate(13, isr_addr(13), 0x8E)
+    kgate(14, isr_addr(14), 0x8E)
+    kgate(32, isr_addr(32), 0x8E)
+    poke16(IDTR, 4095)
+    poke64(IDTR + 2, IDT)
+    lidt(IDTR)
+}
+
+// PIC 重映射并全屏蔽：默认 IRQ0 就是 vector 8，会冒充成"双故障"
+raw {
+    outb(0x20, 0x11)
+    outb(0xA0, 0x11)
+    outb(0x21, 0x20)
+    outb(0xA1, 0x28)
+    outb(0x21, 0x04)
+    outb(0xA1, 0x02)
+    outb(0x21, 0x01)
+    outb(0xA1, 0x01)
+    outb(0x21, 0xFF)
+    outb(0xA1, 0xFF)
+}
+
+raw {
+    p4build()
+    umap(CODE, 5, 0)              // R+X
+    umap(RODATA, 5, 1)            // R，不可执行
+    umap(DATA, 7, 1)              // RW，不可执行
+    tlb_flush()
+}
+
+kputs("wp: cr0 before = 0x")
+var cr0 = 0
+raw {
+    cr0 = cpu_cr0()
+}
+khex(cr0)
+kputs("\n")
+
+// ---- 1. WP=0：ring0 往 R+X 页写一个字节，CPU 装作没看见 ----
+raw {
+    poke8(CODE, 0x90)
+}
+kputs("wp[1] cr0.wp=0, ring0 wrote a r-x page silently\n")
+
+// ---- 2. 开 WP ----
+raw {
+    cr0 = cpu_wp_on()
+}
+kputs("wp[2] cr0 after  = 0x")
+khex(cr0)
+kputs("\n")
+
+// 位 16 到底置上没有？不靠"我觉得"，直接从 CR0 里算出来
+raw {
+    stage = 0
+    if krem(cr0, 0x20000) >= 0x10000 {
+        stage = 1
+    }
+}
+if stage != 1 {
+    kputs("wp[2] FAILED — cr0.wp 没置上\n")
+    raw {
+        outb(0xF4, 2)
+    }
+    while 1 {
+    }
+}
+
+// ---- 2b. 开 WP 之后内核还得能干活：改页表 + 写 RW 页 ----
+raw {
+    umap(DATA + 0x1000, 7, 1)     // 写 PT 区（内核页，RW）
+    poke8(DATA, 0x42)             // 写 RW 用户页（U=1 但 W=1，WP 不管它）
+}
+kputs("wp[2] with wp=1 kernel still writes page tables + rw pages: ok\n")
+
+// ---- 3. 同一个写动作，现在必须报错 ----
+kputs("wp[3] now ring0 writes the r-x page again ...\n")
+raw {
+    poke8(CODE, 0x90)
+}
+kputs("wp[3] FAILED — ring0 wrote a r-x page with wp=1\n")
+raw {
+    outb(0xF4, 1)
+}
+while 1 {
+}

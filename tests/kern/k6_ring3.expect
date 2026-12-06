@@ -1,0 +1,8 @@
+ring3: gdt + tss loaded, dropping to cpl3 ...
+ring3 touched a kernel page
+  cr2      = 0x00100000
+  err      = 0x00000007
+  err P(bit0) = 1 (页存在，是保护违规)
+  err W(bit1) = 1 (写)
+  err U(bit2) = 1 (user 态发起)
+ring3 privilege drop: ok (cpl 3, user fault, kernel page protected)

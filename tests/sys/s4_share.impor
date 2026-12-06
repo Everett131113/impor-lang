@@ -1,0 +1,28 @@
+// S4 第四刀：共享映射写回、解除映射、进程启动参数。
+// 一次跑完三件事：映射改字节 → 关掉映射 → 重新读文件看有没有写回；
+// 再确认 _start 抓到的是真的 argc/argv。
+raw {
+    var fd = os_open("s4_e.txt", 577, 420)          // O_WRONLY|O_CREAT|O_TRUNC
+    os_write(fd, "abc123", 6)
+    os_close(fd)
+
+    // 1) 共享映射：改第一个字节
+    var fd2 = os_open("s4_e.txt", 2, 0)             // O_RDWR
+    var m = os_mmap_shared(fd2, 6, 0)
+    print(peek8(m))          // 'a' = 97
+    poke8(m, 90)             // 写成 'Z'
+    os_munmap(m, 6)          // 解除映射，地址空间还回去
+    os_close(fd2)
+
+    // 2) 从文件重新读：真的写回了吗
+    var fd3 = os_open("s4_e.txt", 0, 0)
+    var buf = alloc(16)
+    os_read(fd3, buf, 6)
+    os_close(fd3)
+    print(peek8(buf))        // 90 —— MAP_SHARED 写回生效
+
+    // 3) 启动参数：直接跑时 argc 至少是 1，argv[0] 是程序自己
+    print(os_argc())
+    print(os_strlen(os_argv(0)) > 0)
+}
+exit(0)

@@ -18,6 +18,9 @@ from tkinter import filedialog, messagebox, ttk
 
 from .editor_theme import THEME, DARK_THEME, LIGHT_THEME, HIGH_CONTRAST_THEME
 from .editor_widgets import round_rect, FlatButton, TabStrip, ActivityBar, Minimap, MiniScrollbar
+# 启动优化：本模块改成按需导入后，editor 的全局注入还没发生，这两个名字要自带
+from .icons import apply_window_icon
+from . import __version__
 
 class CommandPalette(tk.Toplevel):
     _CAT_ORDER = ("最近/推荐", "文件/项目", "编辑", "导航/符号", "运行/调试",

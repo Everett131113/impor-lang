@@ -1,0 +1,141 @@
+// S7 · 第六刀：裸机档里"从内存读出来的整数"必须就是整数
+//
+// 这一段防的是一类编译期塌方，不是运行时 bug：
+//
+//   var a = 0
+//   raw { a = peek64(addr) }      ← 若 peek64 被推断成 unknown
+//   if a == b { }                 ← 两侧都未知 → 原生档调 __rt_eq_dyn
+//                                   裸机档没有运行时 → 链接失败 E1099
+//
+// 5.35.0 之前 peek*/inb/os_* 都不在返回类型表里，全都掉进 unknown，
+// 于是"比较两个从内存读来的值"这种最基本的事在裸机档根本编不过。
+// 修法是把这些内建的返回类型写死成 int（语义上它们本来就返回整数），
+// 这里做两件事证明它成立：
+//
+//   1. 本文件能编译、能链接、能跑 —— 说明没拉 __rt_eq_dyn；
+//   2. 两个比出来的结果都得对 —— 说明不是"能编过但算错"。
+//
+// 判据不靠外部输入，直接读链接器刻的段表（k13 那 7 个 qword）：
+//   text_end == rodata_start      必须相等（三段首尾相接）
+//   text_start == text_end        必须不等（中间隔着 4 页代码）
+def kputc(c) {
+    raw {
+        var busy = 1
+        while busy == 1 {
+            if inb(0x3FD) % 64 >= 32 {
+                busy = 0
+            }
+        }
+        outb(0x3F8, c)
+    }
+}
+
+def kputs(s) {
+    raw {
+        var n = os_strlen(s)
+        var i = 0
+        while i < n {
+            outb(0x3F8, peek8(s + i))
+            i = i + 1
+        }
+    }
+}
+
+def kdig(v, p) {
+    var d = 0
+    while v >= p {
+        v = v - p
+        d = d + 1
+    }
+    if d < 10 {
+        kputc(48 + d)
+    } else {
+        kputc(55 + d)
+    }
+    return v
+}
+
+def khex(v) {
+    v = kdig(v, 0x10000000)
+    v = kdig(v, 0x1000000)
+    v = kdig(v, 0x100000)
+    v = kdig(v, 0x10000)
+    v = kdig(v, 0x1000)
+    v = kdig(v, 0x100)
+    v = kdig(v, 0x10)
+    v = kdig(v, 1)
+}
+
+// 段表（k13 用的同一张）：magic + text[起,止] + rodata[起,止] + data[起,止]
+var SEGTAB = 0x100F00
+
+// 这就是当初踩坑的形状：函数局部量，值只来自 raw 里的 peek64，
+// 然后在 raw 外面参与比较。
+def probe() {
+    var a = 0
+    var b = 0
+    var c = 0
+    var same = 0
+    var diff = 0
+    var wide = 0
+    var wide_ok = 0
+    raw {
+        a = peek64(SEGTAB + 16)
+        b = peek64(SEGTAB + 24)
+        c = peek64(SEGTAB + 8)
+        wide = peek64(SEGTAB)
+    }
+    if a == b {
+        same = 1
+    }
+    if a != c {
+        diff = 1
+    }
+    // 高位也得活着：0x5345475441423031 超过 32 位，被截断就比不中。
+    if wide == 0x5345475441423031 {
+        wide_ok = 1
+    }
+    kputs("k14: text_end=0x")
+    khex(a)
+    kputs(" rodata_start=0x")
+    khex(b)
+    kputs("\n")
+    kputs("k14: text_end == rodata_start -> ")
+    if same == 1 {
+        kputs("1\n")
+    } else {
+        kputs("0\n")
+    }
+    kputs("k14: text_start != text_end -> ")
+    if diff == 1 {
+        kputs("1\n")
+    } else {
+        kputs("0\n")
+    }
+    kputs("k14: 64-bit magic survives the int path -> ")
+    if wide_ok == 1 {
+        kputs("1\n")
+    } else {
+        kputs("0\n")
+    }
+    if same == 1 {
+        if diff == 1 {
+            if wide_ok == 1 {
+                kputs("k14: raw-loaded integers compare as integers: ok\n")
+                raw {
+                    outb(0xF4, 0)
+                }
+            }
+        }
+    }
+    kputs("k14: FAILED\n")
+    raw {
+        outb(0xF4, 7)
+    }
+    while 1 {
+    }
+}
+
+raw {
+    probe()
+}

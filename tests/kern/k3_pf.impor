@@ -1,0 +1,172 @@
+// S6 第二刀 · #PF：异常不再是三重故障。
+// 装 IDT，故意写一个没映射的虚拟地址，让 CPU 自己把 CR2 交给我们。
+def kputc(c) {
+    raw {
+        var busy = 1
+        while busy == 1 {
+            if inb(0x3FD) % 64 >= 32 {
+                busy = 0
+            }
+        }
+        outb(0x3F8, c)
+    }
+}
+
+def kputs(s) {
+    raw {
+        var n = os_strlen(s)
+        var i = 0
+        while i < n {
+            outb(0x3F8, peek8(s + i))
+            i = i + 1
+        }
+    }
+}
+
+def kdig(v, p) {
+    var d = 0
+    while v >= p {
+        v = v - p
+        d = d + 1
+    }
+    if d < 10 {
+        kputc(48 + d)
+    } else {
+        kputc(55 + d)
+    }
+    return v
+}
+
+// 八位十六进制：够打印 32 位地址与错误码
+def khex(v) {
+    v = kdig(v, 0x10000000)
+    v = kdig(v, 0x1000000)
+    v = kdig(v, 0x100000)
+    v = kdig(v, 0x10000)
+    v = kdig(v, 0x1000)
+    v = kdig(v, 0x100)
+    v = kdig(v, 0x10)
+    v = kdig(v, 1)
+}
+
+// k_irq 只从桩里进来，没有任何 Impor 代码直接调用它；未引用的函数会被裁掉，
+// 这里留一条永不执行的引用（条件是模块全局，SCCP 不折常量）。
+var irq_probe = 0
+
+// 内核里没有整数除法的运行时（div/% 会要 __rt_int_div），只能自己减法算
+def krem(a, m) {
+    while a >= m {
+        a = a - m
+    }
+    return a
+}
+
+def kquo(a, m) {
+    var q = 0
+    while a >= m {
+        a = a - m
+        q = q + 1
+    }
+    return q
+}
+
+var IDT = 0x65000
+var IDTR = 0x66000
+
+// 一个 64 位中断门（16 字节）：off[15:0] | sel | ist | type | off[31:16] | off[63:32]
+// 全部用整数乘法拼位：内核里没有移位运算的保证，也没有浮点可分。
+def kgate(vec, addr) {
+    var lo = krem(addr, 65536)
+    var hi = kquo(addr, 65536)
+    var mid = krem(hi, 65536)
+    var high = kquo(hi, 65536)
+    var w0 = lo + 0x08 * 65536 + 0x8E * 0x10000000000 + mid * 0x1000000000000
+    raw {
+        poke64(IDT + vec * 16, w0)
+        poke64(IDT + vec * 16 + 8, high)
+    }
+}
+
+// 桩和 k_irq 之间用固定内存槽交接（Impor 的函数调用没有寄存器契约）
+var SLOT_FRAME = 0x67000
+var SLOT_VEC = 0x67008
+
+// 中断/异常总入口：frame 指向桩压完寄存器后的栈顶
+def k_irq() {
+    var frame = 0
+    var vec = 0
+    raw {
+        frame = peek64(SLOT_FRAME)
+        vec = peek64(SLOT_VEC)
+    }
+    if vec == 14 {
+        var cr2 = 0
+        raw {
+            cr2 = cpu_cr2()
+        }
+        var err = 0
+        raw {
+            err = peek64(frame + 120)     // 15 个寄存器之后是错误码（桩已统一）
+        }
+        kputs("#PF caught by our own IDT\n")
+        kputs("CR2 = 0x")
+        khex(cr2)
+        kputs("\nerr = 0x")
+        khex(err)
+        kputs("\nerr bit0(P) = ")
+        if krem(err, 2) == 1 {
+            kputs("1 (页存在，权限不足)\n")
+        } else {
+            kputs("0 (页不存在)\n")
+        }
+        raw {
+            outb(0xF4, 0)                 // 干净退出，交给门禁断言
+        }
+        while 1 {
+        }
+    }
+    kputs("unexpected vector ")
+    khex(vec)
+    kputs("\n")
+    raw {
+        outb(0xF4, 3)
+    }
+    while 1 {
+    }
+    return frame
+}
+
+raw {
+    outb(0x3F9, 0x00)
+    outb(0x3FB, 0x80)
+    outb(0x3F8, 0x01)
+    outb(0x3F9, 0x00)
+    outb(0x3FB, 0x03)
+    outb(0x3FA, 0xC7)
+    outb(0x3FC, 0x0B)
+}
+
+if irq_probe == 1 {
+    k_irq(0, 0)
+}
+
+raw {
+    kgate(8, isr_addr(8))
+    kgate(13, isr_addr(13))
+    kgate(14, isr_addr(14))
+    kgate(32, isr_addr(32))
+}
+raw {
+    poke16(IDTR, 4095)          // 256 项 × 16 字节 - 1
+    poke64(IDTR + 2, IDT)
+    lidt(IDTR)
+}
+kputs("idt: 4 gates installed (8/13/14/32), lidtr loaded\n")
+kputs("now writing to unmapped 0x90000000 ...\n")
+raw {
+    poke64(0x90000000, 1)       // 这一句必然 #PF
+}
+kputs("this line must never print\n")
+raw {
+    outb(0xF4, 9)
+}

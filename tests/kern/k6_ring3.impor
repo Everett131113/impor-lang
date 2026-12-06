@@ -1,0 +1,272 @@
+// S6 · 第五刀：中断里的浮点（XMM）状态。
+// 两条流各自做浮点累加，另有一个"镜子"量跟着加同样的步长，两者之差必须恒为 1.0。
+// 中断处理自己也做浮点——这才是必须存 XMM 的真正理由。
+def kputc(c) {
+    raw {
+        var busy = 1
+        while busy == 1 {
+            if inb(0x3FD) % 64 >= 32 {
+                busy = 0
+            }
+        }
+        outb(0x3F8, c)
+    }
+}
+
+def kputs(s) {
+    raw {
+        var n = os_strlen(s)
+        var i = 0
+        while i < n {
+            outb(0x3F8, peek8(s + i))
+            i = i + 1
+        }
+    }
+}
+
+def kdig(v, p) {
+    var d = 0
+    while v >= p {
+        v = v - p
+        d = d + 1
+    }
+    if d < 10 {
+        kputc(48 + d)
+    } else {
+        kputc(55 + d)
+    }
+    return v
+}
+
+def khex(v) {
+    v = kdig(v, 0x10000000)
+    v = kdig(v, 0x1000000)
+    v = kdig(v, 0x100000)
+    v = kdig(v, 0x10000)
+    v = kdig(v, 0x1000)
+    v = kdig(v, 0x100)
+    v = kdig(v, 0x10)
+    v = kdig(v, 1)
+}
+
+def krem(a, m) {
+    while a >= m {
+        a = a - m
+    }
+    return a
+}
+
+def kquo(a, m) {
+    var q = 0
+    while a >= m {
+        a = a - m
+        q = q + 1
+    }
+    return q
+}
+
+// S6 · 第四刀：ring3（GDT 用户段 + TSS + iretq 降权）。
+// 证明方式不是"打印一句话"，而是让用户程序去捅内核页：
+// CPL3 写 supervisor 页必然 #PF，而错误码里的 U/S 位会告诉我们"是谁捅的"，
+// 中断帧里的 CS 会告诉我们"当时在哪个特权级"。
+var IDT = 0x65000
+var IDTR = 0x66000
+var SLOT_FRAME = 0x67000
+var SLOT_VEC = 0x67008
+var GDT = 0x68000
+var GDTR = 0x68500
+var TSS = 0x69000
+
+var USER_CODE = 0x200000
+var USER_STACK = 0x210000
+var KSTACK3 = 0x5A0000          // ring3 进来时硬件从 TSS.rsp0 取的栈
+
+var seen_cs = 0
+var seen_err = 0
+var seen_cr2 = 0
+var irq_probe = 0
+
+def kgate(vec, addr) {
+    var lo = krem(addr, 65536)
+    var hi = kquo(addr, 65536)
+    var mid = krem(hi, 65536)
+    var high = kquo(hi, 65536)
+    var w0 = lo + 0x08 * 65536 + 0x8E * 0x10000000000 + mid * 0x1000000000000
+    raw {
+        poke64(IDT + vec * 16, w0)
+        poke64(IDT + vec * 16 + 8, high)
+    }
+}
+
+def k_irq() {
+    var frame = 0
+    var vec = 0
+    raw {
+        frame = peek64(SLOT_FRAME)
+        vec = peek64(SLOT_VEC)
+    }
+    if vec != 14 {
+        kputs("unexpected vector ")
+        khex(vec)
+        raw {
+            kputs("\n  fault cs=0x")
+            khex(peek64(frame + 136))
+            kputs(" rip=0x")
+            khex(peek64(frame + 128))
+            kputs(" err=0x")
+            khex(peek64(frame + 120))
+            kputs(" ss=0x")
+            khex(peek64(frame + 160))
+            kputs("\n")
+        }
+        raw {
+            outb(0xF4, 3)
+        }
+        while 1 {
+        }
+    }
+    // 帧偏移见 kern_rt：120 错误码、128 rip、136 cs
+    raw {
+        seen_cs = peek64(frame + 136)
+        seen_err = peek64(frame + 120)
+        seen_cr2 = cpu_cr2()
+    }
+    kputs("ring3 touched a kernel page\n")
+    kputs("  frame cs = 0x")
+    khex(seen_cs)
+    kputs("  (低两位 = 出错时的特权级)\n")
+    kputs("  cr2      = 0x")
+    khex(seen_cr2)
+    kputs("\n  err      = 0x")
+    khex(seen_err)
+    kputs("\n")
+    kputs("  err P(bit0) = ")
+    if krem(seen_err, 2) == 1 {
+        kputs("1 (页存在，是保护违规)\n")
+    } else {
+        kputs("0 (页不存在)\n")
+    }
+    var w = krem(kquo(seen_err, 2), 2)
+    kputs("  err W(bit1) = ")
+    if w == 1 {
+        kputs("1 (写)\n")
+    } else {
+        kputs("0 (读)\n")
+    }
+    var u = krem(kquo(seen_err, 4), 2)
+    kputs("  err U(bit2) = ")
+    if u == 1 {
+        kputs("1 (user 态发起)\n")
+    } else {
+        kputs("0 (内核态发起)\n")
+    }
+
+    var ok = 1
+    if krem(seen_cs, 4) != 3 {
+        ok = 0
+    }
+    if seen_cr2 != 0x100000 {
+        ok = 0
+    }
+    if u != 1 {
+        ok = 0
+    }
+    if ok == 1 {
+        kputs("ring3 privilege drop: ok (cpl 3, user fault, kernel page protected)\n")
+        raw {
+            outb(0xF4, 0)
+        }
+    } else {
+        kputs("ring3 privilege drop: FAILED\n")
+        raw {
+            outb(0xF4, 4)
+        }
+    }
+    while 1 {
+    }
+}
+
+if irq_probe == 1 {
+    k_irq()
+}
+
+raw {
+    kgate(8, isr_addr(8))
+    kgate(13, isr_addr(13))
+    kgate(14, isr_addr(14))
+    kgate(32, isr_addr(32))
+    poke16(IDTR, 4095)
+    poke64(IDTR + 2, IDT)
+    lidt(IDTR)
+}
+
+raw {
+    // GDT：空 + 内核代码/数据（和引导期那 3 项同形，选择子不变）+ 用户代码/数据 + TSS
+    poke64(GDT + 0x00, 0)
+    poke64(GDT + 0x08, 0x00AF9A000000FFFF)      // ring0 code, L=1
+    poke64(GDT + 0x10, 0x00CF92000000FFFF)      // ring0 data
+    poke64(GDT + 0x18, 0x00AFFA000000FFFF)      // ring3 code, DPL=3
+    poke64(GDT + 0x20, 0x00CFF2000000FFFF)      // ring3 data, DPL=3
+    // TSS 描述符（16 字节，type=0x89=64 位可用 TSS，base=0x69000，limit=103）
+    poke64(GDT + 0x28, 0x0000890690000067)
+    poke64(GDT + 0x30, 0)
+    poke16(GDTR, 55)                            // 7 个槽 × 8 - 1
+    poke64(GDTR + 2, GDT)
+}
+
+raw {
+    // TSS：硬件只认这里的 rsp0。ring3 → ring0 时栈从 rsp0 开始，没有别的来源。
+    var i = 0
+    while i < 13 {
+        poke64(TSS + i * 8, 0)
+        i = i + 1
+    }
+    poke32(TSS + 4, KSTACK3)                    // rsp0：CPL0 栈
+    poke16(TSS + 102, 104)                      // iomap 越界 = 用户态没有任何 IO 权限
+}
+
+raw {
+    lgdt(GDTR)
+    ltr(0x28)
+}
+
+raw {
+    // 只把 0x200000~0x3FFFFF 这个 2 MB 页标成 user；内核页保持 supervisor。
+    // 三级页表都要带 U 位，缺一级整条链就不是 user 可访问。
+    poke64(0x60000, peek64(0x60000) + 4)
+    poke64(0x61000, peek64(0x61000) + 4)
+    poke64(0x62008, peek64(0x62008) + 4)
+    tlb_flush()
+}
+
+raw {
+    // 用户程序：往内核文本页 0x100000 写 1，然后自旋。
+    // 用 C7 04 25 的"绝对地址 + 立即数"形式，不用 A3：
+    // A3 在 64 位模式下吃 8 字节 moffs，写 4 字节偏移会把后面的字节一起吞进去。
+    //   mov dword [0x100000], 1     C7 04 25 00 00 10 00 01 00 00 00
+    //   jmp $                       EB FE
+    poke8(USER_CODE + 0, 0xC7)
+    poke8(USER_CODE + 1, 0x04)
+    poke8(USER_CODE + 2, 0x25)
+    poke8(USER_CODE + 3, 0x00)
+    poke8(USER_CODE + 4, 0x00)
+    poke8(USER_CODE + 5, 0x10)
+    poke8(USER_CODE + 6, 0x00)
+    poke8(USER_CODE + 7, 0x01)
+    poke8(USER_CODE + 8, 0x00)
+    poke8(USER_CODE + 9, 0x00)
+    poke8(USER_CODE + 10, 0x00)
+    poke8(USER_CODE + 11, 0xEB)
+    poke8(USER_CODE + 12, 0xFE)
+}
+
+kputs("ring3: gdt + tss loaded, dropping to cpl3 ...\n")
+
+raw {
+    enter_user(USER_CODE, USER_STACK)
+}
+
+kputs("this line must never print (we are at cpl3 now)\n")
+raw {
+    outb(0xF4, 9)
+}

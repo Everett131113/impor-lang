@@ -1,0 +1,88 @@
+// S6 · 第一刀：进 ring0，认得自己的特权级，往串口打第一行字。
+// 跑在裸机上：没有内核、没有 libc、没有系统调用，唯一输出手段是 0x3F8 端口——
+// 而 out 是特权指令，CPL>0 执行立刻 #GP。所以"能打印"本身就是 ring0 的证据。
+def kputc(c) {
+    raw {
+        var busy = 1
+        while busy == 1 {
+            if inb(0x3FD) % 64 >= 32 {
+                busy = 0
+            }
+        }
+        outb(0x3F8, c)
+    }
+}
+
+def kputs(s) {
+    raw {
+        var n = os_strlen(s)
+        var i = 0
+        while i < n {
+            outb(0x3F8, peek8(s + i))
+            i = i + 1
+        }
+    }
+}
+
+// 六位十六进制。纯整数：裸机档没有堆，不能用列表；也不用浮点除法。
+def kdig(v, p) {
+    var d = 0
+    while v >= p {
+        v = v - p
+        d = d + 1
+    }
+    if d < 10 {
+        kputc(48 + d)
+    } else {
+        kputc(55 + d)
+    }
+    return v
+}
+
+def khex(v) {
+    v = kdig(v, 0x100000)
+    v = kdig(v, 0x10000)
+    v = kdig(v, 0x1000)
+    v = kdig(v, 0x100)
+    v = kdig(v, 0x10)
+    v = kdig(v, 1)
+}
+
+var cr3 = 0
+var cs = 0
+
+raw {
+    // 16550A / COM1：关中断、115200、8N1、FIFO 开、DTR/RTS 拉高
+    outb(0x3F9, 0x00)
+    outb(0x3FB, 0x80)
+    outb(0x3F8, 0x01)
+    outb(0x3F9, 0x00)
+    outb(0x3FB, 0x03)
+    outb(0x3FA, 0xC7)
+    outb(0x3FC, 0x0B)
+}
+
+kputs("Impor kernel up\n")
+kputs("serial works -> out ran at CPL0\n")
+
+raw {
+    cr3 = cpu_cr3()
+    cs = cpu_cs()
+}
+kputs("CS  = 0x")
+khex(cs)
+kputs("\nCR3 = 0x")
+khex(cr3)
+kputs("\n")
+
+raw {
+    if cr3 == 0x60000 {
+        if cs == 8 {
+            outb(0xF4, 0)
+        } else {
+            outb(0xF4, 1)
+        }
+    } else {
+        outb(0xF4, 2)
+    }
+}

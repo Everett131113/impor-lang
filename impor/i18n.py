@@ -261,6 +261,10 @@ def install_tk():
     def options(self, cnf, kw=None):
         if _applying or not isinstance(cnf, dict):
             return _original_options(self, cnf, kw)
+        # 快路径：绝大多数 widget/canvas 调用不带 text/title/values，
+        # 直接放行，省掉 dict 拷贝 + 三次正则（缩放时可达上万次）
+        if not kw and "text" not in cnf and "title" not in cnf and "values" not in cnf:
+            return _original_options(self, cnf, kw)
         cnf = dict(cnf)
         if kw:
             cnf.update(kw)

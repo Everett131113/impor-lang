@@ -346,6 +346,8 @@ class TypeChecker:
                     info["methods"][st.name] = {
                         "ret": normalize_type(getattr(st, "ret_type", "")),
                         "params": ptypes,
+                        # 5.17.2：方法可能写 self 也可能不写，调用检查要看形参名才知道要不要跳过第 0 个
+                        "pnames": [str(p) for p in (st.params or [])],
                     }
                     for inner in _iter_nodes(st.body):
                         if isinstance(inner, AttrSet):
@@ -619,17 +621,47 @@ class TypeChecker:
                     val.__class__.__module__.startswith("impor.ast_nodes"):
                 self._walk(val, env, seen)
 
+    def _method_sig(self, cls_name, meth):
+        """沿继承链找方法的签名（5.17.1：补上"类方法调用的参数类型"这个已知缺口）。"""
+        cur = normalize_type(cls_name)
+        seen = set()
+        while cur and cur not in seen:
+            seen.add(cur)
+            info = self._classes.get(cur)
+            if not info:
+                return None
+            sig = (info.get("methods") or {}).get(meth)
+            if sig:
+                return sig
+            cur = info.get("base") or ""
+        return None
+
     def _check_call(self, node, env, extra_args=0):
         name = getattr(node.callee, "name", "")
-        sig = self._signature(name)
+        label = name
+        off = 0          # 方法签名的第 0 个参数是 self，不算实参
+        sig = self._signature(name) if name else None
+        if sig is None and isinstance(node.callee, AttrGet):
+            # obj.方法(...)：按 obj 的静态类型找方法签名
+            obj_ty = normalize_type(self._type_of(node.callee.obj_expr, env))
+            meth = node.callee.attr_name
+            sig = self._method_sig(obj_ty, meth) if obj_ty else None
+            if not sig:
+                return
+            name = meth
+            label = "%s.%s" % (obj_ty, meth)
+            # 5.17.2：self 是"可以写也可以不写"的——只有真的把 self/this 写进签名，
+            # 才跳过第 0 个参数；无条件 off=1 会把 def add(a, b) 误判成"需要 1 个参数"。
+            pn = sig.get("pnames") or []
+            off = 1 if pn and pn[0] in ("self", "this", "cls") else 0
         if not sig:
             return
-        params = sig["params"]
+        params = sig["params"][off:]
         if params and len(node.args) + extra_args != len(params):
             self.issues.append(TypeIssue(
                 node.lineno, node.col or 1, "arg-count",
                 "%s 需要 %d 个参数，实际 %d 个" % (
-                    name, len(params), len(node.args) + extra_args)))
+                    label, len(params), len(node.args) + extra_args)))
         for i, arg in enumerate(node.args):
             idx = i + extra_args
             if idx >= len(params):
@@ -643,7 +675,7 @@ class TypeChecker:
             fix = self._node_fix(arg, expected, ln)
             self.issues.append(TypeIssue(
                 ln, col, "type-mismatch",
-                "%s 参数 %d 需要 %s，实际 %s" % (name, i + 1, expected, actual), fix))
+                "%s 参数 %d 需要 %s，实际 %s" % (label, i + 1, expected, actual), fix))
 
     def _owner_class(self, cls_name, attr):
         cur = cls_name

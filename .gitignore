@@ -92,3 +92,6 @@ Impor(I++) 3.6.*/
 !examples/ffi/.impor/ffi_allow.json
 
 examples/quickstart/sample.copy.txt
+
+# 编译缓存
+.impor-cache/

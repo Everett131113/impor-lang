@@ -1,0 +1,6 @@
+idt: 4 gates installed (8/13/14/32), lidtr loaded
+now writing to unmapped 0x90000000 ...
+#PF caught by our own IDT
+CR2 = 0x90000000
+err = 0x00000002
+err bit0(P) = 0 (页不存在)

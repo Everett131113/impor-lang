@@ -1,0 +1,4 @@
+// k10 的载荷源文件。产物不是手搓的字节，而是这条命令的输出：
+//   python Impor.py native build tests/kern/payloads/hello.impor --elf -o tests/kern/k10_real_elf.payload
+// 放在子目录里是因为 run_qemu.py 会把 tests/kern/*.impor 全当内核用例去编译。
+print("hi from impor")

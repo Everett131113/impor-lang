@@ -29,6 +29,10 @@ M_DIV_ZERO = "__bim_div_zero"
 M_LINE_PRE = "__bim_line_pre"
 M_LINE_POST = "__bim_line_post"
 M_STR_INDEX = "__bim_str_index"
+# 整数溢出（对应解释器 E1012）。三条分开，是为了报错能指出是哪一种运算。
+M_OVF_ADD = "__bim_ovf_add"
+M_OVF_SUB = "__bim_ovf_sub"
+M_OVF_MUL = "__bim_ovf_mul"
 BUILTIN_RDATA = {
     M_ORD_EMPTY: "ord 的参数不能是空串\n".encode("utf-8") + b"\0",
     M_CHR_RANGE: "chr 的码点超出范围（0..1114111）\n".encode("utf-8") + b"\0",
@@ -36,6 +40,9 @@ BUILTIN_RDATA = {
     M_LINE_PRE: "运行错误（第 ".encode("utf-8") + b"\0",
     M_LINE_POST: " 行）：".encode("utf-8") + b"\0",
     M_STR_INDEX: "字符串下标越界\n".encode("utf-8") + b"\0",
+    M_OVF_ADD: "整数溢出：超出 64 位有符号整数范围（加法）\n".encode("utf-8") + b"\0",
+    M_OVF_SUB: "整数溢出：超出 64 位有符号整数范围（减法）\n".encode("utf-8") + b"\0",
+    M_OVF_MUL: "整数溢出：超出 64 位有符号整数范围（乘法）\n".encode("utf-8") + b"\0",
 }
 
 
@@ -626,13 +633,20 @@ class BuiltinRt:
         a.add_rsp(32)
         a.jmp("__sc_alloc_join")
         a.label("__sc_perm")
-        a.xor_rr(RCX, RCX)
         a.load(RDX, RBP, -104)
-        a.mov_imm32(R8, MEM_COMMIT_RESERVE)
-        a.mov_imm32(R9, PAGE_READWRITE)
-        a.sub_rsp(32)
-        a.call_rip("VirtualAlloc")
-        a.add_rsp(32)
+        if self.target == "linux":
+            # 5.18.0：ELF 目标下永久表走匿名 mmap，不再引入 VirtualAlloc 导入
+            from . import linux_rt
+            a.sub_rsp(32)
+            linux_rt.emit_anon_mmap(a, RDX, 3)   # PROT_READ|PROT_WRITE
+            a.add_rsp(32)
+        else:
+            a.xor_rr(RCX, RCX)
+            a.mov_imm32(R8, MEM_COMMIT_RESERVE)
+            a.mov_imm32(R9, PAGE_READWRITE)
+            a.sub_rsp(32)
+            a.call_rip("VirtualAlloc")
+            a.add_rsp(32)
         a.label("__sc_alloc_join")
         a.test_rr(RAX, RAX)
         a.jcc("je", "__sc_oom")

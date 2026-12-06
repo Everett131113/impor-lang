@@ -66,10 +66,6 @@ def admin_stop(req) {
     return hd.json_resp(200, { "ok": true, "stopping": true })
 }
 
-def admin_mem(req) {
-    return hd.json_resp(200, { "mem": mem() })
-}
-
 // 故意炸一个，用来验证「错误兜底」：返回 500 JSON，进程不倒
 def boom(req) {
     var d = { "a": 1 }
@@ -89,17 +85,6 @@ def echo(req) {
         "chars": len(to_str(req["body"])) })
 }
 
-// 二进制上传验收：非文本正文被 httpdbin 按原始字节落到 req["body_file"]，这里回传文件大小。
-// 大小等于上传字节数（含 0x00 / 0xFF）即说明 NUL 没有被字符串路径截断。
-def upload(req) {
-    var fp = to_str(json.get(req, "body_file", ""))
-    if len(fp) == 0 {
-        return hd.json_resp(400, { "ok": false, "error": "no body_file" })
-    }
-    var sz = filesize(fp)
-    return hd.json_resp(200, { "ok": true, "size": sz, "path": fp })
-}
-
 def main() {
     set CFG = load_cfg()
     var r = hd.router()
@@ -108,10 +93,8 @@ def main() {
     hd.route(r, "GET", "/bytes", bytes_bin)
     hd.route(r, "GET", "/shot.png", shot)
     hd.route(r, "POST", "/echo", echo)
-    hd.route(r, "POST", "/upload", upload)
     hd.route(r, "GET", "/admin/stats", admin_stats)
     hd.route(r, "POST", "/admin/stop", admin_stop)
-    hd.route(r, "GET", "/admin/mem", admin_mem)
     hd.route(r, "GET", "/debug/boom", boom)
     hd.mount(r, "/static", to_str(CFG["static_root"]))
     hb.configure({ "max_conns": CFG["max_conns"], "cap": CFG["cap"], "dumpdir": "apps/impor_httpbin/_live",

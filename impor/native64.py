@@ -18,7 +18,8 @@ from .x64asm import Asm, REG
 from .pe64 import link_exe, TEXT_RVA
 from .dtoa_rt import DtoaRt, RDATA_STRINGS
 from .atod_rt import AtodRt
-from .builtin_rt import BuiltinRt, BUILTIN_RDATA, M_DIV_ZERO
+from .builtin_rt import (BuiltinRt, BUILTIN_RDATA, M_DIV_ZERO,
+                         M_OVF_ADD, M_OVF_SUB, M_OVF_MUL)
 from .heap_rt import (HeapRt, HEAP_RDATA, G_SYM, G_SIZE, G_LINE,
                       ITER_LIST, ITER_IDX, LIST_LEN, LIST_ELEMS,
                       G_LOS, G_LOS_COUNT, G_LOS_SLOTS, G_TOTAL,
@@ -32,7 +33,87 @@ NATIVE_BUILTINS = frozenset(
     {"len", "int", "str", "ord", "chr", "div", "range", "cstr_to_str",
      # 5.10.0：自举工具链系统内建（文件/进程/参数）
      "exit", "args", "to_num", "to_str", "strcut", "exedir", "fileexists",
-     "filemv", "fileread", "filewrite", "filewritebytes", "system", "str_eq"})
+     "filemv", "fileread", "filewrite", "filewritebytes", "system", "str_eq",
+     # 5.18.0（系统语言 S1）：内存模型内建
+     "sizeof", "offsetof", "alloc",
+    # 5.19.0（S4）：Linux 系统调用直通（裸机档的主要 I/O 手段）
+    "os_read", "os_write", "os_open", "os_close",
+    "os_stat", "os_stat_size", "os_stat_mode", "os_lseek", "os_mmap_file",
+    "os_mmap_shared", "os_munmap", "os_argc", "os_argv", "os_strlen",
+    # 5.20.0（S5 加载器）：按子程序自己的 p_vaddr/p_flags 铺段、收回权限、跨映像跳转
+    "os_map_at", "os_mprotect", "os_jump",
+    # 5.21.0（S6）：特权指令。CPL>0 执行一律 #GP，所以它们本身就是 ring0 的自证
+    "outb", "inb", "cpu_cs", "cpu_cr3", "tlb_flush", "ctx_switch",
+    "lidt", "cpu_cr2", "isr_addr", "sti",
+    # 5.33.0（S7）：CR0.WP。置上之后"ring0 写只读页"同样 #PF，W^X 才对整个系统成立
+    "cpu_cr0", "cpu_wp_on",
+    "lgdt", "ltr", "enter_user",
+    "syscall_enable",
+     "peek8", "peek16", "peek32", "peek64",
+     "poke8", "poke16", "poke32", "poke64",
+     "memzero", "memcpy",
+     # 5.18.0（系统语言 S2）：按元素步长定位，替代手算 i * stride
+     "elem"})
+
+# 5.18.0：按宽度的裸内存访问（宽度 -> 字节数）
+_PEEK_WIDTHS = {"peek8": 1, "peek16": 2, "peek32": 4, "peek64": 8}
+
+
+def _as_int_literal(x):
+    """IR 操作数是整数常量时返回其值，否则 None（用于必须编译期知道的参数）。"""
+    if isinstance(x, Lit) and isinstance(x.value, int) \
+            and not isinstance(x.value, bool):
+        return x.value
+    return None
+_POKE_WIDTHS = {"poke8": 1, "poke16": 2, "poke32": 4, "poke64": 8}
+
+
+def _describe_operand(x):
+    """把 IR 操作数说人话，供"类型未知，没法比较"这类诊断点名。"""
+    if isinstance(x, Lit):
+        v = x.value
+        if isinstance(v, bool):
+            return "真/假常量"
+        if isinstance(v, int):
+            return "常量 %d" % v
+        if isinstance(v, float):
+            return "常量 %r" % v
+        if isinstance(v, str):
+            return "字符串常量"
+        return "空常量"
+    return "`%s`" % (x,)
+
+# 5.19.0（S4）：Linux 系统调用直通。号写死在这里而不是引 linux_rt，
+# 是为了内建分派表保持纯数据、不在模块导入期牵连平台模块。
+# x86-64: read=0 write=1 open=2 close=3 mmap=9 munmap=11 exit_group=231
+_OS_CALLS = {"os_read": 0, "os_write": 1, "os_open": 2, "os_close": 3,
+             "os_stat": 4, "os_lseek": 8, "os_munmap": 11}
+_OS_ARITY = {"os_open": 3, "os_read": 3, "os_write": 3, "os_close": 1,
+             "os_stat": 2, "os_lseek": 3, "os_munmap": 2}
+# 进程启动参数：_start 把栈顶的 argc/argv 抄进这两个槽（argc, argv 基址）
+OS_ARGS_SYM = "__os_args"
+# struct stat（x86-64）：只承诺这两个字段
+_STAT_SIZE_OFF = 48
+_STAT_MODE_OFF = 24
+# 内建名 -> (宽度, 偏移)
+_STAT_FIELDS = {"os_stat_size": (8, _STAT_SIZE_OFF),
+                "os_stat_mode": (4, _STAT_MODE_OFF)}
+
+# 5.18.0：标量类型的字节宽度。这是 sizeof() 的唯一口径来源。
+_TYPE_BYTES = {
+    "u8": 1, "i8": 1, "bool": 1, "byte": 1,
+    "u16": 2, "i16": 2, "short": 2,
+    "u32": 4, "i32": 4, "f32": 4, "float": 4,
+    "u64": 8, "i64": 8, "int": 8, "f64": 8, "double": 8,
+    "usize": 8, "isize": 8, "ptr": 8, "str": 8, "char": 8,
+    "list": 8, "dict": 8, "none": 8,
+}
+
+
+def _const_str(op):
+    """把 IR 操作数当编译期字符串取出来（只认字面量）。"""
+    v = getattr(op, "value", None)
+    return v if isinstance(v, str) else None
 
 # 诊断导出（infer_types 内部描述，仅供调试脚本读取）
 _INFER_DBG = {}
@@ -159,8 +240,32 @@ def _bin_type(op, tx, ty):
     return T_UNKNOWN
 
 
+# 5.35.0：返回整数、类型里写死的内建。
+# 这里少一个名字，后果不是"少一点优化"——`peek64(addr)` 会被当成 unknown，
+# 于是 `if a == b`（两侧都是未知）在原生档走 __rt_eq_dyn 动态分派（多一次调用），
+# 在裸机档干脆链接失败（没有运行时，__rt_eq_dyn 根本不存在）。
+# 所以这张表是"语义"，不是"优化"：列进去的每一个，返回值都确实是 rax 里的整数。
+_INT_RET_BUILTINS = frozenset({
+    # 按宽度裸读，返回读出来的整数
+    "peek8", "peek16", "peek32", "peek64",
+    # 端口/控制寄存器/中断栈地址/系统调用入口地址
+    "inb", "cpu_cs", "cpu_cr0", "cpu_cr2", "cpu_cr3", "cpu_wp_on",
+    "isr_addr", "syscall_enable",
+    # 编译期折叠成整数的地址运算
+    "sizeof", "offsetof",
+    # Linux 系统调用直通：返回值就是 rax（-errno 也是整数）
+    "os_read", "os_write", "os_open", "os_close", "os_stat", "os_stat_size",
+    "os_stat_mode", "os_lseek", "os_mmap_file", "os_mmap_shared", "os_munmap",
+    "os_argc", "os_argv", "os_strlen", "os_map_at", "os_mprotect",
+    # 任务切换返回 rax
+    "ctx_switch",
+})
+
+
 def _builtin_ret_type(name):
     # len/int/ord/div 返回整数；str/chr/cstr_to_str 返回字符串；range 返回列表
+    if name in _INT_RET_BUILTINS:
+        return T_INT
     if name in ("len", "int", "ord", "div", "system", "to_num"):
         return T_INT
     if name in ("str", "chr", "cstr_to_str", "exedir", "fileread", "to_str",
@@ -818,7 +923,15 @@ def _spill_disp(k):
 
 
 class NativeEmitter:
-    def __init__(self, module, target="win"):
+    def __init__(self, module, target="win", freestanding=False, base=None,
+                 kernel=False):
+        self.freestanding = freestanding
+        # 5.21.0（S6）：内核档。隐含裸机档，且入口是 32 位 Multiboot 引导前缀。
+        self.kernel = kernel
+        self._k64_patch = -1
+        # 映像基址（仅 ELF 目标有意义）：None = 用 elf64 的默认 0x400000。
+        # 5.20.0 的加载器要把它给自己挪开，才能空出子程序的固定地址。
+        self.base = base
         self.module = module
         self.target = target
         self.asm = Asm()
@@ -867,10 +980,14 @@ class NativeEmitter:
         self._collect_ffi()
         self._precheck()
         self._alloc_all()
+        if self.kernel:
+            self._emit_kernel_boot()
         self._emit_runtime()
         for fn in self.order:
             self._emit_function(fn)
         self._emit_start()
+        if self.kernel:
+            self._patch_kernel_boot()
         # 字符串池前后加边界符号，供 __rt_hash 识别 find_block=0 的静态字符串
         # 字面量（整数/指针与静态串都无 GC 块，需靠区间区分，保证静态串走 FNV
         # 内容哈希，与 GC 堆字符串哈希一致，dict 开放寻址才能正确命中）。
@@ -878,11 +995,42 @@ class NativeEmitter:
         rdata.update(self.pool.data)
         rdata["__rstr_end"] = b"\0"
         rdata.update(self.fpool.data)
-        rdata.update(RDATA_STRINGS)
-        rdata.update(BUILTIN_RDATA)
-        rdata.update(HEAP_RDATA)
-        rdata.update(SYS_RDATA)
+        if not self.freestanding:
+            rdata.update(RDATA_STRINGS)
+            rdata.update(BUILTIN_RDATA)
+            rdata.update(HEAP_RDATA)
+            rdata.update(SYS_RDATA)
         mod_size = _align16(max(16, 8 * len(self.global_slot)))
+        if self.freestanding:
+            # 只留程序真正会写到的槽。332 KB 的调试缓冲是"诊断能力"，
+            # 裸机档第一刀就是把它整块摘掉——这也是 S3 的验收内容。
+            # GC 全局区里 32 KB 的 LOS 槽表同样不需要（没有堆，没有大对象），
+            # 只保留到 G_SIZE（含行号槽）为止。
+            from .heap_rt import G_SIZE
+            data = {G_SYM: b"\0" * (G_SIZE + 8),
+                    MOD_G_SYM: b"\0" * mod_size,
+                    OS_ARGS_SYM: b"\0" * 16}       # [0]=argc, [8]=argv
+            from .elf64 import link_elf
+            try:
+                if self.kernel:
+                    # 内核：32 位 ELF 容器（Multiboot 规定）+ 64 位机器码。
+                    # 入口是 32 位引导前缀；文本段必须落在 base+0x1000。
+                    from .elf64 import link_elf32_kernel
+                    base0 = self.base if self.base is not None else 0x100000
+                    return link_elf32_kernel(self.asm, rdata, data,
+                                             "_kentry32", base0)
+                return link_elf(self.asm, rdata, data, "_start", compact=True,
+                                **self._base_kw())
+            except ValueError as e:
+                msg = str(e)
+                if "未定义符号" not in msg:
+                    raise
+                sym = msg.split("未定义符号:")[-1].strip()
+                raise ImporException(
+                    "BackendError",
+                    "裸机档没有运行时，用不到 %s；这条程序需要堆或 GC"
+                    "（list/dict/类实例/字符串拼接超出编译期折叠范围都属于这一类）。"
+                    "`impor run` 或普通 `--elf` 可跑。" % sym, 0)
         data = {G_SYM: b"\0" * G_TOTAL, MOD_G_SYM: b"\0" * mod_size,
                 "__diag": b"\0" * 65536, "__diag_n": b"\0" * 8,
                 "__miss_n": b"\0" * 8, "__miss_buf": b"\0" * 4096,
@@ -900,10 +1048,14 @@ class NativeEmitter:
                 "__snap2_mem": b"\0" * 65536, "__snap2_seg": b"\0" * 8,
                 "__reuse": b"\0" * 16384, "__reuse_n": b"\0" * 8,
                 "__volsave": b"\0" * 64,
-                "__swcheck": b"\0" * 4096}
+                "__swcheck": b"\0" * 4096,
+                # 5.20.0：_start/__start 把 argc/argv 抄进这里，os_argc/os_argv 读它。
+                # 原先只有裸机档有这两个槽，于是同一句 os_argc() 在 --elf 下报"不可用"；
+                # 加载器自己就是普通 --elf，这个洞必须先补上。
+                OS_ARGS_SYM: b"\0" * 16}
         if self.target == "linux":
             from .elf64 import link_elf
-            return link_elf(self.asm, rdata, data, "__start")
+            return link_elf(self.asm, rdata, data, "__start", **self._base_kw())
         imports = {"kernel32.dll": [
             "GetStdHandle", "WriteFile", "ExitProcess", "VirtualAlloc",
             "VirtualFree",
@@ -1372,6 +1524,22 @@ class NativeEmitter:
         elif v is None:
             self.asm.mov_imm32(dst, 0)
 
+    def _type_size_of(self, op):
+        """sizeof 的求值核心：标量类型表 → struct 布局表 → None（未知）。"""
+        name = _const_str(op)
+        if name is None:
+            return None
+        if name in _TYPE_BYTES:
+            return _TYPE_BYTES[name]
+        cls = self.module.class_by_name(name)
+        if cls is not None and cls.is_struct:
+            return cls.byte_size()
+        return None
+
+    def _next_mem_label(self):
+        self._mem_seq = getattr(self, "_mem_seq", 0) + 1
+        return self._mem_seq
+
     def _load_operand(self, x, dst, fname):
         if isinstance(x, str) and x in self.mod_global_names \
                 and x not in self.local_names.get(fname, ()):
@@ -1444,7 +1612,197 @@ class NativeEmitter:
             self.asm.cvtsi2sd(xmm, T_R10)
 
     # ---------- 运行时例程 ----------
+    def _emit_kernel_boot(self):
+        """在文本段最前面铺 Multiboot 头 + GDT + 32 位入口。
+
+        位置必须固定：Multiboot 头要落在文件前 8192 字节内且 4 字节对齐，
+        而 GDT 指针与远跳目标都是绝对地址，只能由"文本段从 base+0x1000 开始"
+        这个约定算出来。
+        """
+        from . import kern_rt
+        a = self.asm
+        base = self.base if self.base is not None else kern_rt.KERN_BASE
+        text_vaddr = base + 0x1000
+        a.raw(kern_rt.multiboot_header())
+        a.raw(kern_rt.gdt_bytes(text_vaddr))
+        a.label("_kentry32")
+        stub, disp_off = kern_rt.entry32_bytes(text_vaddr)
+        # 远跳目标（_kstart64 的绝对地址）要等到 _emit_start 发完才知道，先记位置
+        self._k64_patch = len(a.buf) + disp_off
+        a.raw(stub)
+        # 任务蹦床：落在文本段固定偏移 0x100（= base + 0x1100），
+        # 好让 Impor 源码能用常量算出"新任务的返回地址"。
+        # 只有模块里定义了 ktask 才发，别的内核用例不受影响。
+        # 函数名在 IR 里带参数类型后缀（ktask__i），所以按前缀找
+        task_fn = None
+        for _fn in getattr(self.module, "funcs", ()):
+            if _fn.name == "ktask" or _fn.name.startswith("ktask__"):
+                task_fn = _fn.name
+                break
+        if task_fn is not None:
+            while a.here() < kern_rt.TASK_TRAMP_OFF:
+                a.raw(b"\x90")
+            if a.here() != kern_rt.TASK_TRAMP_OFF:
+                raise ImporException("BackendError", "引导前缀过长，占用了任务蹦床位置", 0)
+            a.label("_task_tramp")
+            a.call(self._fn_label(task_fn))
+            a.raw(kern_rt.halt_bytes())
+        # 上下文切换子程序：任何内核用例都可能用（并发是通用能力）。
+        a.label("__ctx_switch")
+        a.raw(kern_rt.ctx_switch_bytes())
+        # 中断/异常入口桩：只有模块里定义了 k_irq 才发（其他内核用例不背这份体积）。
+        irq_fn = None
+        for _fn in getattr(self.module, "funcs", ()):
+            if _fn.name == "k_irq" or _fn.name.startswith("k_irq__"):
+                irq_fn = _fn.name
+                break
+        if irq_fn is not None:
+            for vec in kern_rt.ISR_VECTORS:
+                self._emit_isr_stub(vec, irq_fn)
+            # 5.30.0（S7）：SYSCALL 入口。和中断桩一起发，因为两者共用 k_irq
+            # 和同一套帧布局——少发一个，syscall_enable() 就会指到空地址上。
+            self._emit_syscall_entry(irq_fn)
+
+    def _emit_syscall_entry(self, irq_fn):
+        """发 SYSCALL 入口桩（LSTAR 指向这里）。
+
+        与中断桩最大的差别：硬件不帮忙。SYSCALL 进来时
+        RSP 还是用户的、帧一个字都没压，只有 RCX=返回地址、R11=用户 RFLAGS
+        是白送的；RFLAGS 里的位按 FMASK 被清掉（IF 这样才保证不会被打断）。
+
+        所以这里手工补三件事，且顺序不能动：
+        1. 先存用户 RSP（换栈之后就再也拿不到了）；
+        2. 换到内核栈（从 SYSCALL_KSP 取，中断那条路是硬件读 TSS.rsp0）；
+        3. 按「和中断帧一模一样」的 168 字节布局把 ss/rsp/rflags/cs/rip 铺上去，
+           这样 k_irq 和 iretq 都不用知道这次是 int 0x80 还是 syscall。
+        """
+        from . import kern_rt as _k
+
+        a = self.asm
+        a.label("_syscall_entry")
+        a.raw(b"\x48\x89\x24\x25" + struct.pack("<I", _k.SYSCALL_URSP))
+        a.raw(b"\x48\x8B\x24\x25" + struct.pack("<I", _k.SYSCALL_KSP))
+        # iretq 帧尾，从高地址往低地址压：ss → rsp → rflags → cs → rip
+        a.push_imm32(_k.SEL_UDATA)
+        a.raw(b"\xFF\x34\x25" + struct.pack("<I", _k.SYSCALL_URSP))   # push [URSP]
+        a.push(REG["r11"])              # 硬件留的用户 RFLAGS
+        a.push_imm32(_k.SEL_UCODE)
+        a.push(REG["rcx"])              # 硬件留的返回地址
+        a.raw(b"\x6A\x00")              # 假错误码：和中断帧对齐，退出时一起抹掉
+        for reg in ("rax", "rcx", "rdx", "rsi", "rdi",
+                    "r8", "r9", "r10", "r11"):
+            a.push(REG[reg])
+        for reg in ("rbx", "rbp", "r12", "r13", "r14", "r15"):
+            a.push(REG[reg])
+        a.mov_rr(REG["r11"], REG["rsp"])
+        a.mov_imm32(REG["r10"], _k.IRQ_FRAME)
+        a.store(REG["r11"], REG["r10"], 0)
+        a.mov_imm32(REG["r11"], _k.SYSCALL_VEC)
+        a.mov_imm32(REG["r10"], _k.IRQ_VEC)
+        a.store(REG["r11"], REG["r10"], 0)
+        a.call(self._fn_label(irq_fn))
+        a.mov_rr(REG["rsp"], REG["rax"])
+        # 这里不做 fxsave/fxrstor：syscall 是被调用方主动进来的，不是抢占，
+        # 用户的 XMM 还热在寄存器里，存了反而多一次 512 字节的账。
+        for reg in ("r15", "r14", "r13", "r12", "rbp", "rbx"):
+            a.pop(REG[reg])
+        for reg in ("r11", "r10", "r9", "r8", "rdi", "rsi", "rdx", "rcx", "rax"):
+            a.pop(REG[reg])
+        a.add_rsp(8)
+        a.iretq()
+
+    def _emit_isr_stub(self, vec, irq_fn):
+        """发一个中断入口桩：统一压假错误码 → 压调用者保存寄存器 → 调 k_irq
+        → 用它返回的栈指针继续 → 弹寄存器 → iretq。
+
+        为什么要把"压假错误码"放在最前：CPU 对 #PF/#GP/#DF 会自己压一个错误码，
+        对时钟中断不会。桩里统一成"有错误码"的形状，后面的偏移才是一个常数；
+        不需要错误码的向量补一个 0，退出时无差别 `add rsp, 8` 抹掉。
+        """
+        from . import kern_rt as _k
+
+        a = self.asm
+        a.label("_isr_%d" % vec)
+        if vec not in _k.ERR_CODE_VECTORS:
+            a.raw(b"\x6A\x00")                  # 没有 CPU 错误码的向量补一个 0
+        for reg in ("rax", "rcx", "rdx", "rsi", "rdi",
+                    "r8", "r9", "r10", "r11"):
+            a.push(REG[reg])
+        # 被调用者保存寄存器也必须进帧。Impor 的局部量走 rbp 寻址、循环不变量
+        # 常常缓存进 r15 之类；如果帧里没有它们，换栈 iretq 到另一条流时，
+        # 那条流会带着"别人"的 rbp 继续跑——它的局部量会读到另一条流的槽位。
+        for reg in ("rbx", "rbp", "r12", "r13", "r14", "r15"):
+            a.push(REG[reg])
+        # 浮点状态：先按"当前是哪条流"存进它自己的 FXSAVE 区。
+        # 位置必须在调 k_irq 之前——k_irq 一旦用上浮点，任务的值就已经被踩了。
+        self._emit_fx_area(save=True)
+        # 帧指针 + 向量号写进固定槽（r11 已存档，可以随便用）
+        a.mov_rr(REG["r11"], REG["rsp"])
+        a.mov_imm32(REG["r10"], _k.IRQ_FRAME)
+        a.store(REG["r11"], REG["r10"], 0)
+        a.mov_imm32(REG["r11"], vec)
+        a.mov_imm32(REG["r10"], _k.IRQ_VEC)
+        a.store(REG["r11"], REG["r10"], 0)
+        a.call(self._fn_label(irq_fn))
+        a.mov_rr(REG["rsp"], REG["rax"])          # 切到 k_irq 指定的栈
+        # 栈已经换了，cur 也已经被 k_irq 改成"要跑的那条流"，现在恢复它的 XMM。
+        # 放在弹寄存器之前：这一步要借 r10/r11 算地址，弹完就借不得了。
+        self._emit_fx_area(save=False)
+        for reg in ("r15", "r14", "r13", "r12", "rbp", "rbx"):
+            a.pop(REG[reg])
+        for reg in ("r11", "r10", "r9", "r8", "rdi", "rsi", "rdx", "rcx", "rax"):
+            a.pop(REG[reg])
+        a.add_rsp(8)                              # 抹掉错误码（有/无都由桩统一了）
+        a.iretq()
+
+    def _emit_fx_area(self, save):
+        """fxsave / fxrstor 到「当前是哪条流」自己的 512 字节区。
+
+        地址 = FX_BASE + (cur-1)*512，用移位算，不做分支。
+        注意：fxrstor 会把整块 512 字节当状态读进来，所以两条流的区在开跑之前
+        必须先写成合法的 FPU 状态（FCW=0x037F / MXCSR=0x1F80），否则第一条流
+        被换回来时会把垃圾控制字装进 CPU。
+        """
+        from . import kern_rt as _k
+
+        a = self.asm
+        a.mov_imm32(REG["r10"], _k.CUR_SLOT)
+        a.load(REG["r10"], REG["r10"], 0)
+        a.alu_ri("sub", REG["r10"], 1)
+        a.shl_ri(REG["r10"], 9)
+        a.mov_imm32(REG["r11"], _k.FX_BASE)
+        a.alu_rr("add", REG["r11"], REG["r10"])
+        (a.fxsave_reg if save else a.fxrstor_reg)(REG["r11"])
+
+    def _patch_kernel_boot(self):
+        """回填 32→64 远跳的绝对目标地址。"""
+        import struct as _struct
+        from . import kern_rt
+        if self._k64_patch < 0:
+            raise ImporException("BackendError", "内核引导前缀没有发射", 0)
+        if "_kstart64" not in self.asm.labels:
+            raise ImporException("BackendError", "内核档缺少 _kstart64", 0)
+        base = self.base if self.base is not None else kern_rt.KERN_BASE
+        target = base + 0x1000 + self.asm.labels["_kstart64"]
+        _struct.pack_into("<I", self.asm.buf, self._k64_patch, target)
+
+    def _base_kw(self):
+        """link_elf 的基址参数：没指定就不传，别让默认值在这里再抄一遍。"""
+        return {} if self.base is None else {"base": self.base}
+
     def _emit_runtime(self):
+        if self.freestanding:
+            # freestanding：只保留"能把一行字送到 stdout"的最小集合。
+            # write（系统调用 1）、strlen、整数转字符串——三者都只用栈，不碰堆。
+            # 没有 GC、没有堆、没有拼接、没有 Dtoa/Atod、没有调试缓冲。
+            self._rt_write()
+            self._rt_strlen()
+            self._rt_int_to_str()
+            self._emit_bare_abort()
+            # 检查指令还在产物里，落点必须一起发；不发就是链接期缺符号
+            self._emit_divzero_trap()
+            self._emit_ovf_trap()
+            return
         self._rt_write()
         self._rt_strlen()
         self._rt_int_to_str()
@@ -1454,10 +1812,49 @@ class NativeEmitter:
         BuiltinRt(self.asm, self.target).emit()
         HeapRt(self.asm, self.target, len(self.global_slot)).emit()
         self._emit_divzero_trap()
+        self._emit_ovf_trap()
+
+    def _emit_bare_abort(self):
+        # 裸机档的 abort：没有 stderr 可写，直接以 1 结束。
+        # 这是刻意的取舍——"报错信息"是运行时的责任，而这个档位没有运行时。
+        a = self.asm
+        a.label("__rt_abort")
+        from . import linux_rt
+        linux_rt.emit_exit_imm(a, 1)
+
+    def _emit_ovf_trap(self):
+        if self.freestanding:
+            # 和除零一样：message 不打印（没有写屏前的能力），但落点必须有。
+            # 少这一条 label，任何带加减乘的程序都会在链接期报"未定义符号"——
+            # 而且错误会伪装成"缺少运行时"，实际是漏发了一个 trap 入口。
+            a = self.asm
+            a.label("__rt_ovf_trap")
+            a.call("__rt_abort")
+            return
+        a = self.asm
+        # RCX 由调用点填好（三种运算各一条消息），这里只负责对齐 + 报错。
+        a.label("__rt_ovf_trap")
+        a.push(REG["rbp"])
+        a.mov_rr(REG["rbp"], REG["rsp"])
+        a.alu_ri("and", REG["rsp"], -16)
+        a.call("__rt_abort")
 
     def _emit_divzero_trap(self):
+        if self.freestanding:
+            # 裸机档不打印消息（没有写屏能力），但检查指令还在，
+            # 落点统一指向 __rt_abort。
+            a = self.asm
+            a.label("__rt_divzero_trap")
+            a.call("__rt_abort")
+            return
         a = self.asm
         a.label("__rt_divzero_trap")
+        # 这个入口是从表达式中间直接 call 过来的，栈对齐不一定满足 Windows x64
+        # 的 16 字节要求（ExitProcess 内部不保证容忍错位）。既然必然不返回，
+        # 就地把 rsp 对齐再进 __rt_abort，否则表现为"信息打印对了、退出码 0xC0000005"。
+        a.push(REG["rbp"])
+        a.mov_rr(REG["rbp"], REG["rsp"])
+        a.alu_ri("and", REG["rsp"], -16)
         a.lea_rip(T_RCX, M_DIV_ZERO)
         a.call("__rt_abort")
 
@@ -1877,6 +2274,18 @@ class NativeEmitter:
             elif op == "*":
                 a.mulsd(XMM0, XMM1)
             else:
+                # 除零静默成 inf 是"安全区里藏未定义行为"：解释器在这里抛
+                # ZeroDivisionError [E1001]，原生档必须同样中止，否则同一份源码
+                # 在两档下结论相反（10/0 得到 inf 而不是报错）。
+                # 先判 NaN（comisd 对无序会置 ZF=1），否则 NaN/0 会被误判成除零。
+                a.xorpd(XMM5, XMM5)
+                a.comisd(XMM1, XMM5)
+                dz = self._next_mem_label()
+                skip = "__dz_skip_%d" % dz
+                a.jcc("jp", skip)
+                a.jcc("jne", skip)
+                a.call("__rt_divzero_trap")
+                a.label(skip)
                 a.divsd(XMM0, XMM1)
             self._store_float(dst, XMM0, fn.name)
             return
@@ -1919,6 +2328,17 @@ class NativeEmitter:
         # 两侧均 unknown 的相等/不等：运行时动态分派（可能是字符串，也可能是 int），
         # 不能直接做整数指针比较，否则非驻留字符串恒判不等。
         if op in ("==", "!=") and tl == T_UNKNOWN and tr == T_UNKNOWN:
+            if self.freestanding:
+                # 裸机档没有运行时：__rt_eq_dyn 是链接期才发现的未定义符号，
+                # 报出来只剩一句"链接器找不到 __rt_eq_dyn"，跟源码位置毫无关系。
+                # 在这里当场拦住，并把两个操作数点名——它们就是线索。
+                raise ImporException(
+                    "BackendError",
+                    "裸机档无法比较两个类型未知的值（%s %s %s）："
+                    "原生后端会调用 __rt_eq_dyn 做运行时分派，而裸机档没有运行时。"
+                    "把两侧都变成确定的整数（比如先 `var x = 0` 再赋值），"
+                    "或改用原生后端认识的内建（peek64/inb/os_* 现在都会推断成 int）。"
+                    % (_describe_operand(aa[2]), op, _describe_operand(aa[3])), 0)
             self._load_operand(aa[2], T_RCX, fn.name)
             self._load_operand(aa[3], T_RDX, fn.name)
             a.call("__rt_eq_dyn")
@@ -1931,8 +2351,17 @@ class NativeEmitter:
         self._load_operand(aa[3], T_R11, fn.name)
         if op in ("+", "-"):
             a.alu_rr("add" if op == "+" else "sub", T_R10, T_R11)
+            # 溢出必须中止：解释器在这里抛 E1012，原生档若静默环绕，
+            # 同一份源码会给出两个不同的数（且没有任何痕迹）。
+            # 裸机档不打印消息（没有运行时文案），所以不引 RCX，省下符号依赖。
+            if not self.freestanding:
+                a.lea_rip(T_RCX, M_OVF_ADD if op == "+" else M_OVF_SUB)
+            a.jcc("jo", "__rt_ovf_trap")
         elif op == "*":
             a.imul_rr(T_R10, T_R11)
+            if not self.freestanding:
+                a.lea_rip(T_RCX, M_OVF_MUL)
+            a.jcc("jo", "__rt_ovf_trap")
         elif op in ("//", "%"):
             a.test_rr(T_R11, T_R11)
             a.jcc("je", "__rt_divzero_trap")
@@ -1997,6 +2426,34 @@ class NativeEmitter:
             self._store_to(dst, REG["rax"], fn.name)
 
     # ---------- 内建调用（len/int/str/ord/chr，均单参数） ----------
+    def _emit_sys_call(self, nr, operands, dst, fn, lineno=0):
+        """发一次 Linux 系统调用，参数 0~6 个，返回值存进 dst。
+
+        参数顺序照内核约定：RDI/RSI/RDX/R10/R8/R9。RDI 在 REAL_REGS 里，
+        是会被寄存器分配器真正分出去的；RSI/RDX/R8/R9 也随时可能承载活值。
+        所以调用前后各保存/恢复一次，不能让 syscall 的参数写法污染调用方状态——
+        这种污染在测试里表现为"某个变量莫名变了个数"，极难定位。
+        R10/R11 是 scratch，不进保存列表；装载实参一律走 R11，避免和第四实参撞车。
+        """
+        a = self.asm
+        arg_regs = ("rdi", "rsi", "rdx", "r10", "r8", "r9")
+        saved = ("rdi", "rsi", "rdx", "r8", "r9")
+        for r in saved:
+            a.push(REG[r])
+        # 逐个求值后压栈，避免先算的实参被后算的求值过程改掉
+        for op in reversed(operands):
+            self._load_operand(op, REG["r11"], fn.name)
+            a.push(REG["r11"])
+        for r in arg_regs[:len(operands)]:
+            a.pop(REG[r])
+        a.mov_imm32(REG["rax"], nr)
+        a.syscall()
+        a.mov_rr(REG["r11"], REG["rax"])       # 先接住返回值，再恢复寄存器
+        for r in reversed(saved):
+            a.pop(REG[r])
+        a.mov_rr(REG["rax"], REG["r11"])
+        self._store_to(dst, REG["rax"], fn.name)
+
     def _emit_builtin_call(self, ins, fn):
         a = self.asm
         aa = ins.args
@@ -2005,10 +2462,414 @@ class NativeEmitter:
             # to_str 语义等同 str，归一化后复用函数末尾完整的 str 发射（全类型）
             callee = "str"
         if callee == "exit":
-            # exit(code)：加载退出码到 RCX，调 ExitProcess 结束进程，不返回。
+            # exit(code)：win=ExitProcess；linux=exit_group 系统调用（零导入）
             code_op = aa[2] if len(aa) > 2 else Lit(0)
             self._load_operand(code_op, T_RCX, fn.name)
-            a.call_rip("ExitProcess")
+            if self.target == "linux":
+                from . import linux_rt
+                a.mov_rr(REG["rdi"], REG["rcx"])
+                a.mov_imm32(REG["rax"], linux_rt.SYS_EXIT_GROUP)  # 231
+                a.syscall()
+            else:
+                a.call_rip("ExitProcess")
+            return
+        # ---------------------------------------------------------------
+        # 5.18.0（系统语言 S1）：内存模型
+        #
+        # 四个入口，全部是编译期或单条指令级操作，不引入任何库：
+        #   sizeof("T")          编译期常量：类型/struct 的字节大小
+        #   offsetof("T", "f")   编译期常量：字段字节偏移（布局 = 8 字节一槽）
+        #   alloc(n)             目标平台页分配（win=VirtualAlloc，linux=anon mmap）
+        #   peek8/16/32/64(a)    按宽度读地址，零扩展
+        #   poke8/16/32/64(a, v) 按宽度写地址，取低位置
+        #   memzero(a, n)        rep stosb 清零
+        #   memcpy(d, s, n)      rep movsb 拷贝
+        #
+        # 这是"地址从只能写变成可读"的那一步：此前 std/mem 只能 put 不能 get，
+        # 系统程序连一个链表都走不动。
+        # ---------------------------------------------------------------
+        if callee == "sizeof":
+            size = self._type_size_of(aa[2] if len(aa) > 2 else None)
+            if size is None:
+                raise ImporException(
+                    "BackendError",
+                    "sizeof 的参数必须是类型名或 struct 名的字符串，"
+                    "例如 sizeof(\"u64\") / sizeof(\"Point\")",
+                    ins.lineno)
+            a.mov_imm64(REG["rax"], size)
+            self._store_to(dst, REG["rax"], fn.name)
+            return
+        if callee == "offsetof":
+            cls_name = _const_str(aa[2] if len(aa) > 2 else None)
+            fld = _const_str(aa[3] if len(aa) > 3 else None)
+            cls = self.module.class_by_name(cls_name) if cls_name else None
+            off = cls.field_offset(fld) if (cls is not None and cls.is_struct) else None
+            if off is None:
+                raise ImporException(
+                    "BackendError",
+                    "offsetof(\"%s\", \"%s\")：没有这个 struct 或字段"
+                    % (cls_name, fld),
+                    ins.lineno)
+            a.mov_imm64(REG["rax"], off)
+            self._store_to(dst, REG["rax"], fn.name)
+            return
+        if callee == "elem":
+            # elem(base, i, "T") = base + i * sizeof("T")
+            # 存在的意义：把"第 i 块从哪开始"这件事交给编译器算。手写 i * stride
+            # 一旦 stride 记错（改了 struct 字段数就会变），写入会静默落到隔壁块里，
+            # 这是 A 档口径下最容易犯且最难查的错。
+            size = self._type_size_of(aa[4] if len(aa) > 4 else None)
+            if size is None:
+                raise ImporException(
+                    "BackendError",
+                    "elem 的第三个参数必须是 struct 名的字符串，例如"
+                    " elem(arena, i, \"Point\")",
+                    ins.lineno)
+            self._load_operand(aa[2], REG["r10"], fn.name)
+            self._load_operand(aa[3], REG["r11"], fn.name)
+            a.mov_imm64(REG["rax"], size)
+            a.imul_rr(REG["r11"], REG["rax"])
+            a.alu_rr("add", REG["r10"], REG["r11"])
+            self._store_to(dst, REG["r10"], fn.name)
+            return
+        if callee == "alloc":
+            self._load_operand(aa[2], REG["r10"], fn.name)
+            if self.target == "linux":
+                from . import linux_rt
+                # 与 os_* 同法：mmap 要动 RDI/RSI/RDX/R8/R9，先保存再发
+                saved = ("rdi", "rsi", "rdx", "r8", "r9")
+                for r in saved:
+                    a.push(REG[r])
+                linux_rt.emit_anon_mmap(a, REG["r10"], 3)   # PROT_READ|PROT_WRITE
+                a.mov_rr(REG["r10"], REG["rax"])
+                for r in reversed(saved):
+                    a.pop(REG[r])
+                a.mov_rr(REG["rax"], REG["r10"])
+            else:
+                a.mov_rr(REG["rdx"], REG["r10"])
+                a.xor_rr(REG["rcx"], REG["rcx"])
+                a.mov_imm32(REG["r8"], MEM_COMMIT_RESERVE)
+                a.mov_imm32(REG["r9"], PAGE_READWRITE)
+                a.sub_rsp(32)
+                a.call_rip("VirtualAlloc")
+                a.add_rsp(32)
+            self._store_to(dst, REG["rax"], fn.name)
+            return
+        if callee in _STAT_FIELDS:
+            # struct stat 是内核结构，字段偏移不该散落在用户代码里——
+            # 和 elem 一个道理：让编译器持有"布局知识"，用户只写语义。
+            self._load_operand(aa[2], REG["r10"], fn.name)
+            a.mov_imm32(REG["rax"], _STAT_FIELDS[callee][1])
+            a.alu_rr("add", REG["r10"], REG["rax"])
+            if _STAT_FIELDS[callee][0] == 4:
+                a.load_dword(REG["rax"], REG["r10"], 0)
+            else:
+                a.load(REG["rax"], REG["r10"], 0)
+            self._store_to(dst, REG["rax"], fn.name)
+            return
+        if callee == "os_mmap_shared":
+            # 共享映射：写进去会回文件。MAP_SHARED=1，而不是私有那份 2。
+            # 语义不同就是不同的内建，不做开关参数——开关会让人写出"我以为
+            # 是私有其实在改文件"的代码。
+            if self.target != "linux":
+                raise ImporException(
+                    "BackendError",
+                    "os_mmap_shared() 是 Linux 系统调用；Windows 目标请用 ffi_call",
+                    ins.lineno)
+            from . import linux_rt
+            fd = aa[2] if len(aa) > 2 else Lit(0)
+            ln = aa[3] if len(aa) > 3 else Lit(0)
+            off = aa[4] if len(aa) > 4 else Lit(0)
+            self._emit_sys_call(linux_rt.SYS_MMAP,
+                                [Lit(0), ln, Lit(3), Lit(1), fd, off],
+                                dst, fn, ins.lineno)
+            return
+        if callee in ("os_argc", "os_argv"):
+            a.lea_rip(REG["r10"], OS_ARGS_SYM)
+            if callee == "os_argc":
+                a.load(REG["rax"], REG["r10"], 0)
+            else:
+                self._load_operand(aa[2] if len(aa) > 2 else Lit(0),
+                                   REG["r11"], fn.name)
+                a.mov_imm32(REG["rax"], 8)
+                a.imul_rr(REG["r11"], REG["rax"])
+                a.load(REG["rax"], REG["r10"], 8)        # argv 基址
+                a.alu_rr("add", REG["r11"], REG["rax"])
+                a.load(REG["rax"], REG["r11"], 0)        # argv[i]
+            self._store_to(dst, REG["rax"], fn.name)
+            return
+        if callee == "os_strlen":
+            # 裸指针版 strlen：给 argv 这种"只有地址、没有类型"的字符串用
+            self._load_operand(aa[2] if len(aa) > 2 else Lit(0), T_RCX, fn.name)
+            a.call("__rt_strlen")
+            self._store_to(dst, REG["rax"], fn.name)
+            return
+        if callee == "os_mmap_file":
+            # mmap(addr=0, len, PROT_READ|WRITE=3, MAP_PRIVATE=2, fd, offset)
+            # 只做私有只读映射的常见形态；offset 必须页对齐（通常传 0）。
+            if self.target != "linux":
+                raise ImporException(
+                    "BackendError",
+                    "os_mmap_file() 是 Linux 系统调用；Windows 目标请用 ffi_call",
+                    ins.lineno)
+            from . import linux_rt
+            ln = aa[3] if len(aa) > 3 else Lit(0)
+            fd = aa[2] if len(aa) > 2 else Lit(0)
+            off = aa[4] if len(aa) > 4 else Lit(0)
+            self._emit_sys_call(linux_rt.SYS_MMAP,
+                                [Lit(0), ln, Lit(3), Lit(2), fd, off],
+                                dst, fn, ins.lineno)
+            return
+        if callee in ("lidt", "cpu_cr2", "isr_addr", "sti"):
+            # 5.22.0（S6 第二刀）：中断与缺页。
+            if callee == "lidt":
+                # 地址可以是变量（IDTR 往往先 poke 再装），装进 rax 后用 [rax] 形式。
+                self._load_operand(aa[2], REG["rax"], fn.name)
+                a.lidt_reg(REG["rax"])
+            elif callee == "cpu_cr2":
+                a.read_cr2(REG["rax"])
+            elif callee == "sti":
+                a.sti()
+            else:
+                vec = _as_int_literal(aa[2])
+                if vec is None:
+                    raise ImporException("BackendError", "isr_addr() 的向量号必须是常量", 0)
+                lab = "_isr_%d" % vec
+                if lab not in a.labels:
+                    raise ImporException(
+                        "BackendError",
+                        "向量 %d 没有安装入口（内核只发了 8/13/14/32 的桩）" % vec, 0)
+                base0 = self.base if self.base is not None else 0x100000
+                a.mov_imm64(REG["rax"], base0 + 0x1000 + a.labels[lab])
+            self._store_to(dst, REG["rax"], fn.name)
+            return
+        if callee in ("lgdt", "ltr", "enter_user"):
+            # 5.24.0（S6 第四刀）：GDT / TSS / 降权。
+            from . import kern_rt as _kr
+            if callee == "lgdt":
+                # 和 lidt 同形：伪描述符地址可以是变量，先装进 rax 再用 [rax]。
+                self._load_operand(aa[2], REG["rax"], fn.name)
+                a.lgdt_reg(REG["rax"])
+            elif callee == "ltr":
+                self._load_operand(aa[2], REG["rax"], fn.name)
+                a.ltr_reg(REG["rax"])
+            else:
+                # enter_user(rip, rsp)：铺一个 iretq 帧然后跳下去。
+                # iretq 发现目标 cs 的 RPL 比当前低，就会去 TSS.rsp0 取内核栈——
+                # 也就是"降权"这件事唯一的合法入口，没有任何别的指令能做。
+                self._load_operand(aa[2], REG["r11"], fn.name)
+                self._load_operand(aa[3], REG["r10"], fn.name)
+                a.push_imm8(_kr.SEL_UDATA)
+                a.push(REG["r10"])
+                a.push_imm32(0x202)                 # RFLAGS：IF=1，IF 不清就再也进不来中断
+                a.push_imm8(_kr.SEL_UCODE)
+                a.push(REG["r11"])
+                a.iretq()
+                self._store_to(dst, REG["rax"], fn.name)
+            return
+        if callee == "syscall_enable":
+            # 5.30.0（S7）：把 SYSCALL 这条"免过门"的入口接上。三件事：
+            # EFER.SCE 打开、STAR 定段、LSTAR 定入口，最后 FMASK 定进门时的标志屏蔽。
+            # 一个都不能少：SCE 不开 → 用户进程执行 0F 05 直接 #UD；
+            # STAR 低半没写 → SYSCALL 装的 CS 是 0，第一条指令就 #GP。
+            from . import kern_rt as _kr
+            if "_syscall_entry" not in a.labels:
+                raise ImporException(
+                    "BackendError",
+                    "syscall_enable() 需要内核入口桩（模块里要有 k_irq）", 0)
+            base0 = self.base if self.base is not None else 0x100000
+            entry = base0 + 0x1000 + a.labels["_syscall_entry"]
+            # rax/rcx/rdx 是易失寄存器，但这段机器码对上游的分配器不透明，存一下最省心
+            a.push(REG["rax"])
+            a.push(REG["rcx"])
+            a.push(REG["rdx"])
+            # EFER 只能读-改-写：直接写常数会顺手清掉 NXE/LME 之类的位，当场崩
+            a.raw(b"\xB9" + struct.pack("<I", _kr.MSR_EFER))
+            a.raw(b"\x0F\x32")                                  # rdmsr
+            a.raw(b"\x0D" + struct.pack("<I", _kr.EFER_SCE))    # or eax, 1
+            a.raw(b"\x0F\x30")                                  # wrmsr
+            for msr, val in ((_kr.MSR_STAR, _kr.STAR_VALUE),
+                             (_kr.MSR_LSTAR, entry),
+                             (_kr.MSR_FMASK, _kr.FMASK_VALUE)):
+                a.raw(b"\xB9" + struct.pack("<I", msr))    # mov ecx, msr
+                a.raw(b"\xB8" + struct.pack("<I", val & 0xFFFFFFFF))          # mov eax, lo
+                a.raw(b"\xBA" + struct.pack("<I", (val >> 32) & 0xFFFFFFFF))  # mov edx, hi
+                a.raw(b"\x0F\x30")                          # wrmsr
+            a.pop(REG["rdx"])
+            a.pop(REG["rcx"])
+            a.pop(REG["rax"])
+            a.mov_imm64(REG["rax"], entry)      # 返回值 = 入口地址，方便断言/打印
+            self._store_to(dst, REG["rax"], fn.name)
+            return
+        if callee == "ctx_switch":
+            # 5.21.0（S6）：任务切换。save_addr 是"把当前栈指针存到哪"，
+            # new_sp 是"另一条执行流上次停下的栈指针"。两个参数都是地址/数值，
+            # 走 r10/r11 传，避免占用可分配寄存器 rdi。
+            # 必须是 call 一个真子程序，不能内联：ctx_switch 靠"保存的 rsp + ret"
+            # 跳回另一条流，内联时栈上没有返回地址，ret 会弹到调用者的局部变量上。
+            self._load_operand(aa[2], REG["r10"], fn.name)
+            self._load_operand(aa[3], REG["r11"], fn.name)
+            a.call("__ctx_switch")
+            self._store_to(dst, REG["rax"], fn.name)
+            return
+        if callee == "tlb_flush":
+            # 改完页表必须让 TLB 丢掉旧表项。整机刷新就重载 CR3。
+            a.read_cr3(REG["rax"])
+            a.write_cr3(REG["rax"])
+            self._store_to(dst, REG["rax"], fn.name)
+            return
+        if callee in ("cpu_cr0", "cpu_wp_on"):
+            # 5.33.0（S7）：CR0.WP。x86 的默认值是 0——ring0 写只读页**不报错**，
+            # 所以"页表里 W=0"只是给用户态看的一句话，内核自己犯错时它装作没看见。
+            # 置上 WP（bit16）之后，写只读页这条错对 CPL0 也成立：
+            # 内核里任何一个野指针、任何一次"忘了先 mprotect 就拷段"，都当场 #PF。
+            a.read_cr0(REG["rax"])
+            if callee == "cpu_wp_on":
+                a.alu_ri("or", REG["rax"], 0x10000)
+                a.write_cr0(REG["rax"])
+            self._store_to(dst, REG["rax"], fn.name)
+            return
+        if callee in ("outb", "inb", "cpu_cs", "cpu_cr3"):
+            # 5.21.0（S6）：内核档的 I/O 与自证。
+            # out/in 是特权指令：CPL>0 时执行立刻 #GP，进程会被内核杀掉。
+            # 所以"能往串口写一个字节"这件事，本身就是"我在 ring0"的证据。
+            # cpu_cr3 读的是硬件里真正生效的页表基址——如果它等于我们自己铺的
+            # 0x60000，就说明分页用的是我们的表，不是固件留下的表。
+            if callee == "outb":
+                self._load_operand(aa[2], REG["rdx"], fn.name)
+                self._load_operand(aa[3], REG["rax"], fn.name)
+                a.out_dx_al()
+            elif callee == "inb":
+                self._load_operand(aa[2], REG["rdx"], fn.name)
+                a.in_al_dx()
+                a.movzx8(REG["rax"], REG["rax"])
+            elif callee == "cpu_cs":
+                a.read_cs(REG["rax"])
+            else:
+                a.read_cr3(REG["rax"])
+            self._store_to(dst, REG["rax"], fn.name)
+            return
+        if callee == "os_map_at":
+            # 5.20.0（S5 加载器）：唯一一个把 addr/prot/flags 完全交给调用方的映射。
+            # 前面三个 mmap 内建都替调用方定了参数，加载器恰恰不能接受这种"体贴"：
+            # 它必须按子程序自己的 p_vaddr / p_flags 铺段。fd=-1 只对匿名映射合法。
+            if self.target != "linux":
+                raise ImporException(
+                    "BackendError",
+                    "os_map_at() 是 Linux 系统调用；Windows 目标请用 ffi_call",
+                    ins.lineno)
+            from . import linux_rt
+            self._emit_sys_call(
+                linux_rt.SYS_MMAP,
+                [aa[2], aa[3], aa[4], aa[5], Lit(-1), Lit(0)],
+                dst, fn, ins.lineno)
+            return
+        if callee == "os_mprotect":
+            # 加载器先把段铺成可写（不写就拷不进去），拷完再收回成真正的权限。
+            # 少了这一步，R+X 的段在拷贝阶段就会被内核拒掉。
+            if self.target != "linux":
+                raise ImporException(
+                    "BackendError",
+                    "os_mprotect() 是 Linux 系统调用；Windows 目标请用 ffi_call",
+                    ins.lineno)
+            from . import linux_rt
+            self._emit_sys_call(
+                linux_rt.SYS_MPROTECT,
+                [aa[2], aa[3], aa[4]], dst, fn, ins.lineno)
+            return
+        if callee == "os_jump":
+            # os_jump(entry, sp)：换栈、跳过去，**不返回**。
+            # 这是全语言唯一一处控制流离开当前映像的地方：entry 是别的程序的
+            # 入口地址，编译期不存在，所以只能 jmp r/m64（x64asm.jmp_reg）。
+            # 之后本函数帧不再有意义，因此不做 _store_to。
+            self._load_operand(aa[2], REG["r10"], fn.name)
+            self._load_operand(aa[3], REG["r11"], fn.name)
+            a.mov_rr(REG["rsp"], REG["r11"])
+            a.jmp_reg(REG["r10"])
+            return
+        if callee in _OS_CALLS:
+            # 5.19.0（S4 std.os）：四个最基础的系统调用。
+            # 参数个数与顺序直接对应内核约定，不做包装、不做缓冲——
+            # 这一层要能被当作"操作系统接口"看，就不能自己发明语义。
+            #   os_open(path, flags, mode) -> fd（失败为负数）
+            #   os_read(fd, buf, len)      -> 读到的字节数（0=EOF，负=错误）
+            #   os_write(fd, buf, len)     -> 写入的字节数
+            #   os_close(fd)               -> 0 或负错误码
+            if self.target != "linux":
+                raise ImporException(
+                    "BackendError",
+                    "%s() 是 Linux 系统调用；Windows 目标请用 ffi_call"
+                    % callee, ins.lineno)
+            from . import linux_rt
+            nr = _OS_CALLS[callee]
+            nargs = _OS_ARITY[callee]
+            args = [aa[2 + i] if len(aa) > 2 + i else Lit(0)
+                    for i in range(nargs)]
+            self._emit_sys_call(nr, args, dst, fn, ins.lineno)
+            return
+        if callee in _PEEK_WIDTHS:
+            self._load_operand(aa[2], REG["r10"], fn.name)
+            w = _PEEK_WIDTHS[callee]
+            if w == 1:
+                a.load_byte(REG["rax"], REG["r10"], 0)
+            elif w == 2:
+                a.load_word16(REG["rax"], REG["r10"], 0)
+            elif w == 4:
+                a.load_dword(REG["rax"], REG["r10"], 0)
+            else:
+                a.load(REG["rax"], REG["r10"], 0)
+            self._store_to(dst, REG["rax"], fn.name)
+            return
+        if callee in _POKE_WIDTHS:
+            self._load_operand(aa[2], REG["r10"], fn.name)
+            self._load_operand(aa[3], REG["r11"], fn.name)
+            w = _POKE_WIDTHS[callee]
+            if w == 1:
+                a.store_byte(REG["r11"], REG["r10"], 0)
+            elif w == 2:
+                a.store_word16(REG["r11"], REG["r10"], 0)
+            elif w == 4:
+                a.store_dword(REG["r11"], REG["r10"], 0)
+            else:
+                a.store(REG["r11"], REG["r10"], 0)
+            a.mov_imm32(REG["rax"], 0)
+            self._store_to(dst, REG["rax"], fn.name)
+            return
+        if callee == "memzero":
+            # 只用 scratch（R10/R11/RAX），不碰 RDI：RDI 在 REAL_REGS 里，可能承载活变量
+            self._load_operand(aa[2], REG["r10"], fn.name)
+            self._load_operand(aa[3], REG["r11"], fn.name)
+            n = self._next_mem_label()
+            lp, dn = "__memz_l%d" % n, "__memz_d%d" % n
+            a.mov_imm32(REG["rax"], 0)
+            a.label(lp)
+            a.test_rr(REG["r11"], REG["r11"])
+            a.jcc("je", dn)
+            a.store_byte(REG["rax"], REG["r10"], 0)
+            a.alu_ri("add", REG["r10"], 1)
+            a.alu_ri("sub", REG["r11"], 1)
+            a.jmp(lp)
+            a.label(dn)
+            self._store_to(dst, REG["rax"], fn.name)
+            return
+        if callee == "memcpy":
+            self._load_operand(aa[2], REG["r10"], fn.name)
+            self._load_operand(aa[3], REG["r11"], fn.name)
+            self._load_operand(aa[4], REG["rdx"], fn.name)
+            n = self._next_mem_label()
+            lp, dn = "__memc_l%d" % n, "__memc_d%d" % n
+            a.label(lp)
+            a.test_rr(REG["rdx"], REG["rdx"])
+            a.jcc("je", dn)
+            a.load_byte(REG["rax"], REG["r11"], 0)
+            a.store_byte(REG["rax"], REG["r10"], 0)
+            a.alu_ri("add", REG["r10"], 1)
+            a.alu_ri("add", REG["r11"], 1)
+            a.alu_ri("sub", REG["rdx"], 1)
+            a.jmp(lp)
+            a.label(dn)
+            a.mov_imm32(REG["rax"], 0)
+            self._store_to(dst, REG["rax"], fn.name)
             return
         if callee == "to_num":
             # to_num(s)：入参为字符串。复用 __rt_int_str——其内部经 __rt_atod
@@ -2695,10 +3556,46 @@ class NativeEmitter:
     # ---------- 入口 ----------
     def _emit_start(self):
         a = self.asm
+        if self.kernel:
+            # 64 位落地：修段寄存器、换栈（0x400000），然后进 main。
+            # main 返回后 hlt 死循环——内核没有"退出"这回事。
+            from . import kern_rt
+            a.label("_kstart64")
+            a.raw(kern_rt.kstart64_bytes())
+            a.call(self._fn_label(self.module.main.name))
+            a.raw(kern_rt.halt_bytes())
+            return
+        if self.freestanding:
+            # 裸机入口：没有 CRT、没有堆初始化、没有参数。
+            # 约定：_start 直接进入模块主函数，返回后 exit(0)。
+            #
+            # 进程启动时 rsp 指向 argc，紧跟着是 argv[] 数组（含 argv[0] 程序路径）。
+            # push rbp 之后：[rbp+8]=argc，[rbp+16]=&argv[0]。把它抄进 __os_args，
+            # 供 os_argc/os_argv 读取——不去改函数调用约定，也不占用任何寄存器。
+            a.label("_start")
+            a.push(self.rbp)
+            a.mov_rr(self.rbp, REG["rsp"])
+            a.sub_rsp(48)
+            a.load(REG["rax"], self.rbp, 8)
+            a.lea_rip(REG["r10"], OS_ARGS_SYM)
+            a.store(REG["rax"], REG["r10"], 0)
+            a.lea_mem(REG["rax"], self.rbp, 16)
+            a.store(REG["rax"], REG["r10"], 8)
+            a.call(self._fn_label(self.module.main.name))
+            from . import linux_rt
+            linux_rt.emit_exit_imm(a, 0)
+            return
         a.label("__start")
         a.push(self.rbp)
         a.mov_rr(self.rbp, REG["rsp"])
         a.sub_rsp(48)
+        # 与 _start 同一套：把栈顶的 argc/argv 抄进 __os_args。
+        # 5.20.0 之前只有裸机档填这两个槽，普通 --elf 里 os_argc() 直接报不可用。
+        a.load(REG["rax"], self.rbp, 8)
+        a.lea_rip(REG["r10"], OS_ARGS_SYM)
+        a.store(REG["rax"], REG["r10"], 0)
+        a.lea_mem(REG["rax"], self.rbp, 16)
+        a.store(REG["rax"], REG["r10"], 8)
         a.mov_rr(REG["rcx"], self.rbp)
         a.call("__rt_heap_init")
         a.call(self._fn_label(self.module.main.name))
@@ -2713,15 +3610,17 @@ class NativeEmitter:
 # ============================================================
 # 顶层入口
 # ============================================================
-def build_exe_from_module(module, target="win"):
-    return NativeEmitter(module, target).build()
+def build_exe_from_module(module, target="win", freestanding=False, base=None,
+                          kernel=False):
+    return NativeEmitter(module, target, freestanding, base, kernel).build()
 
 
-def build_elf_from_module(module):
-    return NativeEmitter(module, "linux").build()
+def build_elf_from_module(module, freestanding=False, base=None, kernel=False):
+    return NativeEmitter(module, "linux", freestanding, base, kernel).build()
 
 
-def build_exe_from_source(source, filename=None, target="win"):
+def build_exe_from_source(source, filename=None, target="win",
+                          freestanding=False, base=None, kernel=False):
     from .ir_lower import lower_ast
     from .irop import optimize_module
 
@@ -2734,11 +3633,14 @@ def build_exe_from_source(source, filename=None, target="win"):
             "原生后端暂不支持该语法（%s）；请改用 `impor run`" % e,
             getattr(e, "lineno", 0))
     optimize_module(module)
-    return build_exe_from_module(module, target)
+    return build_exe_from_module(module, target, freestanding, base, kernel)
 
 
-def build_elf_from_source(source, filename=None):
-    return build_exe_from_source(source, filename, target="linux")
+def build_elf_from_source(source, filename=None, freestanding=False, base=None,
+                          kernel=False):
+    return build_exe_from_source(source, filename, target="linux",
+                                 freestanding=freestanding, base=base,
+                                 kernel=kernel)
 
 
 class MemResult:

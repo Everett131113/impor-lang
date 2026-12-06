@@ -599,15 +599,26 @@ def _map_unroll_arg(x, iv, vk, rename):
 
 
 def _unroll_body(body, st):
-    """把规范计数循环完全展开：回边消失，归纳变量引用变常量。"""
-    loops = _loops(body)
-    if not loops:
+    """把规范计数循环完全展开：回边消失，归纳变量引用变常量。
+
+    每次展开都会改变 body 长度，而**外层循环的下标是按展开前的 body 算的**。
+    早先的实现一次性取好 loops 从后往前替换，内层展开变长后外层的 lj 就指到了
+    body 之外（IndexError: list index out of range）——嵌套循环因此直接编译崩。
+    正确做法是每展开一个就重算一次回边，代价是 O(n²)，但展开次数本来就有上限。
+    """
+    if not _loops(body):
         return body
-    # 从后往前替换，避免影响前面区间的索引
-    for (li, lj, _name) in sorted(loops, key=lambda t: -t[0]):
-        info = _canonical_loop(body, li, lj)
-        if info is None:
-            continue
+    while True:
+        done = False
+        for (li, lj, _name) in sorted(_loops(body), key=lambda t: -t[0]):
+            info = _canonical_loop(body, li, lj)
+            if info is None:
+                continue
+            done = True
+            break
+        if not done:
+            return body
+        iv, start, step, n = info["iv"], info["start"], info["step"], info["n"]
         iv, start, step, n = info["iv"], info["start"], info["step"], info["n"]
         istore = info["istore"]
         pure = [(orig, body[orig]) for orig in info["pure_idx"]]
@@ -633,7 +644,6 @@ def _unroll_body(body, st):
                                 body[lj].lineno)
         body = body[:li] + new_parts + [final_store] + body[lj + 1:]
         st.unroll += 1
-    return body
 
 
 def _sig(body):

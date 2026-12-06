@@ -1,0 +1,42 @@
+// S2 · elem：按元素步长定位，不再手算 i * stride。
+// 两个不同 struct 混用，验证步长取自各自的 sizeof，而不是同一个数。
+struct Point {
+    var x = 0
+    var y = 0
+}
+struct Triple {
+    var a = 0
+    var b = 0
+    var c = 0
+}
+print(sizeof("Point"))
+print(sizeof("Triple"))
+raw {
+    var pts = alloc(sizeof("Point") * 3)
+    memzero(pts, sizeof("Point") * 3)
+    var i = 0
+    while i < 3 {
+        var e = elem(pts, i, "Point")
+        poke64(e + offsetof("Point", "x"), i * 10)
+        poke64(e + offsetof("Point", "y"), i * 10 + 1)
+        i = i + 1
+    }
+    var sum = 0
+    i = 0
+    while i < 3 {
+        var e2 = elem(pts, i, "Point")
+        sum = sum + peek64(e2 + offsetof("Point", "x"))
+        sum = sum + peek64(e2 + offsetof("Point", "y"))
+        i = i + 1
+    }
+    print(sum)
+
+    // 同一个 arena，换 Triple 步长（24）——若 elem 用了错的步长，这里立刻串位
+    var ts = alloc(sizeof("Triple") * 2)
+    memzero(ts, sizeof("Triple") * 2)
+    poke64(elem(ts, 0, "Triple") + offsetof("Triple", "c"), 111)
+    poke64(elem(ts, 1, "Triple") + offsetof("Triple", "a"), 222)
+    print(peek64(elem(ts, 0, "Triple") + offsetof("Triple", "c")))
+    print(peek64(elem(ts, 1, "Triple") + offsetof("Triple", "a")))
+    print(elem(ts, 1, "Triple") - elem(ts, 0, "Triple"))
+}

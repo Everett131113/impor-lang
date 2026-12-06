@@ -4,59 +4,105 @@ Impor (I++) 的版本变更记录。每条只列**用户可感知的变化**；�
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本（主版本.次版本.修订号）。
 
-> **版本口径（2026-11-16 起）**：对外发布只有当前 `VERSION` 一条线（现为 `4.0.1`），`VERSION` 与 `Impor.py` 的 `__version__` 为真源。`v6.0` / `v6.2` 是历史内部路线与性能标签，`7.3.0` 是已归档的历史实验包，都不作为安装包版本。详见 `docs/版本对齐与语法冻结-3.6.6.md`。
+> **版本口径（2026-12-04 修订）**：对外发布只有 `VERSION` 一条线，当前为 **5.35.0**；`VERSION` 是唯一真源，`Impor.py` / `impor/` 只能读它，不得内置写死的版本字符串。`v6.0` / `v6.2` 是历史内部路线与性能标签，`7.3.0` 是已归档的历史实验包，`3.6.6` / `4.0.1` 是历史发布口径，都不作为当前安装包版本。目录名 `Impor 5.6.0` 是历史目录名（改名会断开桌面快捷方式与 .bat 里的绝对路径），不代表版本。详见 `docs/版本口径.md`。
 
 ## [未发布]
 
-### 5.16.0：asm 汇编层——Impor 变成汇编语言，但不必写得像汇编
+### peek\*/inb/os_\* 的返回类型写死成 int：裸机档"比较两个内存里的值"不再编不过
 
-**唯一新增关键字 `asm`**（不新增同义写法，v3.5 语法冻结仍有效）。`asm { ... }` 是一个语句，
-块里写 x64 指令，可以放在函数体、`if` 分支、循环体或顶层 `__main`，也可以和高级语句交替混写。
+- 根因是类型推断里 `_builtin_ret_type()` 压根不认识 `peek8/16/32/64`、`inb`、`cpu_cs/cr0/cr2/cr3`、`isr_addr`、`syscall_enable`、`sizeof/offsetof`、整组 `os_*`，一律返回 unknown。于是 `var a = 0` 之后再 `raw { a = peek64(p) }`，`a` 就被污染成 unknown；一旦 `if a == b` 两侧都 unknown，原生档会去调 `__rt_eq_dyn` 做运行时分派，裸机档没有运行时 → 链接失败 E1099。
+- 现在这些内建进入 `_INT_RET_BUILTINS`，推断结果直接是 int。这不是优化项而是语义项：它们的返回值本来就都是 rax 里的整数。
+- 顺带的好处：常规档里"比较两个从内存读来的值"不再垫一次 `__rt_eq_dyn` 调用。
+- 新增 `k14_free_eq` 内核用例，三件事一起断言：① 本文件能编能链能跑（说明没拉 `__rt_eq_dyn`）；② 两个比出来的结果都对（`text_end == rodata_start` 为真、`text_start != text_end` 为真，读的都是链接器刻的段表）；③ 64 位不截断（`0x5345475441423031` 这个超过 32 位的 magic 走 int 路径后仍比得中）。
+- `native64` 里补了一道兜底：裸机档一旦真的出现"两侧类型都未知"的相等比较，在发射期就报错并点名两个操作数，而不是等到链接器吐出 `未定义符号 __rt_eq_dyn`。
+- 更正 5.34.0 条目里的一句话：当时把原因写成"函数局部量与模块级大整型常量比较"，那是错的。实测定位到的是 `peek64` 的 unknown，与局部/全局、常量大小都无关——`var a = 0 / raw { a = peek64(0) } / if a == b` 这种最朴素的写法同样触发。
+- 实测：`tests/kern` 15/15 连跑两遍；`tests/test_native64.py` 61 项全过；`doctor` 18/18。
 
-三条"不麻烦"的保证：
+### 内核收自己的权：链接器刻段表，内核按页给自己限权（W^X 对 ring0 也闭环）
 
-- **变量名即操作数**：`mov rax, a` 直接读局部/全局变量，编译器按槽表或 `.data` 符号自动分派，
-  不用算 `[rbp-8*k]`。
-- **栈帧自动**：prologue/epilogue、参数落位、`add rsp`/`pop rbp` 全部生成；`ret` 就是"跳到本函数收尾"。
-- **标签自动隔离**：`loop:` 按函数加前缀，每个函数里都能叫同一个名字。
+- 上一刀只给**用户产物**收了权；内核自己是 multiboot 平铺加载，运行时手里没有程序头，`.text` 一直是可写的。这一刀让链接器把三段边界刻进映像：`link_elf32_kernel()` 在第 0 页 `0xF00` 处写 7 个 qword（magic `SEGTAB01` ＋ text[起,止] ＋ rodata[起,止] ＋ data[起,止]），`kern_rt` 长出 `SEGTAB_OFF / SEGTAB_MAGIC / SEGTAB_QWORDS` 三个常量。
+- 新用例 `k13_ktext`：读表校验 magic → 校验三段首尾相接且页对齐 → `.text` 只读可执行、`.rodata` 只读 NX、`.data` 可写 NX，连内核栈、页表区、FXSAVE、ring3 栈槽一起收 → `cpu_wp_on()` → 证明收完还能读 rodata、还能写 data，最后往 `.text` 写一字节必须 `#PF err=0x00000003 cr2=0x00101000`。
+- **k10 也带上了自收权**：先验段表、再 `p4build`、再给自己限权、最后才开 WP 进 ring3。真实产物在「内核自己也守 W^X」的前提下照旧打出 `hi from impor`。
+- 用户产物不受影响：段表只写进 `--kernel` 产物，普通 `impor native build --elf` 的 `0xF00` 处仍是全 0。
+- 收口路上真撞到一个编译器缺陷：在 `raw` 里比较"两个从内存读来的值"会让后端走动态相等（拉 `__rt_eq_dyn`），裸机档没有运行时，直接 `E1099` 构建失败。当时归因成"局部量 vs 大整型常量"，**不对**；真因是 `peek64` 的返回类型是 unknown，5.35.0 已从根上修掉（见上一条）。
+- 实测：`tests/kern` 14/14 连跑两遍。
+- 仍欠：`munmap` 不回收页、无 VMA 账本、无 2 MB 合并、段表只验 magic 不签名（改映像就能改自己的权限表）。详见 `docs/内核-页表粒度-5.32.md` 第 9 节。
 
-指令面：`mov set lea` / `add sub and or xor cmp adc sbb` / `inc dec neg not` / `imul` / `shl shr` /
-`push pop` / `jmp` 与 `je jne jl jle jg jge jb jbe ja jae js jns jo jno jp jnp` / `call` / `ret` / `nop`；
-操作数支持寄存器（`rax`–`r15`）、立即数、变量、`[reg]` / `[reg ± disp]`、标签。
+### 内核 CR0.WP：让「只读」对 ring0 也成立（W^X 闭环）
 
-验证：`examples/asm_demo.impor` 输出 `15 / 5050 / 48 / 105 / 105`；新编译器对 100 个 conformance
-用例的产物与旧版**逐字节一致**；新编译器自举 gen2 == gen3（287,232 B，`6776FC7B574C`）。
+- 上一刀的 W^X 只挡得住 CPL3：`CR0.WP` 默认 0，ring0 写只读页 CPU 装作没看见，页表里那条 `W=0` 形同虚设。新增两个内建：`cpu_cr0()` 读 CR0、`cpu_wp_on()` 置 bit16 并返回新 CR0；`x64asm` 补 `read_cr0 / write_cr0`，与已有的 `read_cr3 / write_cr3 / read_cr2` 同一路。
+- 新用例 `k12_wp` 演三件事，缺一件都不算证明：① `wp=0` 时 ring0 往 R+X 页写一个字节**静默成功**（`cr0=0x80000011`）；② 置 WP 后内核照旧能改页表、写 RW 页（`cr0=0x80010011`，没把自己锁死）；③ 同一个写动作再来一次 → `#PF err=0x00000003`（`P|W`、`U=0`）。
+- `0x3` 与 k11 的 `0x7` 只差一个 U 位——同一个页、两种身份，这是 CPL 唯一可验证的指纹。
+- **k10 也把 WP 开着跑了**：`cpu_wp_on()` 放在「所有往用户页拷数据之后、进 ring3 之前」。为此把 argv[0] 字符串的写入挪到 `umap` 收权之前——真内核也是「先 map W 拷数据、再 mprotect 收权」，WP 一开，把这两步写反第一次写就炸，这条护栏从此有了。
+- 实测：`tests/kern` 13/13 连跑两遍；WP=1 下真实产物仍打出 `hi from impor`（14 字节、4 次系统调用、退出码 0），`mmap` 清零（在 `umap` 之前）与 `munmap`（只写页表区）都不受影响。
+- 仍欠：`munmap` 的页不回收、无 VMA 账本、无 2 MB 合并、**内核自己的代码段还没收权**（multiboot 平铺加载，没有段表可读）。详见 `docs/内核-页表粒度-5.32.md` 第 7–8 节。
 
-已知边界：不支持 xmm 指令、`[reg+reg*scale]` 的 SIB 寻址；`call` 只按本机 ABI 传前 4 个参数。
-详见 `docs/asm-layer-5.16.0.md`。
 
-### 5.15.0：浮点、语法层、import、诊断、生态三件——自举从「内核」推到「整条链」
+### 内核 4 KB 页粒度 + 每段 R/W/X（W^X），把「加载器」和「拷字节」分开
 
-这一版只做五件事，全部写在纯 `.impor` 里，不动 C 源、不加语法糖（v3.5 语法冻结仍有效）。
+- 引导前缀只给 2 MB 大页，一个 2 MB 页里同时躺着产物段、FXSAVE 区、ring3 栈顶槽——给用户开权限等于把这三位一起交出去。现在内核自己把 `0..64 MB` 换成 4 KB 叶子 PTE：PT 池 `0x6A000` 起 32 张 × 4 KB。
+- 换表顺序是唯一要命的地方：**先填满 PT，再翻 PD**。翻的那刻 TLB 里还是老的 2 MB 项，新旧指向同一片物理内存，正在跑的代码不会踩空；全翻完再 `tlb_flush()`。
+- 每段按 `p_flags` 定权限：`R+X`→`P|U` 可执行不可写、`R`→`P|U`+NX、`R+W`→`P|U|W`+NX。NX 不写 64 位字面量（这个后端里 `0x8000000000000000` 是 i64，容易变负数），拆成低半写"页地址+权限"、高半写 `0x80000000`。
+- `EFER.NXE` 在引导前缀里跟 `LME` 一起置（`or eax, 0x900`）：NXE=0 时 NX 是保留位，带着它访问就是 `#PF` 而 `err.P=1`，最难查的一类。
+- 新增 `k11_wx` 做反面证明：ring3 往只读页写 → `#PF err=0x00000007`（P|W|U，I/D=0）；跳进 NX 页取指 → `#PF err=0x00000015`（P|U|I/D，W=0）。第一次 `#PF` 后不停机，改帧里的 `RIP` 跳第二段，同一进程连演两次。
+- `mmap` 按 4 KB 给页并照 `prot` 定权限，越界（>64 MB）返回 `-1`；`munmap` 真的清 PTE + 刷 TLB，不再是"直接承认成功"。
+- 实测：`tests/kern` 12/12，连跑两遍；`k10` 仍在 CPL3 打出 `hi from impor`（14 字节、4 次系统调用、退出码 0），且断言里加了 `flags=00000005`——将来 `p_flags` 解析退化会当场红。
+- 仍欠：`CR0.WP` 未置（W^X 只对 CPL3 成立）、`munmap` 的页不回收、无 VMA 账本、无 2 MB 合并。详见 `docs/内核-页表粒度-5.32.md`。
 
-**① 浮点（字面量 / 运算 / 打印）**：`3.14` 在编译器源码里不出现浮点常量——codegen 侧拆成
-`mov_imm32 + cvtsi2sd + divsd`，double 位型 8 字节，与整数共用栈槽，ABI 不变；比较走 `comisd + setcc`；
-打印走 `__rt_ftoa`（最多 6 位小数、裁尾零、整数值补 `.0`）。
 
-**② 语法层补齐 `for` / `switch` / `struct` / `enum` / `class`**：`range(n)` 内联成索引 while；
-多参 `print` 以单空格分隔；`struct` 支持 `new`/字段读写；`enum` 两种形态 + `Color.RED` 折叠；
-`match` 的 `case 常量` 与 `case v` 绑定；`switch` 是 `match` 的别名；`class` 的成员编译成
-`Class_method(self, ...)`，`obj.m(...)` 解析期定成直接调用，方法体内 `self` 有静态类型。
+### 内核加载真实产物：3 段 ELF、SysV 入口栈、mmap（S7 第二刀，门禁② 兑现）
 
-**③ `import` 与模块解析**：词法前做文本包含式展开，相对当前文件目录、递归上限 8；缺文件 rc=5，
-`import` 语法错 rc=6。
+- 新增内核用例 `k10_real_elf`：吃 `impor native build --elf` 的**真实输出**（3 个 PT_LOAD / 360 KB / 入口 0x404A5C），而不是手搓字节。多段按各自 `p_vaddr`/`p_filesz` 铺、`memsz` 差额清零、按 qword 搬运。
+- 入口按 SysV 约定铺栈：`[argc][argv0][NULL][NULL envp]`。缺了这层，`_start` 第一条 `mov rax,[rbp+8]` 就把垃圾当 argc。
+- 内核系统调用升级为 Linux ABI：`1 write` / `9 mmap` / `11 munmap` / `231 exit_group`。`mmap` 是 16 MB 起的 bump 分配（清零 + 开 U 位 + 刷 TLB，忽略 addr）。k7/k9 里「rdi=一个字符」的土约定保留给那两个用例，互不干扰。
+- 踩到并记录两个新坑：① 给 PDE 置 U 位写成 `+4` 不幂等——同一页被多段命中后 `0xE3` 连加六次变 `0xFB`，U 位被进位吃掉还点亮 PWT/PCD；② 4 级页表**上面两级**（PML4/PDPT）也必须开 U，缺了症状与 ① 完全相同（`#PF err=0x5`）。
+- 实测：`hi from impor` 从 CPL3 打出 14 字节、4 次系统调用、退出码 0。`tests/kern` 11/11 通过，连跑两遍稳定。
+- 仍欠：权限只到 2 MB 粒度的「给不给用户」，没有每段 R/W/X 区分；产物段与 FXSAVE 区、`KSTACK3` 同页；`mmap` 无回收、无 MAP_FIXED、无越界校验。
 
-**④ 诊断**：`error: line N: 原因` + 退出码分类 0/2/3/4/5/6/9，不再靠 rc=7 猜。
 
-**⑤ 生态三件**：`tools/native` 下的 `ipm`（包管理）、`itest`（测试驱动）、`iedit`（命令行编辑器）
-全部用 Impor 写、由 `n64c` 编译。GUI 版 `Impor编辑器.exe` 仍是 PyInstaller 打包，**本轮未重写**，
-需要窗口/绘图绑定，如实记在这里。
+### 内核快速系统调用：EFER.SCE / STAR / LSTAR / FMASK（S7 第一刀，门禁② 打通）
 
-**破坏性变更**：`/` 一律是浮点除法（`7 / 2` 得 `3.5`），整除请用 `//`。
+- 新增内建 `syscall_enable()`：置 `EFER.SCE`（读-改-写，不碰 LME/NXE）、写 `STAR`（内核 CS=0x08）、写 `LSTAR`（指向新入口桩）、写 `FMASK`（IF/TF/DF/NT/AC），返回入口地址。
+- 新增 SYSCALL 入口桩（`impor/native64.py::_emit_syscall_entry`）：存用户 RSP → 换内核栈 → 按**与中断帧完全一致**的 168 字节布局铺帧 → `call k_irq` → `iretq` 返回。`k_irq` 一份代码同时服务 `int 0x80`（vec 128）与 `syscall`（vec 129）。
+- 返回路径选 `iretq` 而非 `SYSRET`：SYSRET 要求「用户数据段紧挨用户代码段前 8 字节」，本 GDT 顺序相反；改用 SYSRET 需重排 GDT 并改掉 k6/k7/k8 的 `cs=0x1B` 断言。
+- 修掉一个既有 bug：`k8_elf` 长期以「双故障 vector 8」失败，真因是 **PIC 未重映射**——默认 IRQ0 就是 vector 8，而 vector 8 属于有错误码向量、桩不补假码，硬件中断又不压错误码，于是帧错位 8 字节（诊断里的 `cs=0x202 / rip=0x1B` 全是假象）。k7/k8/k9 进 ring3 前统一重映射 PIC 并全屏蔽。
+- 新增内核用例 `k9_syscall_msr`：ring3 三次 `0F 05` + exit，断言来自 CPL3、计数与返回值。反向验证：不写 MSR 时 `0F 05` 立刻 #GP（实测 vector 0x0D）。
+- `tests/kern` 10/10 通过，连跑三遍稳定。文档：`docs/内核-快速系统调用-5.30.md`。
 
-**自举证据**：`n64c.exe` 已替换为由自己编出的 `s8_gen2`（256000 字节，SHA 前缀 `D0F142F43BBA`），
-gen2 与 gen3 字节完全相同；conformance **100/100**；import、诊断、`runwait` 实测符合预期。
-细节见 `docs/native64-5.15.0.md`。
+
+### 自举编译器堆基线：105 KB 种子 1181 MB → 110 MB（门禁③ 达标）
+
+- `bootstrap/imporc.impor` 把四处 O(n²) 累加改成数组 + `strjoin`：`out()` 的全局缓冲、
+  8 个按行/按字符累加器（33 行）、4 处 `strfind(strcut(src,i,n), "\n")` 尾部切片、
+  `mi_bind_module_imports` / `mi_expand_imports` 的 `out`（15 行）。
+- 删除种子自带的 `def strfind(hay, needle)`：它逐字符 `strcut` 比较并遮蔽内建，三参
+  `strfind` 无法使用；现在统一走 `rt_strfind`。修一处真缺陷：三参返回**绝对**下标，
+  `end = nl` 而不是 `i + nl`（写错会让行边界从第 4 行起跑偏）。
+- 实测（种子 105 KB，40 ms 轮询峰值）：1181 MB/56.3 s → 762 MB/26.9 s → 396 MB/18.8 s
+  → **110 MB/17.4 s**；800 函数 106.8 KB → 167 MB/34.7 s（原 688 MB）。
+- `c_runtime.c`：`IMPOR_LEAK_CHECK=1` 增加 `[cat ]`（字符串 `+` 字节总量与分档）和
+  `[big ]`（>64 KB 拼接按结果前缀分组），纯只读计数器。
+- 自举闭环复验通过：B/C/D 三代产物逐字节一致（357,148 字节 C，132 个函数）。
+
+### 静默失败清零 + 版本口径收口
+
+**① 静默失败清零**
+- 判定标准写死：任何让程序「零输出 + exit 0」的错误路径都算缺陷，不论发生在解释器、原生后端还是打包启动器。
+- `parser.py`：`public` / `private` / `protected` / `readonly` / `abstract` 用在不受支持的节点上时，此前静默丢弃修饰符（写 `readonly` 却拿到可写变量），现改为明确告警并给出位置。
+- `builtins.proc_kill` / `runtime.proc_kill`：此前无论 `taskkill` 是否成功一律返回 0，现改为真失败返回 -1 并记账。
+- 语言核心其余 `except: pass`（解释器内存回收、`ctrans`、`memory`、`fmt`、`config`、`diagnostics`、`repl`）统一接 `note_swallowed`，落在 `%TEMP%/impor_swallowed.log`，可查可统计。
+- 新增 `tools/silent_audit.py`：静态扫描全仓，语言核心出现未记账的 `except: pass` 直接退出 1；编辑器 UI 走白名单。
+- 新增 `tests/test_silent_failure.py`：16 条「坏程序必须非零退出且有 stderr」+「好程序必须零退出」的动态用例，另含「中途出错不得半路静默结束」与「严格模式把吞异常判为失败」。
+
+**② 版本口径收口**
+- `Impor.py` 的 `4.3.2` 回退与 `impor/version.py` 的 `_BASE = "4.5.0"` 全部删除：读不到 `VERSION` 时只报 `0.0.0+unknown` 并在 stderr 说明，不再伪装成真实版本。
+- `tools/version_sync.py` 的派生点从 11 处扩到 14 处（补 `update.json`、`CHANGELOG` 口径行、`docs/版本口径.md`）。
+- 新增 `docs/版本口径.md`：一页说清哪个数字是真的、哪些是历史编号、目录名为什么不改。
+- **编译产物也纳入校验**：`impor/imporc.exe` 的版本串编在二进制里，源码改成 5.14.0 后它仍自称 `v4.5.0`（`test_v381.test_version` 因此长期红）。已用 `bootstrap/build_with_python.py --install` 重建，现在报 `imporc (Impor 自举编译器) v5.14.0 · 子集模式`；`version_sync.py --check` 增加二进制自报版本一项，落后于 `VERSION` 即判漂移。
+
+**③ 教程**
+- 新增 `docs/一小时Impor.md`：一小时可读完的入门教程，全部示例实机跑过。
+
 ### 5.13.0：后端能长期跑了，前端能读回 DOM 了——四件架构债一次清
 
 上一版之后我给出的结论是「后端只能算内测级、前端只是通路证明」。用户把四步原样贴回来并要求

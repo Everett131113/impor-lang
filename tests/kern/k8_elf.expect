@@ -1,0 +1,8 @@
+elf: multiboot info at 0x
+elf: modules = 00000001
+elf: elf64 x86-64, entry=0x00200000, phnum=00000001
+elf: PT_LOAD vaddr=0x00200000 filesz=00000062 memsz=00000062
+elf: user page byte@0x200000 = 0x00000048
+ELF!
+elf: program exited through int 0x80 (rax=60), status = 00000000
+elf: loaded from a multiboot module and ran at cpl3: ok

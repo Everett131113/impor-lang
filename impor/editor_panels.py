@@ -139,6 +139,8 @@ class PanelsMixin:
 
         self.mem_text = tk.Text(self.bottom_body, bg=THEME["editor"], fg=THEME["fg"], relief="flat",
                                 bd=0, font=(self.mono, 10), padx=10, pady=8, wrap="word")
+        # 内存面板改成"看得见才统计"：鼠标移进来刷新一次（1.5 秒内不重复扫堆）
+        self.mem_text.bind("<Enter>", lambda e: self._refresh_memory_panel())
 
         self.debug_frame = tk.Frame(self.bottom_body, bg=THEME["editor"])
         self._dbg_gate = tk.IntVar(self.root, 0)
@@ -244,7 +246,7 @@ class PanelsMixin:
                           font=("Microsoft YaHei UI", 9, "bold" if active else "normal"))
             self._tabbars[k].configure(bg=THEME["accent"] if active else THEME["panel_head"])
         if key == "mem":
-            self._render_memory()
+            self._refresh_memory_panel(force=True)
 
     def _build_status(self):
         bar = tk.Frame(self.root, bg=THEME["panel_head"], height=28)
@@ -372,17 +374,30 @@ class PanelsMixin:
         except Exception:
             pass
 
-    def _tick_memory(self):
+    def _refresh_memory_panel(self, force=False):
+        """重画内存面板内容（会扫堆，所以节流：1.5 秒内最多一次）。"""
+        now = time.time()
+        if not force and now - getattr(self, "_mem_rendered_at", 0.0) < 1.5:
+            return
+        self._mem_rendered_at = now
         try:
-            from .memory import process_memory_report
-            rss = process_memory_report()
-            m = re.search(r"RSS (\S+ \S+)", rss)
-            text = "内存 " + (m.group(1) if m else "--")
+            self._render_memory()
+        except Exception:
+            pass
+
+    def _tick_memory(self):
+        """状态栏内存数字：只取 RSS，不碰 GC。
+
+        以前这里每 2.2 秒调一次 process_memory_report()，它会走 stats() 里的
+        全堆扫描（gc.get_objects），进程里有几万个对象时单次 20~60ms，
+        表现为「什么都不干也隔两秒卡一下」。内存面板的内容改成打开/悬停时才刷新。
+        """
+        try:
+            from .memory import process_rss
+            text = "内存 " + process_rss()
             if self._interp is not None:
                 text += f" · 分配 {self._interp.memory.alloc_count}"
             self.status_mem.configure(text=text)
-            if self._bottom_kind == "mem":
-                self._render_memory()
         except Exception:
             pass
         self.root.after(2200, self._tick_memory)
@@ -858,39 +873,97 @@ class PanelsMixin:
             pass
         return node
 
+    _TREE_SKIP = {"__pycache__", ".git", "node_modules", "build", "dist", ".venv", "venv"}
+    _TREE_MAX = 300
+
+    def _tree_entries(self, path):
+        """读目录内容并缓存，目录 mtime 变了才重读。
+
+        资源管理器反复展开同一个目录（切工作区、刷新）时不用重复 scandir + stat。
+        """
+        cache = getattr(self, "_dir_cache", None)
+        if cache is None:
+            cache = self._dir_cache = {}
+        try:
+            mt = os.stat(path).st_mtime
+        except OSError:
+            return []
+        hit = cache.get(path)
+        if hit is not None and hit[0] == mt:
+            return hit[1]
+        try:
+            raw = sorted(os.scandir(path), key=lambda x: (not x.is_dir(), x.name.lower()))
+        except OSError:
+            return []
+        items = []
+        for ent in raw:
+            if ent.name.startswith(".") or ent.name in self._TREE_SKIP:
+                continue
+            try:
+                if ent.is_dir():
+                    items.append(("dir", ent.path, ent.name))
+                elif ent.name.endswith((".impor", ".md")):
+                    items.append(("file", ent.path, ent.name))
+            except OSError:
+                continue
+        cache[path] = (mt, items)
+        return items
+
+    def _tree_add_rows(self, parent, items, limit=None):
+        """把目录项挂到树上；limit 用于超大目录先只挂一部分。返回实际挂了多少。"""
+        n = 0
+        for kind, path, name in items:
+            if limit is not None and n >= limit:
+                break
+            if kind == "dir":
+                self._tree_add_dir(parent, path)
+            else:
+                self.tree.insert(parent, tk.END, text=name, values=("file", path))
+            n += 1
+        return n
+
+    def _tree_expand_more(self, row, path):
+        """把「…还有 N 项」展开成剩余的全部子节点。"""
+        parent = self.tree.parent(row)
+        items = self._tree_entries(path)
+        done = len([c for c in self.tree.get_children(parent)
+                    if self.tree.item(c, "values")[:1] != ("more",)])
+        self.tree.delete(row)
+        self._tree_add_rows(parent, items[done:])
+
     def _tree_expand(self, e=None):
         row = self.tree.focus()
         if not row:
             return
         vals = self.tree.item(row, "values")
-        if len(vals) < 2 or vals[0] != "dir":
+        if len(vals) < 2:
+            return
+        if vals[0] == "more":
+            self._tree_expand_more(row, vals[1])
+            return
+        if vals[0] != "dir":
             return
         path = vals[1]
         kids = self.tree.get_children(row)
         if not (len(kids) == 1 and self.tree.item(kids[0], "values")[:1] == ("placeholder",)):
             return
         self.tree.delete(*kids)
-        try:
-            entries = sorted(os.scandir(path), key=lambda x: (not x.is_dir(), x.name.lower()))
-        except OSError:
-            return
-        skip = {"__pycache__", ".git", "node_modules", "build", "dist", ".venv", "venv"}
-        for ent in entries:
-            if ent.name.startswith(".") or ent.name in skip:
-                continue
-            try:
-                if ent.is_dir():
-                    self._tree_add_dir(row, ent.path)
-                elif ent.name.endswith((".impor", ".md")):
-                    self.tree.insert(row, tk.END, text=ent.name, values=("file", ent.path))
-            except OSError:
-                continue
+        items = self._tree_entries(path)
+        shown = self._tree_add_rows(row, items, self._TREE_MAX)
+        if len(items) > shown:
+            self.tree.insert(row, tk.END, text="…还有 %d 项（双击展开全部）" % (len(items) - shown),
+                             values=("more", path))
 
     def _on_tree_open(self, e=None):
         sel = self.tree.focus()
         if not sel:
             return
         vals = self.tree.item(sel, "values")
-        if vals and vals[0] == "file":
+        if not vals:
+            return
+        if vals[0] == "more":
+            self._tree_expand_more(sel, vals[1])
+            return
+        if vals[0] == "file":
             self.open_path(vals[1])
 

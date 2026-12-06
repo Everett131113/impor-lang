@@ -1,0 +1,4 @@
+k14: text_end == rodata_start -> 1
+k14: text_start != text_end -> 1
+k14: 64-bit magic survives the int path -> 1
+k14: raw-loaded integers compare as integers: ok

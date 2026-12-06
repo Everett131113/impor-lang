@@ -60,10 +60,55 @@ RULES = [
     ("docs/claims.md",
      r"当前构建：%s" % SEMVER,
      "当前构建：{v}"),
+    # 5.15 收口：这三个点此前不在清单里，正是「VERSION 5.14 但文档写 4.0.1」的漏口
+    ("../update.json",
+     r'"version"\s*:\s*"%s"' % SEMVER,
+     '"version": "{v}"'),
+    ("CHANGELOG.md",
+     r"当前为 \*\*%s\*\*" % SEMVER,
+     "当前为 **{v}**"),
+    ("docs/版本口径.md",
+     r"当前版本：\*\*%s\*\*" % SEMVER,
+     "当前版本：**{v}**"),
+]
+
+# 禁止出现的「假版本」：读不到 VERSION 时退回写死数字，会让缺失伪装成真发布。
+# (相对路径, 正则, 说明)
+FORBIDDEN = [
+    ("Impor.py", r'return\s+"\d+\.\d+(?:\.\d+)?"', "Impor.py 不得内置回退版本号"),
+    ("impor/version.py", r'^\s*_BASE\s*=\s*"\d+\.\d+', "impor/version.py 不得内置 _BASE 回退版本"),
 ]
 
 # 允许这些文件不存在（可选派生物）
-OPTIONAL = {"vscode-impor/package.json", "docs/claims.md", "CHANGELOG.md"}
+OPTIONAL = {"vscode-impor/package.json", "docs/claims.md", "CHANGELOG.md", "update.json"}
+
+# 编译产物里的版本号：源码对齐了也不等于二进制对齐。
+# `impor/imporc.exe` 是 2026-11 用 Python 后端产出的自举编译器，版本串被编进了可执行文件，
+# 改 `bootstrap/imporc.impor` 后不重建，它就会一直自称旧版本（本次实测报 4.5.0）。
+BINARIES = [("impor/imporc.exe", "version")]
+
+
+def check_binaries(root=ROOT, version=None):
+    """运行编译产物自报版本，与 VERSION 比对。返回 [(rel, 自报值, 是否一致, 说明)]。"""
+    import subprocess
+    v = version or read_version(root)
+    out = []
+    for rel, arg in BINARIES:
+        path = os.path.join(root, rel.replace("/", os.sep))
+        if not os.path.isfile(path):
+            out.append((rel, "", True, "未随仓库提供，跳过"))
+            continue
+        try:
+            p = subprocess.run([path, arg], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=120)
+            text = (p.stdout or "") + (p.stderr or "")
+        except Exception as e:                      # 二进制跑不起来只提示，不阻断
+            out.append((rel, "", True, "无法执行（%s），跳过" % type(e).__name__))
+            continue
+        m = re.search(r"v?%s" % SEMVER, text)
+        got = m.group(1) if m else ""
+        out.append((rel, got, got == v, "自报 %s，VERSION 为 %s" % (got or "（未解析到版本）", v)))
+    return out
 
 
 def read_version(root=ROOT):
@@ -172,6 +217,30 @@ def main(argv=None):
     if bad:
         print("版本漂移：%d 个文件。跑 --apply 修正。" % bad)
         return 1
+    # 假版本检查：读不到 VERSION 时不得退回写死数字
+    for rel, pattern, why in FORBIDDEN:
+        path = os.path.join(args.root, rel.replace("/", os.sep))
+        if not os.path.isfile(path):
+            continue
+        for m in re.finditer(pattern, _read(path), re.M):
+            print("  %-34s 发现假版本回退：%r（%s）" % (rel, m.group(0).strip(), why))
+            bad += 1
+    if bad:
+        print("版本口径不合规：%d 处。读不到 VERSION 时必须报 0.0.0+unknown，不能伪装成真实版本。" % bad)
+        return 1
+
+    # 编译产物自报版本：源码同步了不等于二进制同步了
+    for rel, got, ok, why in check_binaries(args.root, v):
+        if ok:
+            if got:
+                print("  %-34s 二进制自报 %s" % (rel, got))
+            continue
+        print("  %-34s %s（需重建：py -3.11 bootstrap/build_with_python.py --install）" % (rel, why))
+        bad += 1
+    if bad:
+        print("版本漂移：%d 处编译产物落后于 VERSION。" % bad)
+        return 1
+
     print("版本一致：%s（%d 个派生点）" % (v, len(rows)))
     return 0
 

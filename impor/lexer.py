@@ -154,7 +154,43 @@ def unescape_impor(s):
     return "".join(buf)
 
 
+HEXDIGITS = "0123456789abcdefABCDEF"
+BINDIGITS = "01"
+
+
+def _scan_radix(s, i, n):
+    """0x/0b 前缀整数（S6 新增）。返回 (值, 新下标)，非合法前缀返回 None。
+
+    内核开发里端口号、页表标志、页大小全是十六进制；写十进制 4194304 而心里想的是
+    0x400000，是纯事故源。这不是语法糖——没有它，系统层代码没法读。"""
+    if i + 2 >= n or s[i] != "0":
+        return None
+    p = s[i + 1]
+    if p in "xX":
+        digits, base = HEXDIGITS, 16
+    elif p in "bB":
+        digits, base = BINDIGITS, 2
+    else:
+        return None
+    j = i + 2
+    buf = []
+    while j < n:
+        c = s[j]
+        if c in digits:
+            buf.append(c); j += 1
+        elif c == "_" and j + 1 < n and s[j + 1] in digits:
+            j += 1
+        else:
+            break
+    if not buf:
+        return None
+    return int("".join(buf), base), j
+
+
 def _scan_number(s, i, n):
+    radix = _scan_radix(s, i, n)
+    if radix is not None:
+        return radix
     buf = []
     seen_dot = False
     seen_exp = False

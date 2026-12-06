@@ -43,7 +43,6 @@
 
 typedef struct {
     int used;
-    int role;                     /* 0 = 客户端(open)，1 = 服务端(serve) */
     HANDLE h;
     CRITICAL_SECTION lock;        /* 保护 buf 与队列 */
     char *buf;                    /* 未切完的字节 */
@@ -160,84 +159,6 @@ static int read_ready(Pipe *ps)
     }
 }
 
-/* 管道名 → 全路径；已带 \\ 前缀的原样保留 */
-static void build_path(const char *name, char *out, size_t cap)
-{
-    if (strncmp(name, "\\\\", 2) == 0) {
-        strncpy(out, name, cap - 1);
-        out[cap - 1] = '\0';
-    } else {
-        _snprintf(out, cap - 1, "\\\\.\\pipe\\%s", name);
-        out[cap - 1] = '\0';
-    }
-}
-
-/* 取一个空闲槽位；没有返回 -1 */
-static int alloc_slot(void)
-{
-    int i;
-    for (i = 0; i < MAX_PIPES; i++) {
-        if (!g_pipes[i].used) return i;
-    }
-    return -1;
-}
-
-int impor_ipc_serve(const char *name, int timeout_ms)
-{
-    ensure_init();
-    if (!name || !*name) {
-        set_last("管道名不能为空");
-        return -1;
-    }
-    char path[512];
-    build_path(name, path, sizeof(path));
-
-    int slot = alloc_slot();
-    if (slot < 0) {
-        set_last("管道连接数已满（最多 8 条）");
-        return -1;
-    }
-
-    /* duplex、字节流、阻塞；缓冲区 64KB，单实例 */
-    HANDLE h = CreateNamedPipeA(path,
-                                PIPE_ACCESS_DUPLEX,
-                                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                                1, 65536, 65536, 0, NULL);
-    if (h == INVALID_HANDLE_VALUE) {
-        _snprintf(g_last, sizeof(g_last) - 1, "创建命名管道失败，错误码 %lu",
-                  (unsigned long)GetLastError());
-        g_last[sizeof(g_last) - 1] = '\0';
-        return -1;
-    }
-
-    Pipe *ps = &g_pipes[slot];
-    ZeroMemory(ps, sizeof(*ps));
-    ps->used = 1;
-    ps->role = 1;
-    ps->h = h;
-    InitializeCriticalSection(&ps->lock);
-    set_last("");
-    return slot + 1;
-}
-
-/* 等客户端连上来；返回 1 已连接，0 超时/对端没来，<0 错。阻塞握手，调用方应在连接就绪后调用 */
-int impor_ipc_accept(int id, int timeout_ms)
-{
-    Pipe *ps = get_pipe(id);
-    if (!ps) { set_last("无效的管道 id"); return -1; }
-    if (!ConnectNamedPipe(ps->h, NULL)) {
-        DWORD err = GetLastError();
-        if (err != ERROR_PIPE_CONNECTED) {
-            _snprintf(ps->err, sizeof(ps->err) - 1, "等待连接失败，错误码 %lu",
-                      (unsigned long)err);
-            ps->err[sizeof(ps->err) - 1] = '\0';
-            set_last(ps->err);
-            return 0;
-        }
-    }
-    return 1;
-}
-
 int impor_ipc_open(const char *name, int timeout_ms)
 {
     ensure_init();
@@ -246,9 +167,18 @@ int impor_ipc_open(const char *name, int timeout_ms)
         return -1;
     }
     char path[512];
-    build_path(name, path, sizeof(path));
+    if (strncmp(name, "\\\\", 2) == 0) {
+        strncpy(path, name, sizeof(path) - 1);
+        path[sizeof(path) - 1] = '\0';
+    } else {
+        _snprintf(path, sizeof(path) - 1, "\\\\.\\pipe\\%s", name);
+        path[sizeof(path) - 1] = '\0';
+    }
 
-    int slot = alloc_slot();
+    int i, slot = -1;
+    for (i = 0; i < MAX_PIPES; i++) {
+        if (!g_pipes[i].used) { slot = i; break; }
+    }
     if (slot < 0) {
         set_last("管道连接数已满（最多 8 条）");
         return -1;
@@ -283,7 +213,6 @@ int impor_ipc_open(const char *name, int timeout_ms)
     Pipe *ps = &g_pipes[slot];
     ZeroMemory(ps, sizeof(*ps));
     ps->used = 1;
-    ps->role = 0;
     ps->h = h;
     InitializeCriticalSection(&ps->lock);
     set_last("");
@@ -391,10 +320,7 @@ int impor_ipc_close(int id)
 {
     Pipe *ps = get_pipe(id);
     if (!ps) return 0;
-    if (ps->h != INVALID_HANDLE_VALUE) {
-        if (ps->role == 1) DisconnectNamedPipe(ps->h);
-        CloseHandle(ps->h);
-    }
+    if (ps->h != INVALID_HANDLE_VALUE) CloseHandle(ps->h);
     ps->h = INVALID_HANDLE_VALUE;
     EnterCriticalSection(&ps->lock);
     int i;

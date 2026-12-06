@@ -1,0 +1,5 @@
+syscall: entry=0x
+, efer.sce on, dropping to cpl3 ...
+SYS
+syscall: 00000003 calls via 0F 05 at cpl3, back rip=0x
+: ok

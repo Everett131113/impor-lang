@@ -289,6 +289,39 @@ def _parse_qs(qs) {
     return out
 }
 
+# multipart 的字节路径：正文已经按原始字节落在 body_file 上。
+# 文本安全（无 NUL）就直接文本解析，文件部件再落到 dumpdir 下的独立文件；
+# 含 NUL 的真二进制部件这一版还不解，req["multipart_ok"] 会是 false，
+# 处理器可以退回用 body_file 自己按偏移处理 —— 比悄悄截断要好。
+def _mp_from_file(path, ctype, tag) {
+    var out = { "fields": { }, "files": [], "ok": false }
+    if len(path) == 0 {
+        return out
+    }
+    var txt = ""
+    try {
+        set txt = fileread(path)
+    } catch e {
+        return out
+    }
+    if by.has_nul(txt) {
+        return out
+    }
+    var r = hd.multipart_parse(txt, ctype)
+    var files = []
+    var i = 0
+    for f in r["files"] {
+        var p = to_str(__cfg["dumpdir"]) + "/u" + tag + "_" + to_str(i) + ".part"
+        filewrite(p, f["data"])
+        files = arrappend(files, {
+            "name": f["name"], "filename": f["filename"], "ctype": f["ctype"],
+            "path": p, "size": len(f["data"])
+        })
+        set i = i + 1
+    }
+    return { "fields": r["fields"], "files": files, "ok": true }
+}
+
 def _ext_of(path) {
     var i = len(path) - 1
     while i >= 0 {
@@ -782,6 +815,16 @@ def _pump_slot(i, r) {
         }
         req["head_off"] = raw_off
         req["cl"] = cl
+
+        # multipart/form-data：字段与文本文件部件在这里解出来，
+        # 文件部件落成独立临时文件，处理器拿 path 直接用。
+        if cl > 0 and strfind(ctype, "multipart/form-data") >= 0 {
+            var mpf = _mp_from_file(to_str(json.get(req, "body_file", "")),
+                to_str(json.get(req["headers"], "content-type", "")), to_str(i))
+            req["form"] = mpf["fields"]
+            req["files"] = mpf["files"]
+            req["multipart_ok"] = mpf["ok"]
+        }
 
         set __req_no = __req_no + 1
 

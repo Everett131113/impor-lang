@@ -14,7 +14,7 @@ import os
 import shutil
 import zipfile
 
-VER = "5.17.0"
+VER = "5.14.0"
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ROOT = os.environ.get("IMPOR_ROOT", REPO_ROOT)
 OUT = os.environ.get("IMPOR_OUT", r"C:\Users\41482\Desktop\总Impor文件\关于Impor")

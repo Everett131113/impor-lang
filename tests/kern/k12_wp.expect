@@ -1,0 +1,7 @@
+wp: cr0 before = 0x
+wp[1] cr0.wp=0, ring0 wrote a r-x page silently
+wp[2] cr0 after  = 0x
+wp[2] with wp=1 kernel still writes page tables + rw pages: ok
+wp[3] now ring0 writes the r-x page again ...
+wp[3] ring0 write to r-x page -> #PF err=0x00000003 cr2=0x00400000
+wp: cr0.wp enforced for cpl0 too: ok

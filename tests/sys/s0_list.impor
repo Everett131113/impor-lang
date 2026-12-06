@@ -1,0 +1,6 @@
+var xs = [1, 2, 3, 4]
+var t = 0
+for x in xs {
+    t = t + x
+}
+print(t)

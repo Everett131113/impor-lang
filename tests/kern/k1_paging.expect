@@ -1,0 +1,5 @@
+memory: kernel-owned page tables
+write/read through new mapping: ok
+second page independent: ok
+frames are distinct and sequential: ok
+alias mapping shares one frame: ok

@@ -1,0 +1,161 @@
+// S5：ELF64 加载器 —— 用 Impor 自己写，不借 libc、不借 ld.so、不借 execve。
+// 顺序与内核/ld.so 一致：
+//   1) 校验头部（魔数 / 64 位 / x86-64）
+//   2) 遍历程序头，对每个 PT_LOAD 用 MAP_FIXED 铺段，拷 p_filesz 字节
+//   3) 把段权限收回成 p_flags 要求的（拷贝阶段必须先可写）
+//   4) 按 ABI 手工摆一个初始栈（argc / argv / NULL / envp NULL）
+//   5) os_jump(e_entry) —— 跨映像跳转，跳到别人的代码里，不返回
+//
+// 为什么必须用 --base 把自己挪走：加载器自己也是 ET_EXEC，默认在 0x400000。
+// 子程序也在 0x400000。若两者同址，MAP_FIXED 铺段时会把"正在执行这段代码"
+// 覆盖掉，表现为跳到子程序之前就先 SIGSEGV。
+raw {
+    var n = os_argc()
+    if n < 2 {
+        print("用法: s5_load <elf>")
+        exit(2)
+    }
+    var path = os_argv(1)
+
+    var fd = os_open(path, 0, 0)
+    if fd < 0 {
+        print("打不开")
+        exit(3)
+    }
+    var st = alloc(144)
+    var rc = os_stat(path, st)
+    if rc < 0 {
+        print("量不了大小")
+        exit(3)
+    }
+    var size = os_stat_size(st)
+    if size < 64 {
+        print("文件太小")
+        exit(4)
+    }
+
+    // 1) 头部校验。'E'=69 'L'=76 'F'=70，EI_CLASS=2 表示 64 位，
+    //    e_machine=62(0x3E) 表示 x86-64。逐字节比，不引入字符串库。
+    var hdr = alloc(64)
+    os_read(fd, hdr, 64)
+    if peek8(hdr) != 127 {
+        print("不是 ELF 文件")
+        exit(4)
+    }
+    if peek8(hdr + 1) != 69 {
+        print("不是 ELF 文件")
+        exit(4)
+    }
+    if peek8(hdr + 2) != 76 {
+        print("不是 ELF 文件")
+        exit(4)
+    }
+    if peek8(hdr + 3) != 70 {
+        print("不是 ELF 文件")
+        exit(4)
+    }
+    if peek8(hdr + 4) != 2 {
+        print("不是 64 位 ELF")
+        exit(5)
+    }
+    if peek16(hdr + 18) != 62 {
+        print("不是 x86-64")
+        exit(6)
+    }
+
+    // 整个文件映射进来当"镜像源"：段的 p_offset 就是这张图上的偏移。
+    var img = os_mmap_file(fd, size, 0)
+    os_close(fd)
+    if img < 0 {
+        print("映射失败")
+        exit(7)
+    }
+
+    var entry = peek64(hdr + 24)
+    var phoff = peek64(hdr + 32)
+    var phent = peek16(hdr + 54)
+    var phnum = peek16(hdr + 56)
+
+    // 2) 铺段
+    var segs = 0
+    var i = 0
+    while i < phnum {
+        var ph = img + phoff + i * phent
+        if peek32(ph) == 1 {
+            var pflags = peek32(ph + 4)
+            var off = peek64(ph + 8)
+            var va = peek64(ph + 16)
+            var fsz = peek64(ph + 32)
+            var msz = peek64(ph + 40)
+
+            // PF_X=1 PF_W=2 PF_R=4 → PROT_READ=1 PROT_WRITE=2 PROT_EXEC=4
+            // 不用 (x / 2^k) % 2 取位：Impor 的 / 是浮点除法，7/2=3.5 再 %2=1.5，
+            // 与 1 比较恒为假 —— prot 会被悄悄算成"只有 X"，段就变成只可执行、
+            // 不可读写，子程序一碰自己的全局变量立刻 SIGSEGV。
+            var bits = pflags
+            var prot = 0
+            if bits % 2 == 1 {              // PF_X → PROT_EXEC
+                prot = prot + 4
+            }
+            bits = bits - bits % 2          // 抹掉最低位，后面按 2/4 对齐看
+            if bits % 4 == 2 {              // PF_W → PROT_WRITE
+                prot = prot + 2
+            }
+            if bits >= 4 {                  // PF_R → PROT_READ
+                prot = prot + 1
+            }
+
+            // MAP_FIXED 要求页对齐地址：从页边界起铺，按页上取整长度。
+            var pd = va % 4096
+            var page = va - pd
+            var len = msz + pd
+            var rest = len % 4096
+            if rest != 0 {
+                len = len + 4096 - rest
+            }
+
+            // PROT_READ|WRITE=3，MAP_PRIVATE|ANONYMOUS|FIXED = 2+32+16 = 50
+            var got = os_map_at(page, len, 3, 50)
+            if got < 0 {
+                print("铺段失败")
+                exit(8)
+            }
+            memcpy(page + pd, img + off, fsz)
+            if prot != 3 {
+                os_mprotect(page, len, prot)
+            }
+            segs = segs + 1
+        }
+        i = i + 1
+    }
+    if segs == 0 {
+        print("没有可加载的段")
+        exit(9)
+    }
+
+    // 4) 初始栈。新栈独立于加载器自己的栈：子程序只看得见这里。
+    //    布局（自栈顶向下压）：argc / argv[0] / NULL / NULL
+    var stk = os_map_at(0, 65536, 3, 34)
+    if stk < 0 {
+        print("栈分配失败")
+        exit(10)
+    }
+    var top = stk + 65536
+    // 字符串区放在 top-256：argv[0] 指向它，内容是子程序路径本身
+    var saddr = top - 256
+    var slen = os_strlen(path) + 1
+    memcpy(saddr, path, slen)
+
+    var sp = top - 256
+    sp = sp - 8
+    poke64(sp, 0)              // envp 终止（空环境，不传递）
+    sp = sp - 8
+    poke64(sp, 0)              // argv 终止
+    sp = sp - 8
+    poke64(sp, saddr)          // argv[0]
+    sp = sp - 8
+    poke64(sp, 1)              // argc = 1
+
+    // 5) 交接：换栈、跳到别的映像的入口。这一行之后，本程序不再执行任何指令。
+    os_jump(entry, sp)
+}

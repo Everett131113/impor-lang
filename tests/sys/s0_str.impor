@@ -1,0 +1,2 @@
+var s = "impor" + "!" + str(7)
+print(s)

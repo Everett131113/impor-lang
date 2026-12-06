@@ -1,0 +1,7 @@
+// S3 第二刀：裸机档的第一行字。
+// 这条程序不依赖 GC、不依赖堆、不依赖 libc：
+//   print("...") 走 __rt_strlen + __rt_write（系统调用 1）
+//   print(42)    走 __rt_int_to_str（栈上的十进制转换）+ __rt_write
+print("Hello, freestanding Impor.")
+print(42)
+exit(0)

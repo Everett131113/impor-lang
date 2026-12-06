@@ -80,22 +80,91 @@ def _gcc_is_x64(cc):
         return False
 
 
+_GCC64_MEMO = ["?"]          # 进程内记忆：["?"] 未查 / [None] 没有 / [path] 已找到
+
+
+def _cc_cache_file():
+    home = os.environ.get("IMPOR_HOME") or os.path.expanduser("~")
+    return os.path.join(home, ".impor", "cc64.json")
+
+
+def _cc_cache_key():
+    """PATH 或 IMPOR_CC 一变就换键，避免记住别人机器上的路径。"""
+    import hashlib
+    raw = (os.environ.get("IMPOR_CC", "") + "|" + os.environ.get("PATH", ""))
+    return hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def _cc_cache_read(key):
+    import json
+    try:
+        with open(_cc_cache_file(), "r", encoding="utf-8") as f:
+            c = json.load(f)
+    except (OSError, ValueError):
+        return "miss"
+    if c.get("key") != key:
+        return "miss"
+    path = c.get("path")
+    if path:
+        return path if os.path.isfile(path) else "miss"
+    # 负结果只信 10 分钟：装了 gcc 又不改 PATH 时也能自己恢复
+    try:
+        if time.time() - float(c.get("ts", 0)) < 600:
+            return None
+    except (TypeError, ValueError):
+        pass
+    return "miss"
+
+
+def _cc_cache_write(key, path):
+    import json
+    try:
+        d = os.path.dirname(_cc_cache_file())
+        os.makedirs(d, exist_ok=True)
+        with open(_cc_cache_file(), "w", encoding="utf-8") as f:
+            json.dump({"key": key, "path": path, "ts": time.time()}, f)
+    except OSError:
+        note_swallowed("cc64 cache write")
+
+
 def find_gcc64():
-    """返回可用的 x86_64 gcc 路径；找不到返回 None。"""
+    """返回可用的 x86_64 gcc 路径；找不到返回 None。
+
+    5.17.4：这条路径原来是每次 run 都重跑 `shutil.which`——本机 PATH 上有 900 多个
+    目录项，一次查找 953 次 stat 花掉 1.3 s，比产物执行本身还贵；再加上
+    `gcc -dumpmachine` 子进程，`impor run` 一半时间花在“找编译器”上。
+    现在进程内记忆 + `~/.impor/cc64.json` 磁盘缓存（键含 PATH 与 IMPOR_CC），
+    命中只做一次 isfile。
+    """
     env = os.environ.get("IMPOR_CC")
     if env and os.path.isfile(env):
         return env if _gcc_is_x64(env) else None
+    if _GCC64_MEMO[0] != "?":
+        return _GCC64_MEMO[0]
+    key = _cc_cache_key()
+    cached = _cc_cache_read(key)
+    if cached != "miss":
+        _GCC64_MEMO[0] = cached
+        return cached
+
+    found_path = None
     found = shutil.which("gcc") or shutil.which("x86_64-w64-mingw32-gcc")
     if found and _gcc_is_x64(found):
-        return found
-    import glob
-    for path in _GCC64_HINTS:
-        if os.path.isfile(path) and _gcc_is_x64(path):
-            return path
-    for path in glob.glob(r"C:\Program Files\mingw-w64*\*\bin\gcc.exe"):
-        if _gcc_is_x64(path):
-            return path
-    return None
+        found_path = found
+    if not found_path:
+        import glob
+        for path in _GCC64_HINTS:
+            if os.path.isfile(path) and _gcc_is_x64(path):
+                found_path = path
+                break
+    if not found_path:
+        for path in glob.glob(r"C:\Program Files\mingw-w64*\*\bin\gcc.exe"):
+            if _gcc_is_x64(path):
+                found_path = path
+                break
+    _GCC64_MEMO[0] = found_path
+    _cc_cache_write(key, found_path)
+    return found_path
 
 
 def _cc_version(cc):
@@ -297,6 +366,18 @@ def _strict_types_on():
     return os.environ.get("IMPOR_STRICT_TYPES", "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _fmt_fix(fix):
+    """把 typecheck 的 fix 渲染成人话。
+
+    fix 有两种形态：给 Quick Fix 用的 (行号, 改后整行) 元组，和直接给人看的字符串。
+    5.17.1 之前 CLI 直接把元组 format 出来，用户看到的是
+    `(0, 'var x: int = 0')` 这种 Python 内部结构——诊断文案泄漏实现细节。
+    """
+    if isinstance(fix, (tuple, list)) and len(fix) == 2 and isinstance(fix[0], int):
+        return "第 %d 行改成：%s" % (fix[0] + 1, fix[1])
+    return str(fix)
+
+
 def _type_gate(src, fname, stage=""):
     """v3.8.1 起的入口类型门禁；4.7.0 起合并 semantic 层。
 
@@ -324,7 +405,7 @@ def _type_gate(src, fname, stage=""):
         if getattr(tip, "why", None):
             _err(f"         为什么：{tip.why}")
         if getattr(tip, "fix", None):
-            _err(f"         怎么改：{tip.fix}")
+            _err(f"         怎么改：{_fmt_fix(tip.fix)}")
     if len(warns) > 5:
         _err(f"  [WARN] 类型 另有 {len(warns) - 5} 条同类提示（--strict-types 可让它们拦下来）")
     if not errors:
@@ -334,7 +415,7 @@ def _type_gate(src, fname, stage=""):
         if getattr(tip, "why", None):
             _err(f"         为什么：{tip.why}")
         if getattr(tip, "fix", None):
-            _err(f"         怎么改：{tip.fix}")
+            _err(f"         怎么改：{_fmt_fix(tip.fix)}")
     if stage:
         _err(f"{stage} 已中止：先修正上面的类型错误（运行时不会强制注解，"
              f"但编译/构建前会检查；语义层提示加 --strict-types 也会拦）。")
@@ -384,13 +465,32 @@ def _native_cache_key(fname, src, opt, backend="fast"):
     """
     import hashlib
     parts = [os.path.abspath(fname), src, str(opt), "run-native", backend]
-    for rel in ("cfast.py", "ctrans.py", "c_runtime.c", "cli.py"):
-        p = os.path.join(_PKG_ROOT, rel)
-        try:
-            st = os.stat(p)
-            parts.append("%s:%d:%d" % (rel, st.st_size, int(st.st_mtime)))
-        except OSError:
-            parts.append(rel + ":missing")
+    # 5.17.1：指纹覆盖整个 impor/ 包（parser/lexer/ast_nodes/interpreter 也算），
+    # 以前只盯 cfast/ctrans/cli/c_runtime，改了前端就会命中旧产物，
+    # 于是"代码没动、结果变了/没变"都说不清——这是静默错误的最大来源之一。
+    try:
+        with os.scandir(_PKG_ROOT) as it:
+            fp = []
+            for e in it:
+                if not (e.name.endswith(".py") or e.name.endswith(".c")):
+                    continue
+                try:
+                    # 5.17.4：DirEntry.stat() 复用目录枚举时已拿到的 FindFirstFile 数据，
+                    # 不再对每个文件发起一次 syscall。实测 93 个文件从 ~100 ms 降到 0.16 ms
+                    # （每次 stat 约 1.2 ms，是杀软文件过滤驱动插手的结果），指纹逐字节一致。
+                    st = e.stat()
+                    fp.append("%s:%d:%d" % (e.name, st.st_size, int(st.st_mtime)))
+                except OSError:
+                    fp.append(e.name + ":missing")
+        parts.extend(sorted(fp))
+    except OSError:
+        pass
+    vp = os.path.join(os.path.dirname(_PKG_ROOT), "VERSION")
+    try:
+        with open(vp, "r", encoding="utf-8") as f:
+            parts.append("VERSION=" + f.read().strip())
+    except OSError:
+        pass
     parts.append("v" + __version__)
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:24]
 
@@ -2175,7 +2275,7 @@ def cmd_check_types(args):
             if getattr(d, "why", None):
                 print(f"         为什么：{d.why}")
             if getattr(d, "fix", None):
-                print(f"         怎么改：{d.fix}")
+                print(f"         怎么改：{_fmt_fix(d.fix)}")
         if ok:
             print(f"  [PASS] 语义层通过（错误 0 / 提示 {len(warns)}）"
                   + ("（strict 档）" if strict else ""))
@@ -4131,6 +4231,9 @@ def cmd_native(args):
     out = None
     fname = None
     elf_mode = False
+    fs_mode = False
+    kernel_mode = False
+    base = None
     i = 0
     while i < len(args):
         a = args[i]
@@ -4141,6 +4244,36 @@ def cmd_native(args):
         if a in ("--elf", "--linux"):
             elf_mode = True
             i += 1
+            continue
+        if a == "--kernel":
+            # 内核档（5.21.0）：隐含裸机档；入口是 32 位 Multiboot 前缀，
+            # 装进 1 MB，自带 GDT/页表/long mode 切换。
+            elf_mode = True
+            fs_mode = True
+            kernel_mode = True
+            if base is None:
+                base = 0x100000
+            i += 1
+            continue
+        if a == "--freestanding":
+            # 裸机档：必须是 ELF、没有运行时、入口是 _start
+            elf_mode = True
+            fs_mode = True
+            i += 1
+            continue
+        if a == "--base" and i + 1 < len(args):
+            # 映像基址（5.20.0）：加载器要给自己挪个位置，把 0x400000 让给子程序。
+            # 只在 ELF 目标生效；产物全是 RIP 相对寻址，换基址不需要重定位表。
+            raw_base = args[i + 1]
+            try:
+                base = int(raw_base, 0)
+            except ValueError:
+                _err("--base 需要一个地址，例如 --base 0x1000000")
+                return EXIT_USAGE
+            if base % 0x1000:
+                _err("--base 必须页对齐（4096 的倍数）：%s" % raw_base)
+                return EXIT_USAGE
+            i += 2
             continue
         if a in ("-h", "--help"):
             print(__doc__)
@@ -4161,8 +4294,15 @@ def cmd_native(args):
     try:
         with open(fname, encoding="utf-8") as f:
             source = f.read()
+        # 5.17.1：native64 这条后端原先完全不过类型门禁，于是同一份源码
+        # 在 `impor run` 被拦、在 `impor native build` 却能过——
+        # 这就是"三个后端不是同一门语言"里最直白的一处。现在共用同一张门禁。
+        if not _type_gate(source, fname, "native"):
+            return EXIT_SYNTAX
         if elf_mode:
-            data = build_elf_from_source(source, os.path.basename(fname))
+            data = build_elf_from_source(source, os.path.basename(fname),
+                                         freestanding=fs_mode, base=base,
+                                         kernel=kernel_mode)
         else:
             data = build_exe_from_source(source, os.path.basename(fname))
     except ImporException as e:

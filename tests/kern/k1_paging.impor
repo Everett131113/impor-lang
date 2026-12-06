@@ -1,0 +1,154 @@
+// S6 · 第二刀：内存归自己管。
+// 内核自己分配物理帧、自己往页表里写项、自己用新映射读写字——中间没有任何
+// 内核帮忙：页表是 0x62000/0x63000/0x64000 这几张纸，帧是 0x700000 往上数，
+// 全由下面的 Impor 代码决定。
+def kputc(c) {
+    raw {
+        var busy = 1
+        while busy == 1 {
+            if inb(0x3FD) % 64 >= 32 {
+                busy = 0
+            }
+        }
+        outb(0x3F8, c)
+    }
+}
+
+def kputs(s) {
+    raw {
+        var n = os_strlen(s)
+        var i = 0
+        while i < n {
+            outb(0x3F8, peek8(s + i))
+            i = i + 1
+        }
+    }
+}
+
+def kdig(v, p) {
+    var d = 0
+    while v >= p {
+        v = v - p
+        d = d + 1
+    }
+    if d < 10 {
+        kputc(48 + d)
+    } else {
+        kputc(55 + d)
+    }
+    return v
+}
+
+def khex(v) {
+    v = kdig(v, 0x100000)
+    v = kdig(v, 0x10000)
+    v = kdig(v, 0x1000)
+    v = kdig(v, 0x100)
+    v = kdig(v, 0x10)
+    v = kdig(v, 1)
+}
+
+// ---- 下面是"内存归自己管"的全部内容 ----
+var bump = 0x700000          // 物理帧游标：0x700000 往上，一帧 4 KB
+
+def kframe() {
+    var f = bump
+    bump = bump + 0x1000
+    raw {
+        memzero(f, 0x1000)   // 新帧先清零，别把固件留下的垃圾当数据
+    }
+    return f
+}
+
+// 往页表里写一项：P=1、RW=1（0x3）
+def kset(pt, idx, frame, flags) {
+    raw {
+        poke64(pt + idx * 8, frame + flags)
+    }
+}
+
+raw {
+    // COM1
+    outb(0x3F9, 0x00)
+    outb(0x3FB, 0x80)
+    outb(0x3F8, 0x01)
+    outb(0x3F9, 0x00)
+    outb(0x3FB, 0x03)
+    outb(0x3FA, 0xC7)
+    outb(0x3FC, 0x0B)
+}
+
+var f1 = 0
+var f2 = 0
+var ok = 0
+var bad = 0
+
+// PDPT[1] → 新的 PD（覆盖 1 GB ~ 2 GB，我们的身份映射之外）
+raw {
+    kset(0x61000, 2, 0x63000, 3)
+    // PD[0] 用 4 KB 分级：PS=0，指向新 PT
+    kset(0x63000, 0, 0x64000, 3)
+    // PT[0] → 帧 1
+    f1 = kframe()
+    kset(0x64000, 0, f1, 3)
+    // PT[1] → 帧 2
+    f2 = kframe()
+    kset(0x64000, 1, f2, 3)
+    tlb_flush()
+}
+
+kputs("memory: kernel-owned page tables\n")
+kputs("frame1 = 0x")
+khex(f1)
+kputs("\nframe2 = 0x")
+khex(f2)
+kputs("\n")
+
+// VA 0x80000000 与 0x80001000 现在指向两帧不同的物理内存
+var a = 0
+var b = 0
+raw {
+    poke64(0x80000000, 0x1122334455667788)
+    poke8(0x80001000, 0xAA)
+    a = peek64(0x80000000)
+    b = peek8(0x80001000)
+}
+if a == 0x1122334455667788 {
+    kputs("write/read through new mapping: ok\n")
+} else {
+    kputs("write/read through new mapping: BAD\n")
+    bad = bad + 1
+}
+if b == 0xAA {
+    kputs("second page independent: ok\n")
+} else {
+    kputs("second page independent: BAD\n")
+    bad = bad + 1
+}
+if f2 == f1 + 0x1000 {
+    kputs("frames are distinct and sequential: ok\n")
+} else {
+    bad = bad + 1
+}
+
+// 同一帧映射到两个虚拟地址 → 写一方，另一方必须看见（这是"同一块物理内存"）
+raw {
+    kset(0x64000, 2, f1, 3)      // VA 0x80002000 也指向帧 1
+    tlb_flush()
+    poke32(0x80002000, 0x5A5A5A5A)
+    ok = peek32(0x80000000)
+}
+if ok == 0x5A5A5A5A {
+    kputs("alias mapping shares one frame: ok\n")
+} else {
+    kputs("alias mapping shares one frame: BAD\n")
+    bad = bad + 1
+}
+
+raw {
+    if bad == 0 {
+        outb(0xF4, 0)
+    } else {
+        outb(0xF4, 1)
+    }
+}

@@ -9,11 +9,43 @@
 ---
 
 
-> CI 运行结论与截图见下方「CI 证据」一节。仓库当前为 private，shields / GitHub 徽章对外不可用，因此不在首屏放会 404 的徽章。
+> English: **[README.en.md](README.en.md)** · 版本 **5.35.0** · 许可 MIT · 第三方组件见 [THIRD-PARTY.md](THIRD-PARTY.md)
+
+## 30 秒搞清这是什么
+
+Impor（读作 "I++"）是一门**从零写起**的编程语言：手写词法分析、语法分析、AST、树遍历解释器，五个后端（Python 转译 / C / WASM / 自有字节码 NVM / 直出机器码的 x86-64 AOT），外加 REPL、DAP 调试器、LSP、格式化、包管理器、VS Code 扩展和图形化编辑器。
+
+它还带一个内核：Impor 编译的代码能在 ring 0 跑、自己铺页表、被 100 Hz 时钟抢占、降到 CPL3 再通过 `int 0x80` 回来，也能把 QEMU 塞进来的 ELF 加载到用户态执行。
+
+### 30 秒跑起来（Windows）
+
+1. 解压 `Impor-*-Windows-x64.zip`
+2. 双击 `开始这里.bat`（跑 `examples\quickstart\hello.impor`）
+3. 或在终端里 `impor.bat run examples\quickstart\hello.impor`
+
+Linux / macOS：`python Impor.py run 脚本.impor`（需要 Python 3.8+）
+
+### 先看这张表，再决定要不要投入时间
+
+| 你会听到的说法 | 实情 |
+| --- | --- |
+| 只是转译到 Python 的玩具 | 转译只是五个后端之一；Native64 直出机器码，不经 Python 也不经 C |
+| 已经是系统语言 | 还不是。有 ring0 内核，但没有驱动、没有 VFS、没有进程抽象，单架构（x86-64） |
+| 已经完成自举 | 一半。imcc + tcc 链已自举并达到不动点；`impor run` 和打包的编辑器仍会起 Python 进程 |
+| 编译器达到生产质量 | 没有。自举编译器分配内存不释放，单次编译没问题，长跑不行 |
+| 安全性等同 Rust | 做不到。有溢出检查和值域证明，没有借用检查、生命周期、别名模型 |
+
+**宿主依赖**：`impor-fast.exe` 命中缓存时不需要 Python；未命中时会调一次 `python Impor.py build --dll`；`imporc.cmd` 全程不需要 Python（语言子集）；图形编辑器是 PyInstaller 打包的，自带运行时。
+
+下面是逐年积累的设计与验收记录，篇幅很长，按需查阅。
+
+---
+
+> CI 运行结论与截图见下方「CI 证据」一节。
 
 **Impor**（读作 "I++"）是一个自制的、完整的编程语言：拥有词法分析、语法分析、AST、树遍历解释器、编译到 Python 的转译器、C 后端、WASM 后端、**自有字节码虚拟机（NVM）**、**教科书优化编译器（OPTC，寄存器式）**、**纯自足原生 x64 AOT（Native64，自写机器码+PE32+）**、交互式 REPL、命令行工具和带语法高亮的图形化编辑器。
 
-版本：**5.17.0**。定位：**可交付的小型教学语言**——能解压即用、能编译成 exe 交付、能自举，但它不是系统语言，也不是生产脚本语言。
+版本：**5.14.0**。定位：**可交付的小型教学语言**——能解压即用、能编译成 exe 交付、能自举，但它不是系统语言，也不是生产脚本语言。
 
 **明确不竞争的维度**（写在这里，免得被拿来和 Rust / Go / Java 比时产生误会）：
 
@@ -61,7 +93,7 @@ python Impor.py run examples/quickstart/hello.impor
 <!-- claims:start -->
 **承诺兑现率：自动验证 22/22（100%），另有 2 项人工验收待测。** 每条承诺都能执行复现，明细见 [`docs/claims.md`](docs/claims.md)，源清单见 [`docs/claims.yaml`](docs/claims.yaml)。CI 会跑 `python tools/verify_claims.py --check`，任一条失败或数字漂移即红。
 
-**当前构建（由本脚本从发布包内文件计算）：版本 5.17.0 · 保留字 55 · 内建 141 · 标准库模块 49 · 错误码 30 · 全仓 `.impor` 277/277 通过（另有 21 个基线/生成文件按规则跳过）。**
+**当前构建（由本脚本从发布包内文件计算）：版本 5.14.0 · 保留字 55 · 内建 141 · 标准库模块 49 · 错误码 30 · 全仓 `.impor` 268/268 通过（另有 21 个基线/生成文件按规则跳过）。**
 <!-- claims:end -->
 
 ### 三个真项目（陌生人可独立跑通）
@@ -82,7 +114,7 @@ python Impor.py run examples/quickstart/hello.impor
 > 需要 64 位 DLL 时改用 `impor build --lib --c-source ... -o out/`，再用 `build_msvc.bat` 或 `build_gcc.bat` 编译（内置 tcc 只产 32 位）。
 > `lib.c` 是纯库源码，不含 `main`；`impor run`（64 位 Python）加载 32 位库会抛 `FFIArchError`，不再伪装成签名不匹配。
 
-## CI 证据（仓库当前为 private）
+## CI 证据
 
 本仓库目前是 **private**，因此匿名 `api.github.com` 与 shields 徽章会返回 404，外部无法直接点开验证。下面记录的是仓库主账号在 Actions 中看到的运行结果，截图已入档：
 
@@ -597,7 +629,7 @@ JS 胶水/内存契约，留到自举后）、`apps/impor_ui/README.md`、`docs/
 
 ### v5.10.0（Impor 能当服务器：socket 绑定 + 纯 Impor 的 HTTP 服务 + 管道化 WebView2，无语法糖）
 - **后端补齐唯一那道门**：新增 `bindings/socket`（C 写 Winsock，`listen/accept/recv/send/close` 压成小整数句柄）与 `impor/std/socket.impor` 包装；HTTP/1.1 协议层 100% 写在 `impor/std/httpd.impor`（约 700 行），含路由 `/users/:id`、query/body/form 解析、`/static/` 挂载、keep-alive、405/404/500、worker 池。
-- **示例与验收**：`apps/impor_httpd/` 一条命令跑起来（`python Impor.py run apps/impor_httpd/server.impor 8080`），`verify.impor` 端到端 28 项全部通过（中文不乱码、`Content-Length` 按字节、8 并发、静态文件 MIME、`../` 403）。
+- **示例与验收**：`apps/impor_httpd/` 一条命令跑起来（`python Impor.py run apps/impor_httpd/server.impor 8080`），`verify.py` 端到端 26 项全部通过（中文不乱码、`Content-Length` 按字节、8 并发、静态文件 MIME、`../` 403）。
 - **前端换成真消息通道**：WebView2 宿主新增 `--pipe`，用命名管道替掉「写文件 + 200ms 轮询」；页面 → Impor 立即送达、Impor → 页面 30ms 取件执行；旧的文件总线保留兼容。无人值守自测 7/7 通过。
 - **native64 修掉 ffi 帧错位**：调用区（shadow + 栈参数）必须紧贴 `rsp`，ffi 参数暂存与宽字符缓冲改 `rbp` 相对寻址；顺带补上 `str/cstr` 返回值转换（`GetCommandLineA` 不再只打印一个引号）。布局说明见 `docs/native64-ffi.md`。
 - **明确不支持**：无 TLS、无 `chunked`、无 HTTP 管道化、二进制响应发不出去（字符串装不下 NUL）；单进程 8 监听 / 64 连接。

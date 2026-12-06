@@ -55,12 +55,22 @@ class EditorGroupsMixin:
             if getattr(p, "group", "main") != group:
                 continue
             try:
+                # 5.17.1：用 place 叠放 + lift 代替 pack/pack_forget。
+                # pack 每次切换都要让 Tk 重排整个编辑区（2000 行文档实测 ~10ms/次），
+                # place 到同一格再抬到最上层不触发任何重排。
                 if p is pane:
-                    p.pack(fill=tk.BOTH, expand=True)
+                    p.place(x=0, y=0, relwidth=1, relheight=1)
+                    p.lift()
                 else:
-                    p.pack_forget()
+                    p.place_forget()
             except Exception:
-                pass
+                try:
+                    if p is pane:
+                        p.pack(fill=tk.BOTH, expand=True)
+                    else:
+                        p.pack_forget()
+                except Exception:
+                    pass
         if pane is not None:
             try:
                 pane.focus_text()
@@ -81,9 +91,13 @@ class EditorGroupsMixin:
             try:
                 payload = getattr(pane, "_lint_payload", None)
                 if payload:
-                    issues, error, offset = payload
-                    self._apply_lint(pane, pane.text.get("1.0", "end-1c"),
-                                    issues, error, offset)
+                    # 同一份诊断只应用一次：切回没改过的标签不再全量重新打标记
+                    sig = id(payload)
+                    if getattr(pane, "_lint_applied", None) != sig:
+                        issues, error, offset = payload
+                        self._apply_lint(pane, pane.text.get("1.0", "end-1c"),
+                                        issues, error, offset)
+                        pane._lint_applied = sig
             except Exception:
                 pass
         try:
@@ -96,18 +110,53 @@ class EditorGroupsMixin:
         self._refresh_outline()
 
     def _refresh_outline(self):
+        """大纲刷新：延后合并。
+
+        切标签时重建大纲树（几百个节点的 insert）实测 8ms，快速连切根本看不出来，
+        改成 60ms 内只跑最后一次：切得再快也只在大纲栏上多等一帧。
+        """
+        job = getattr(self, "_outline_job", None)
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+        try:
+            self._outline_job = self.root.after(60, self._refresh_outline_now)
+        except Exception:
+            self._outline_job = None
+            self._refresh_outline_now()
+
+    def _refresh_outline_now(self):
+        self._outline_job = None
         try:
             tree = self.outline_tree
-            tree.delete(*tree.get_children())
             pane = self.current_pane()
             if not pane:
+                tree.delete(*tree.get_children())
+                self._outline_sig = None
                 return
-            for i, line in enumerate(pane.text.get("1.0", "end-1c").split("\n"), 1):
-                m = re.match(r"^(\s*)(func|def|class|var|const|let)\s+([A-Za-z_][A-Za-z0-9_]*|[一-龥]+)", line)
-                if m:
-                    depth = len(m.group(1)) // 4
-                    tree.insert("", tk.END, iid=str(i),
-                                text="  " * depth + m.group(2) + "  " + m.group(3))
+            body = pane.text.get("1.0", "end-1c")
+            key = (len(body), hash(body))
+            sig = (id(pane), key)
+            if getattr(self, "_outline_sig", None) == sig:
+                return
+            cache = getattr(pane, "_outline_cache", None)
+            if cache is not None and cache[0] == key:
+                rows = cache[1]
+            else:
+                rows = []
+                for i, line in enumerate(body.split("\n"), 1):
+                    m = re.match(
+                        r"^(\s*)(func|def|class|var|const|let)\s+([A-Za-z_][A-Za-z0-9_]*|[一-龥]+)", line)
+                    if m:
+                        rows.append((i, len(m.group(1)) // 4, m.group(2), m.group(3)))
+                pane._outline_cache = (key, rows)
+            tree.delete(*tree.get_children())
+            for line_no, depth, kind, name in rows:
+                tree.insert("", tk.END, iid=str(line_no),
+                            text="  " * depth + kind + "  " + name)
+            self._outline_sig = sig
         except Exception:
             pass
 

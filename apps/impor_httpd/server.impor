@@ -5,7 +5,7 @@
 # 然后浏览器打开 http://127.0.0.1:8080/
 #
 # 这个例子刻意把「路由参数、query、form、JSON、静态文件、错误处理」都摆出来，
-# 每一条都能被 verify.impor 自动验回来。
+# 每一条都能被 verify.py 自动验回来。
 
 import std.httpd as web
 import std.json as json

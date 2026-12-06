@@ -100,21 +100,12 @@ def link_exe_imp(str_sym, str_val, dll_list, dll_funcs,
     // 2) rdata 布局
     var rdata_rva = PE_TEXT_RVA + text_mem
 
-    // 2.1 字符串字面量：16 字节头(size/tag) + 串字节 + null，符号指向头+16
+    // 2.1 字符串字面量（2 字节对齐）
     var si = 0
     while si < len(str_sym) {
-        rd_align(16)
-        var hdr_off = len(g_rd)
-        var raw = str_val[si]
-        var data_bytes = len(raw) + 1
-        var need = align_up(data_bytes, 16) + 16
-        le_put(g_rd, need, 8)
-        le_put(g_rd, 2, 8)
-        var user_off = hdr_off + 16
-        for b in raw { g_rd.append(b) }
-        g_rd.append(0)
-        while (len(g_rd) - hdr_off) % 16 != 0 { g_rd.append(0) }
-        set g_sym_rva[str_sym[si]] = rdata_rva + user_off
+        rd_align(2)
+        var off = rd_add_list(str_val[si])
+        set g_sym_rva[str_sym[si]] = rdata_rva + off
         set si = si + 1
     }
 
@@ -249,7 +240,7 @@ def link_exe_imp(str_sym, str_val, dll_list, dll_funcs,
     }
 
     // 4) 入口 RVA
-    var entry_rva = PE_TEXT_RVA + lab_get(entry)
+    var entry_rva = PE_TEXT_RVA + g_labels[entry]
 
     // 5) 组装并返回完整 PE
     return build_pe_output(text_raw, text_mem, rdata_rva, rdata_raw, rdata_mem,

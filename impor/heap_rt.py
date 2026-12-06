@@ -423,10 +423,10 @@ class HeapRt:
         # 字符串为裸字节不含 GC 指针，无需标记其内部。
         a.label("__lo_path")
         a.mov_rr(RDX, R11)
-        a.xor_rr(RCX, RCX)
-        a.mov_imm32(R8, MEM_COMMIT_RESERVE)
-        a.mov_imm32(R9, PAGE_READWRITE)
-        a.call_rip("VirtualAlloc")
+        # 5.18.0：大对象块按目标平台分配（win=VirtualAlloc，linux=anon mmap）。
+        # 旧的裸 call_rip("VirtualAlloc") 会让 ELF 产物多出一条 Windows 导入，
+        # 导致 linux 目标在链接期就失败（实测：ELF 链接期未解析符号: VirtualAlloc）。
+        self._emit_mem_alloc(RDX, 3)             # PROT_READ|PROT_WRITE
         a.test_rr(RAX, RAX)
         a.jcc("je", "__ns_abort")
         a.load(R11, RBP, L3)
@@ -1296,11 +1296,17 @@ class HeapRt:
         a.store(R11, RBP, L2)
         a.jmp("__gc4_adv")
         a.label("__gc4_free")
-        # VirtualFree(block, 0, MEM_RELEASE)
-        a.mov_rr(RCX, RDI)
-        a.xor_rr(RDX, RDX)
-        a.mov_imm32(R8, MEM_RELEASE)
-        a.call_rip("VirtualFree")
+        if self.target == "linux":
+            # munmap(block, [block].size)，与 mmap 配对，不引入 VirtualFree 导入
+            from . import linux_rt
+            a.load(R12, RDI, 0)                  # len = block.size
+            linux_rt.emit_munmap(a, RDI, R12)
+        else:
+            # VirtualFree(block, 0, MEM_RELEASE)
+            a.mov_rr(RCX, RDI)
+            a.xor_rr(RDX, RDX)
+            a.mov_imm32(R8, MEM_RELEASE)
+            a.call_rip("VirtualFree")
         a.label("__gc4_adv")
         a.load(R11, RBP, L1)
         a.alu_ri("add", R11, 1)

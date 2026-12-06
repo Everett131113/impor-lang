@@ -1,0 +1,18 @@
+// S4 第一刀：std.os 的四个系统调用直通。
+// 这段程序不依赖 libc：os_open/os_read/os_close 都是直接 syscall，
+// alloc 是匿名 mmap。读的是系统里必存在的 /etc/hostname。
+raw {
+    var fd = os_open("/etc/hostname", 0, 0)
+    print(fd > 0)
+
+    var buf = alloc(1024)
+    var n = os_read(fd, buf, 1023)
+    print(n > 0)
+
+    os_close(fd)
+
+    // 打不开的路径必须返回负数，而不是崩溃或悄悄成功
+    var bad = os_open("/definitely/not/here", 0, 0)
+    print(bad < 0)
+}
+exit(0)

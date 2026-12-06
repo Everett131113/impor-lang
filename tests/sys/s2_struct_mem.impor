@@ -1,0 +1,38 @@
+// S2 · A 档口径：struct 在原生档不分配对象，只落在 alloc 出来的内存里。
+// 用法 = sizeof 求步长 + offsetof 求字段偏移 + poke/peek 读写，全部在 raw 块内。
+struct Point {
+    var x = 0
+    var y = 0
+}
+const N = 3
+print(sizeof("Point"))
+print(offsetof("Point", "x"))
+print(offsetof("Point", "y"))
+raw {
+    var stride = sizeof("Point")
+    var arena = alloc(stride * N)
+    memzero(arena, stride * N)
+
+    // 连续三块 Point 写进去（struct 数组 = 步长 × 下标）
+    var i = 0
+    while i < N {
+        var base = arena + i * stride
+        poke64(base + offsetof("Point", "x"), i * 10)
+        poke64(base + offsetof("Point", "y"), i * 10 + 1)
+        i = i + 1
+    }
+
+    // 再读回来求和，验证偏移没有漂
+    var sum = 0
+    i = 0
+    while i < N {
+        var base2 = arena + i * stride
+        sum = sum + peek64(base2 + offsetof("Point", "x"))
+        sum = sum + peek64(base2 + offsetof("Point", "y"))
+        i = i + 1
+    }
+    print(sum)
+
+    // 越界写入不做检查（A 档已知代价）：读回下一块的首字段证明内存是连续的
+    print(peek64(arena + stride + offsetof("Point", "x")))
+}

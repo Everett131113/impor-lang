@@ -24,6 +24,10 @@ _IMPOR_TYPES = (
     "Vec2", "Color", "UserExceptionType", "FunctionDef",
 )
 
+# 存活采样缓存：gc 全堆扫描太贵，1.5s 内复用同一份结果
+_LIVE_TTL = 1.5
+_LIVE_CACHE = {"t": 0.0, "data": {}}
+
 
 class MemoryManager:
     """Impor 自动内存管理器（阈值触发 + 缓存清理 + 统计）。"""
@@ -82,14 +86,23 @@ class MemoryManager:
 
     # ---------- 统计 ----------
     @staticmethod
-    def live_objects():
-        """按类型名统计当前存活的 Impor 级对象（采样，成本较高）。"""
+    def live_objects(force=False):
+        """按类型名统计当前存活的 Impor 级对象。
+
+        gc.get_objects() 会遍历全堆（几十万个对象，单次 40ms 级），
+        而状态栏每 2.2s 就要刷新一次，所以结果缓存 1.5s 复用。
+        """
+        now = time.time()
+        if not force and now - _LIVE_CACHE["t"] < _LIVE_TTL:
+            return dict(_LIVE_CACHE["data"])
         out = {}
         for obj in gc.get_objects():
             tn = type(obj).__name__
             if tn in _IMPOR_TYPES:
                 out[tn] = out.get(tn, 0) + 1
-        return out
+        _LIVE_CACHE["t"] = now
+        _LIVE_CACHE["data"] = out
+        return dict(out)
 
     def live_count(self):
         n = 0
@@ -98,11 +111,12 @@ class MemoryManager:
         return n
 
     def stats(self):
+        kinds = self.live_objects()      # 一次扫描，存活数直接由分类结果求和
         return {
             "alloc": self.alloc_count,
             "peak": self.peak_alloc,
-            "live": self.live_count(),
-            "live_by_type": self.live_objects(),
+            "live": sum(kinds.values()),
+            "live_by_type": kinds,
             "live_scope": "Impor 实例/类/闭包/模块/函数定义",
             "collections": self.collections,
             "freed": self.last_freed,
@@ -147,16 +161,13 @@ def default_manager():
     return _default
 
 
-def process_memory_report():
-    """进程内存概况（无解释器上下文时使用）。"""
-    mgr = default_manager()
-    st = mgr.stats()
-    rss = "-"
+def process_rss():
+    """只取进程工作集（RSS），不碰 GC、不扫堆——状态栏每 2 秒用一次的开销上限。"""
     try:
         import ctypes
         from ctypes import wintypes
 
-        class PMC(ctypes.Structure):
+        class _PMC(ctypes.Structure):
             _fields_ = [("cb", wintypes.DWORD),
                         ("PageFaultCount", wintypes.DWORD),
                         ("PeakWorkingSetSize", ctypes.c_size_t),
@@ -168,18 +179,26 @@ def process_memory_report():
                         ("PagefileUsage", ctypes.c_size_t),
                         ("PeakPagefileUsage", ctypes.c_size_t)]
 
-        pmc = PMC()
-        pmc.cb = ctypes.sizeof(PMC)
+        pmc = _PMC()
+        pmc.cb = ctypes.sizeof(_PMC)
         k32 = ctypes.windll.kernel32
         k32.GetCurrentProcess.restype = wintypes.HANDLE
         fn = getattr(k32, "K32GetProcessMemoryInfo", None)
         if fn is None:
             fn = ctypes.windll.psapi.GetProcessMemoryInfo
-        fn.argtypes = [wintypes.HANDLE, ctypes.POINTER(PMC), wintypes.DWORD]
+        fn.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PMC), wintypes.DWORD]
         fn.restype = wintypes.BOOL
         if fn(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
-            rss = "%.1f MB" % (pmc.WorkingSetSize / 1048576.0)
+            return "%.1f MB" % (pmc.WorkingSetSize / 1048576.0)
     except Exception:
         pass
+    return "-"
+
+
+def process_memory_report():
+    """进程内存概况（无解释器上下文时使用）。"""
+    mgr = default_manager()
+    st = mgr.stats()
+    rss = process_rss()
     return ("进程内存: RSS %s | Python gc 代: %s | %s"
             % (rss, gc.get_count(), mgr.report()))

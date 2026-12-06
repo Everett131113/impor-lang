@@ -33,6 +33,21 @@ from .lexer import tokenize
 from .parser import Parser
 from .memory import MemoryManager
 
+# 5.18.0（S2）：裸内存内建，只有原生档（impor native build）能执行。
+_RAW_BUILTINS = frozenset({
+    "alloc", "peek8", "peek16", "peek32", "peek64",
+    "poke8", "poke16", "poke32", "poke64", "memzero", "memcpy", "elem",
+    "os_read", "os_write", "os_open", "os_close",
+    "os_stat", "os_stat_size", "os_stat_mode", "os_lseek", "os_mmap_file",
+    "os_mmap_shared", "os_munmap", "os_argc", "os_argv", "os_strlen",
+    "os_map_at", "os_mprotect", "os_jump",
+    "outb", "inb", "cpu_cs", "cpu_cr3", "tlb_flush",
+    "ctx_switch",
+    "lidt", "cpu_cr2", "isr_addr", "sti",
+    "lgdt", "ltr", "enter_user"})
+# 只在原生档有意义的编译期常量（解释器没有布局表，给了会与产物不一致）
+_STATIC_ONLY_BUILTINS = frozenset({"sizeof", "offsetof"})
+
 
 # ---------------- 控制流异常 ----------------
 class BreakExc(Exception):
@@ -57,7 +72,7 @@ class ReturnExc(Exception):
 class Closure:
     __slots__ = ("params", "body", "outer_env", "bound_self", "bound_cls",
                  "is_method", "is_async", "interp", "name", "tail_expr", "head_len",
-                 "is_generator")
+                 "is_generator", "fastfn", "fastint64")
 
     # 4.2：解释器本身不是重入的（cur_env / call_stack 是实例属性），
     # 所以 thread_spawn 会给每个线程准备一份执行副本放进这个线程局部槽；
@@ -77,6 +92,9 @@ class Closure:
         # v6.2 性能：函数每次调用都要判断隐式返回并切 body 列表，改为创建时算好
         self.tail_expr = bool(body and isinstance(body[-1], (Call, ExprStmt)))
         self.head_len = len(body) - 1 if self.tail_expr else len(body)
+        # 5.17.6 性能：纯算术小函数的宿主编译结果，None=没试过，False=试过不适用
+        self.fastfn = None
+        self.fastint64 = None
 
     def __call__(self, *args):
         """让 Closure 可直接调用（编译产物从模块取函数后调用）。"""
@@ -405,6 +423,11 @@ _EXPR_NODES = frozenset((Num, Str, Bool, Var, AttrGet, BinOp, UnaryOp,
                          NewInstance, SuperCall, BindingPattern, Call))
 
 
+def _IDENTITY(v):
+    """快速循环里「不做 int64 闸门」时的占位：恒等，零分支。"""
+    return v
+
+
 def typename(v):
     if isinstance(v, ImporInstance):
         return v.cls.name
@@ -459,11 +482,38 @@ I64_MSG = "整数溢出：超出 64 位有符号整数范围"
 
 
 # ---------------- 解释器 ----------------
+_VM_WARMED = [False]
+
+
+def _warm_fastvm():
+    """第一个解释器出现时后台把 C 虚拟机装载好。
+
+    ctypes 打开 DLL 约 7 ms，首次还需要一次编译；放到后台线程里做，
+    第一次跑热循环时就不用付这笔钱（失败静默，后续自然走 Python 路径）。
+    """
+    if _VM_WARMED[0]:
+        return
+    _VM_WARMED[0] = True
+
+    def _go():
+        try:
+            from . import fastvm
+            fastvm.available()
+        except Exception:
+            pass
+
+    try:
+        threading.Thread(target=_go, daemon=True).start()
+    except Exception:
+        pass
+
+
 class Interpreter:
     def __init__(self, log_cb=None, clear_cb=None, snapshot_cb=None,
                  sandbox_mode=False, gui_root=None, debug_mode=False,
                  debug_pause_callback=None, argv=None, filename=None,
                  fast_mode=False, int64_mode=False, max_depth=None):
+        _warm_fastvm()
         self.fast_mode = bool(fast_mode)
         self._fast_disabled = False
         # v4.1：后端对齐模式。False = Python 任意精度（默认，与 4.0.0 一致）；
@@ -819,6 +869,23 @@ class Interpreter:
             self._fps_t0 = now
             self._fps_count = 0
 
+    def _tick_frames(self, n):
+        """5.17.6：快速计划按批上报帧数，计数器累加值与逐帧调用完全一致。
+
+        每圈调用一次宿主方法，200k 圈光调用开销就是 70ms 级；批量进来只多两次加法。
+        """
+        self._frame_count += n
+        self._fps_count += n
+        self._tick_sample += n
+        if self._tick_sample & 1023:
+            return
+        now = time.time()
+        dt = now - self._fps_t0
+        if dt >= 0.5:
+            self._fps = self._fps_count / dt
+            self._fps_t0 = now
+            self._fps_count = 0
+
     # ---------- 内建 ----------
     def _memory_cleanup(self):
         """自动回收回调：清掉失效的模块缓存与残留加载栈（不触碰运行中的帧）。"""
@@ -933,7 +1000,13 @@ class Interpreter:
                 mc = cur.methods[name]
                 be = Env(outer=mc.outer_env)
                 be.set_local("self", inst)
-                clo = Closure(mc.params, mc.body, be)
+                # 5.17.2：self 可以写也可以不写。绑定后的闭包必须把 self 从形参表里摘掉，
+                # 否则 visit_Call 的参数个数检查会把 c.m(1,2) 判成"需要 3 个参数"，
+                # 而且 _call_closure 的 zip 会把 1 绑给 self、2 绑给 a，b 直接没值。
+                params = list(mc.params or [])
+                if params and params[0] in ("self", "this", "cls"):
+                    params = params[1:]
+                clo = Closure(params, mc.body, be)
                 clo.bound_self = inst
                 clo.bound_cls = cur
                 clo.is_method = True
@@ -991,11 +1064,28 @@ class Interpreter:
             raise ImporException("AttributeError", f"父类无属性 {attr}", n.lineno, col=n.col)
 
         if isinstance(obj, ImporClass):
-            self._check_access(obj, attr, n.lineno, n.col)
-            if attr in obj.methods:
-                return obj.methods[attr]
-            if attr in obj.class_fields:
-                return obj.class_fields[attr]
+            # 5.17.1：类属性/类方法沿继承链向上找（原先只看当前类，
+            # 于是子类读父类的类字段会报"类无属性"，与实例读取行为不一致）
+            cls = obj
+            guard = 0
+            while isinstance(cls, ImporClass) and guard < 64:
+                guard += 1
+                self._check_access(cls, attr, n.lineno, n.col)
+                if attr in cls.methods:
+                    return cls.methods[attr]
+                if attr in cls.class_fields:
+                    return cls.class_fields[attr]
+                base = cls.base
+                if base is None or base == "":
+                    break
+                if isinstance(base, ImporClass):
+                    cls = base
+                    continue
+                try:
+                    nxt = self.cur_env.get(base)
+                except ImporException:
+                    nxt = None
+                cls = nxt if isinstance(nxt, ImporClass) else None
             raise ImporException("AttributeError", f"类无属性 {attr}", n.lineno, col=n.col)
 
         # v4.2：字典方法统一返回数组（与 C 后端一致，避免 dict_keys 之类内部类型外泄）
@@ -1021,7 +1111,19 @@ class Interpreter:
         try:
             return getattr(obj, attr)
         except AttributeError:
-            raise ImporException("AttributeError", f"对象无属性 {attr}", n.lineno, col=n.col)
+            # 5.17.1：报错必须说清"在哪个类型的值上找哪个名字"，
+            # 只说"对象无属性"等于什么都没说。提示按对象类型给，别乱开药方。
+            if isinstance(obj, dict):
+                tip = f"字典取键用 [\"{attr}\"]，不是 .{attr}"
+            elif isinstance(obj, ImporException) or "msg" in getattr(
+                    getattr(obj, "cls", None), "instance_fields", {}):
+                tip = "异常的消息用 .msg，不是 .message"
+            else:
+                tip = "检查拼写与大小写；类字段要先在类里声明"
+            raise ImporException(
+                "AttributeError",
+                f"{typename(obj)} 这个值没有属性 {attr}（{tip}）",
+                n.lineno, col=n.col)
 
     def visit_AttrSet(self, n):
         obj = self.visit(n.obj_expr)
@@ -1307,6 +1409,10 @@ class Interpreter:
         tp = type(node)
         if tp is Num:
             return repr(node.val)
+        if tp is Str:
+            # 5.17.6：字符串字面量也能进快速计划（此前 `txt = txt + "x"` 这类
+            # 累积循环一律退回树遍历）。repr 对纯 ASCII 就是带引号的原文。
+            return repr(node.val)
         if tp is Var:
             return "store[%r]" % node.name
         if tp is Bool:
@@ -1330,53 +1436,640 @@ class Interpreter:
             self._fast_names(node.left, out)
             self._fast_names(node.right, out)
 
-    def _fast_while(self, n):
-        """v6.1：while + 纯赋值体的专用执行计划，只在本层变量上生效。"""
-        plan = getattr(n, "_fast_plan", False)
-        if plan is not False:
-            return plan
-        cond = self._fast_expr_src(n.cond)
-        if cond is None:
-            n._fast_plan = None
+    def _emit_i64(self, node, varmap, lines, temps, guard, ind="        ", strict=True,
+                  safe_pred=None):
+        """把表达式展开成「临时变量 + 内联越界判断」的 Python 源码，返回最终表达式文本。
+
+        int64 模式下每个 + - * 结果都落一个临时变量、就地比一次上下界，越界原地抛
+        E1012；不越界时只付两次整数比较。strict=False 时省掉 `type(x) is int`——
+        只在调用点已确认整段循环的变量全是 int（且不含字符串字面量）时才这么生成。
+        safe_pred 给出「这个子表达式必然不越界」的判据（来自循环条件自带的范围），
+        命中时连那两次比较也不生成。varmap 把 Impor 名字映射到宿主局部名。
+        """
+        tp = type(node)
+        if tp is BinOp:
+            l = self._emit_i64(node.left, varmap, lines, temps, guard, ind, strict, safe_pred)
+            r = self._emit_i64(node.right, varmap, lines, temps, guard, ind, strict, safe_pred)
+            op = self._FAST_BIN.get(node.op)
+            if op is None:
+                return None
+            if op in ("+", "-", "*") and guard:
+                t = "_t%d" % temps[0]
+                temps[0] += 1
+                lines.append("%s%s = %s %s %s" % (ind, t, l, op, r))
+                if not (safe_pred is not None and safe_pred(node)):
+                    cond = ("type(%s) is int and (%s > %d or %s < %d)" if strict
+                            else "%s > %d or %s < %d")
+                    lines.append("%sif %s: raise ImporException('OverflowError', I64_MSG, %d, col=%d)"
+                                 % ((ind, cond % ((t, t, I64_MAX, t, I64_MIN) if strict
+                                                  else (t, I64_MAX, t, I64_MIN)),
+                                     getattr(node, "lineno", 0), getattr(node, "col", 0))))
+                return t
+            return "(%s %s %s)" % (l, op, r)
+        if tp is Var:
+            return varmap.get(node.name, "store[%r]" % node.name)
+        return self._fast_expr_src(node)
+
+    def _fast_pure_arith(self, node):
+        """只含 `+ - *` 与比较的表达式才允许编译：`/` `%` 的除零与取值语义
+        由 visit_BinOp 专门处理，编译会绕过它。"""
+        tp = type(node)
+        if tp is BinOp:
+            if node.op not in ("+", "-", "*", "<", "<=", ">", ">=", "==", "!="):
+                return False
+            return self._fast_pure_arith(node.left) and self._fast_pure_arith(node.right)
+        if tp in (Num, Str, Bool):
+            return True
+        if tp is Var:
+            return True
+        return False
+
+    def _fast_has_str(self, node):
+        """表达式里是否含字符串字面量（含它时不能生成省掉 type 判断的快版）。"""
+        tp = type(node)
+        if tp is Str:
+            return True
+        if tp is BinOp:
+            return self._fast_has_str(node.left) or self._fast_has_str(node.right)
+        if tp is Call:
+            return any(self._fast_has_str(a) for a in node.args)
+        return False
+
+    def _fast_def(self, f):
+        """5.17.6：把「纯算术单 return」小函数编译成普通 Python 函数。
+
+        `def add(a, b) { return a + b }` 在树遍历里每次调用要付 Env + Frame +
+        调用栈 + ReturnExc，实测 14 µs 左右。编译成宿主函数后只剩一次调用；
+        越界仍然原地抛 E1012（行号取加法节点本身），语义不变。
+        不适用时把 False 记在闭包上，避免反复试探。
+        """
+        fn = f.fastfn
+        if fn is not None:
+            return fn or None
+        f.fastfn = False
+        f.fastint64 = bool(self.int64_mode)
+        if f.is_method or f.is_async or f.is_generator:
             return None
-        names = set()
-        self._fast_names(n.cond, names)
+        params = f.params
+        if not params or len(params) > 6 or not all(isinstance(p, str) for p in params):
+            return None
+        body = f.body
+        if len(body) != 1 or type(body[0]) is not Return or body[0].expr is None:
+            return None
+        expr = body[0].expr
+        if self._fast_expr_src(expr) is None:
+            return None
+        # 只收 `+ - *` 与比较：`/` `%` 会抛除零、且除法语义依赖 visit_BinOp 的
+        # 专门处理，编译成宿主表达式就等于绕开它，宁可让这类函数走树遍历。
+        if not self._fast_pure_arith(expr):
+            return None
+        used = set()
+        self._fast_names(expr, used)
+        if not used.issubset(set(params)):
+            return None
+        varmap = {p: "_a%d" % i for i, p in enumerate(params)}
         lines = []
-        for st in n.body:
-            if type(st) is not Assign or st.scope not in (None, "", "local"):
-                n._fast_plan = None
-                return None
-            e = self._fast_expr_src(st.expr)
-            if e is None:
-                n._fast_plan = None
-                return None
-            self._fast_names(st.expr, names)
-            lines.append("        store[%r] = %s" % (st.name, e))
-        if not lines:
-            n._fast_plan = None
+        e = self._emit_i64(expr, varmap, lines, [0], bool(self.int64_mode), "    ")
+        if e is None:
             return None
-        src = "def _run(store, tick):\n    while %s:\n        tick()\n%s\n" % (cond, "\n".join(lines))
+        src = ("def _f(%s):\n%s    return %s\n"
+               % (", ".join("_a%d" % i for i in range(len(params))),
+                  "".join(x + "\n" for x in lines), e))
         ns = {}
         try:
-            exec(src, {}, ns)
+            exec(src, {"ImporException": ImporException, "I64_MSG": I64_MSG}, ns)
         except Exception:
-            n._fast_plan = None
             return None
-        n._fast_plan = ns["_run"]
+        f.fastfn = ns["_f"]
+        return f.fastfn
+
+    _RANGE_EXP = 30          # range 形式下认定 |循环变量| < 2^30
+
+    def _range_bits(self, node, var):
+        """估计 |表达式| 的二进制位数上界；None 表示推不出来（不是纯循环变量+字面量）。"""
+        tp = type(node)
+        if tp is Num:
+            v = node.val
+            if type(v) is not int:
+                return None
+            return abs(v).bit_length()
+        if tp is Var:
+            return self._RANGE_EXP if node.name == var else None
+        if tp is BinOp:
+            a = self._range_bits(node.left, var)
+            b = self._range_bits(node.right, var)
+            if a is None or b is None:
+                return None
+            if node.op in ("+", "-"):
+                return max(a, b) + 1
+            if node.op == "*":
+                return a + b
+            return None
+        return None
+
+    def _range_safe(self, node, var, budget=62):
+        """在 |var| < 2^30 的前提下，这个子表达式是否必然落在 int64 内。
+
+        成立时它的越界检查可以整段删掉——这就是「用循环条件自带的范围消掉多余闸门」。
+        """
+        bits = self._range_bits(node, var)
+        return bits is not None and bits <= budget
+
+    def _counting(self, n, names):
+        """识别 `while i < N { …; i = i + 1 }` 这种计数循环。
+
+        满足就返回 {"var", "bound", "bound_name", "bound_val", "desc"}，循环可以整段
+        交给宿主 range（CPython 的 for-over-range 比 while+比较+自增便宜一半）。
+        循环变量退出后的值必须与 while 一致，写回时才不会偏一。
+        """
+        cond = n.cond
+        if type(cond) is not BinOp or cond.op not in ("<", ">"):
+            return None
+        if type(cond.left) is not Var:
+            return None
+        var = cond.left.name
+        right = cond.right
+        if type(right) is Num:
+            if type(right.val) is not int:
+                return None
+            bound, bound_name, bound_val = repr(right.val), None, right.val
+        elif type(right) is Var and right.name != var:
+            bound, bound_name, bound_val = None, right.name, None
+        else:
+            return None
+        last = n.body[-1]
+        if type(last) is not Assign or last.name != var:
+            return None
+        if any(type(st) is Assign and st.name == var for st in n.body[:-1]):
+            return None
+        ex = last.expr
+        if type(ex) is not BinOp or ex.op not in ("+", "-"):
+            return None
+        step = None
+        if type(ex.left) is Var and ex.left.name == var and type(ex.right) is Num:
+            v = ex.right.val
+            if type(v) is int:
+                step = v if ex.op == "+" else -v
+        elif type(ex.right) is Var and ex.right.name == var and type(ex.left) is Num:
+            v = ex.left.val
+            if type(v) is int:
+                step = v if ex.op == "+" else -v
+        if step == 1 and cond.op == "<":
+            desc = False
+        elif step == -1 and cond.op == ">":
+            desc = True
+        else:
+            return None
+        return {"var": var, "bound": bound, "bound_name": bound_name,
+                "bound_val": bound_val, "desc": desc}
+
+    def _fast_while(self, n):
+        """v6.1：while + 纯赋值/纯小函数调用体的专用执行计划。
+
+        5.17.6 的放宽，让「计数器式循环」真正吃到这条路径：
+          1. 赋值范围接受 `update`（此前 `i = i + 1` 是 update，整段直接放弃，
+             于是最常见的那种循环一次都没进过快速计划）；
+          2. 字符串字面量可以参与表达式；
+          3. 体里允许 `x = f(a, b)`，前提是 f 能进 _fast_def（调用不再走 Env/Frame）；
+          4. 循环变量先搬进宿主局部变量，整段跑完再写回 dict；
+          5. int64 越界判断内联（越界原地抛 E1012），tick 每 512 圈批量上报一次；
+          6. 认得出计数循环时改写成 `for … in range()`，并按循环条件自带的范围
+             把「由循环变量算出、必然不越界」的那些检查整段删掉。
+
+        返回 (while 版, while 纯 int 版, range 版, range 精简版, 被调用函数名, 调用签名,
+        计数形状)；不适用返回 None。
+        """
+        cache = getattr(n, "_fast_plans", None)
+        if cache is None:
+            cache = {}
+            n._fast_plans = cache
+        key = 1 if self.int64_mode else 0
+        if key in cache:
+            return cache[key]
+
+        def give_up():
+            cache[key] = None
+            return None
+
+        cond = self._fast_expr_src(n.cond)
+        if cond is None or not n.body:
+            return give_up()
+        # 条件里带算术（`i * 2 < n`）就没法在 while 头部内联越界判断，直接放弃快速计划，
+        # 交给树遍历保证 E1012 语义。
+        if any(t in cond for t in (" + ", " - ", " * ")):
+            return give_up()
+
+        names = set()
+        self._fast_names(n.cond, names)
+        callees = []
+        steps = []
+        for st in n.body:
+            if type(st) is not Assign or st.scope not in (None, "", "local", "update"):
+                return give_up()
+            names.add(st.name)
+            ex = st.expr
+            if type(ex) is Call and type(ex.callee) is Var:
+                for a in ex.args:
+                    if self._fast_expr_src(a) is None:
+                        return give_up()
+                    self._fast_names(a, names)
+                cn = ex.callee.name
+                if cn not in callees:
+                    callees.append(cn)
+                steps.append((1, st.name, ex))
+            else:
+                if self._fast_expr_src(ex) is None:
+                    return give_up()
+                self._fast_names(ex, names)
+                steps.append((0, st.name, ex))
+
+        var_list = sorted(names)
+        loc = {v: "_v%d" % i for i, v in enumerate(var_list)}
+        guard = bool(self.int64_mode)
+        ci = {cn: i for i, cn in enumerate(callees)}
+        sigs = [(ci[node.callee.name], len(node.args))
+                for kind, _t, node in steps if kind == 1]
+        has_str = self._fast_has_str(n.cond) or any(
+            self._fast_has_str(st.expr) for st in n.body)
+        cnt = self._counting(n, names)
+
+        pro = "".join("    %s = store[%r]\n" % (loc[v], v) for v in var_list)
+        epi = "".join("    store[%r] = %s\n" % (v, loc[v]) for v in var_list)
+
+        def emit_steps(out, body_steps, strict, safe_pred):
+            for kind, target, node in body_steps:
+                if kind == 0:
+                    e = self._emit_i64(node, loc, out, [0], guard, "            ", strict, safe_pred)
+                    if e is None:
+                        return False
+                    out.append("            %s = %s" % (loc[target], e))
+                else:
+                    argv = []
+                    for a in node.args:
+                        e = self._emit_i64(a, loc, out, [0], guard, "            ", strict, safe_pred)
+                        if e is None:
+                            return False
+                        argv.append(e)
+                    out.append("            %s = cals[%d](%s)"
+                               % (loc[target], ci[node.callee.name], ", ".join(argv)))
+            return True
+
+        # 局部变量在 finally 里写回：正常退出与「中途抛 E1012」都回到 store，
+        # 与逐语句执行时 store 已更新过的状态一致（try 在 CPython 里不花钱，
+        # 只有真出异常时才走 finally）。
+        epi_fin = "".join("        store[%r] = %s\n" % (v, loc[v]) for v in var_list)
+
+        def build_while(fname, strict):
+            out = []
+            if not emit_steps(out, steps, strict, None):
+                return None
+            cond_src = cond
+            for v in var_list:
+                cond_src = cond_src.replace("store[%r]" % v, loc[v])
+            return ("def %s(store, tick, cals):\n"
+                    "%s    try:\n        _c = 0\n        while %s:\n%s\n"
+                    "            _c += 1\n            if _c == 512:\n"
+                    "                _c = 0\n                tick(512)\n"
+                    "    finally:\n%s" % (fname, pro, cond_src, "\n".join(out), epi_fin))
+
+        def build_range(fname, strict, elide):
+            vk = loc[cnt["var"]]
+            bsrc = cnt["bound"] if cnt["bound"] is not None else loc[cnt["bound_name"]]
+            step_arg = ", -1" if cnt["desc"] else ""
+            safe_pred = ((lambda node: self._range_safe(node, cnt["var"])) if elide else None)
+            out = []
+            if not emit_steps(out, steps[:-1], strict, safe_pred):
+                return None
+            # range 不含上界那一圈；退出后循环变量要等于 while 里「第一个越过界的值」
+            save = ("        %s = %s if %s %s %s else %s\n"
+                    % (vk, bsrc, "_st", ">" if cnt["desc"] else "<", bsrc, "_st"))
+            body = "\n".join(out)
+            return ("def %s(store, tick, cals):\n"
+                    "%s    try:\n        _st = %s\n        _c = 0\n"
+                    "        for %s in range(%s, %s%s):\n%s\n"
+                    "            _c += 1\n            if _c == 512:\n"
+                    "                _c = 0\n                tick(512)\n"
+                    "%s    finally:\n%s"
+                    % (fname, pro, vk, vk, vk, bsrc, step_arg, body, save, epi_fin))
+
+        src = build_while("_run", True)
+        if src is None:
+            return give_up()
+        ns = {}
+        try:
+            exec(src, {"ImporException": ImporException, "I64_MSG": I64_MSG}, ns)
+        except Exception:
+            return give_up()
+        fn = ns["_run"]
+        # 不含字符串字面量时再编「省掉 type 判断」的快版；调用点确认循环变量全是 int 才用
+        fn_i = None
+        if guard and not has_str:
+            s2 = build_while("_run_i", False)
+            if s2 is not None:
+                try:
+                    exec(s2, {"ImporException": ImporException, "I64_MSG": I64_MSG}, ns)
+                    fn_i = ns["_run_i"]
+                except Exception:
+                    fn_i = None
+        fn_r = fn_rn = None
+        # range 形态与 int64 模式无关：默认（任意精度）模式下没有越界检查，
+        # 换成 range 一样只是省控制流，所以两种模式都编一份。
+        if cnt is not None:
+            s3 = build_range("_run_r", True, False)
+            if s3 is not None:
+                try:
+                    exec(s3, {"ImporException": ImporException, "I64_MSG": I64_MSG}, ns)
+                    fn_r = ns["_run_r"]
+                except Exception:
+                    fn_r = None
+            # 精简版只有 int64 模式才有意义（它省的是越界检查）
+            if fn_r is not None and guard and not has_str:
+                s4 = build_range("_run_rn", False, True)
+                if s4 is not None:
+                    try:
+                        exec(s4, {"ImporException": ImporException, "I64_MSG": I64_MSG}, ns)
+                        fn_rn = ns["_run_rn"]
+                    except Exception:
+                        fn_rn = None
+        cache[key] = (fn, fn_i, fn_r, fn_rn, callees, sigs, cnt)
         n._fast_names = names
         n._fast_assigned = [st.name for st in n.body]
-        return n._fast_plan
+        return cache[key]
+
+    def _range_ok(self, store, cnt):
+        """range 精简版的安全前提：起点与界都在 ±2^30 内（这样推导出的中间量必然不越界）。"""
+        lim = 1 << self._RANGE_EXP
+        start = store.get(cnt["var"])
+        b = cnt["bound_val"] if cnt["bound"] is not None else store.get(cnt["bound_name"])
+        return (type(start) is int and type(b) is int
+                and -lim < start < lim and -lim < b < lim)
+
+    def _range_types_ok(self, store, cnt):
+        """range 形态的最低要求：只要求起点和界是 int（body 里可以有字符串等非 int 变量）。"""
+        start = store.get(cnt["var"])
+        b = cnt["bound_val"] if cnt["bound"] is not None else store.get(cnt["bound_name"])
+        return type(start) is int and type(b) is int
+
+    def _i64_guard(self, n):
+        """int64 模式下的越界闸门；关掉时退化成恒等函数（零额外成本）。"""
+        if not self.int64_mode:
+            return _IDENTITY
+        lo, hi = I64_MIN, I64_MAX
+        lineno, col = getattr(n, "lineno", 0), getattr(n, "col", 0)
+
+        def chk(v):
+            if type(v) is int and (v < lo or v > hi):
+                raise ImporException("OverflowError", I64_MSG, lineno, col=col)
+            return v
+
+        return chk
+
+    def _fast_callees(self, store, callees, sigs):
+        """把快速计划里要调的函数换成宿主函数；有一个不合格就让整段回落树遍历。"""
+        if not callees:
+            return (), True
+        for cn, nargs in sigs:
+            f = store.get(callees[cn])
+            if type(f) is not Closure or f.is_method or len(f.params) != nargs:
+                return None, False
+        out = []
+        safe = True
+        for cn in callees:
+            f = store.get(cn)
+            ff = f.fastfn
+            if ff is None:
+                ff = self._fast_def(f)
+            if not ff or f.fastint64 != self.int64_mode:
+                return None, False
+            if any(isinstance(c, str) for c in ff.__code__.co_consts):
+                safe = False
+            out.append(ff)
+        return tuple(out), safe
+
+    _VM_FAIL = object()
+
+    def _vm_arith_expr(self, e, names):
+        """纯算术表达式判定：只有 字面量整数 / 变量 / + - *（以及可内联的小函数调用）。"""
+        tp = type(e)
+        if tp is Num:
+            return type(e.val) is int and -I64_MAX <= e.val <= I64_MAX
+        if tp is Var:
+            names.add(e.name)
+            return True
+        if tp is BinOp and e.op in ("+", "-", "*"):
+            return (self._vm_arith_expr(e.left, names)
+                    and self._vm_arith_expr(e.right, names))
+        if tp is Call and type(e.callee) is Var:
+            # 被调函数本身不是算术变量，不能进寄存器布局；参数才要
+            for a in e.args:
+                if not self._vm_arith_expr(a, names):
+                    return False
+            return True
+        return False
+
+    def _vm_callee(self, f, nargs):
+        """能被内联进虚拟机的被调函数：纯算术单 return（判定与 _fast_def 一致）。"""
+        if not isinstance(f, Closure):
+            return None
+        if f.is_method or f.is_async or f.is_generator:
+            return None
+        params = f.params
+        if not params or len(params) > 6 or len(params) != nargs:
+            return None
+        if not all(isinstance(p, str) for p in params):
+            return None
+        body = f.body
+        if len(body) != 1 or type(body[0]) is not Return or body[0].expr is None:
+            return None
+        expr = body[0].expr
+        if not self._fast_pure_arith(expr):
+            return None
+        used = set()
+        self._fast_names(expr, used)
+        if not used.issubset(set(params)):
+            return None
+        return {"expr": expr, "params": list(params),
+                "name": getattr(f, "name", None) or "<匿名函数>"}
+
+    def _vm_shape(self, n):
+        """判断这个 while 能不能整段交给 C 虚拟机：计数循环 + 纯算术体。"""
+        cond = n.cond
+        if type(cond) is not BinOp or cond.op not in ("<", ">"):
+            return None
+        if type(cond.left) is not Var or not n.body:
+            return None
+        names = set()
+        names.add(cond.left.name)
+        right = cond.right
+        if type(right) is Var:
+            names.add(right.name)
+        elif type(right) is Num:
+            if type(right.val) is not int or abs(right.val) > I64_MAX:
+                return None
+        else:
+            return None
+        for st in n.body:
+            if type(st) is not Assign or st.scope not in (None, "", "local", "update"):
+                return None
+            names.add(st.name)
+            if not self._vm_arith_expr(st.expr, names):
+                return None
+        return names
+
+    def _vm_try(self, n):
+        """把一个纯算术计数循环整段交给 C 跑；吃不掉返回 False，交回 Python 计划。
+
+        一次 DLL 调用跑完（最多 4M 圈一批，保证长时间循环仍然可中断），
+        期间零字典查找、零 Python 语句。
+        """
+        from . import fastvm
+
+        cnt = getattr(n, "_fastvm_cnt", None)
+        if cnt is self._VM_FAIL:
+            return False
+        if cnt is None:
+            names = self._vm_shape(n)
+            if names is None:
+                n._fastvm_cnt = self._VM_FAIL
+                return False
+            shape = self._counting(n, names)
+            if shape is None:
+                n._fastvm_cnt = self._VM_FAIL
+                return False
+            cnt = (shape, sorted(names))
+            n._fastvm_cnt = cnt
+        shape, names = cnt
+
+        store = self.cur_env.store
+        for v in names:
+            if v not in store or type(store[v]) is not int:
+                return False
+        for v in [st.name for st in n.body]:
+            if self.cur_env.is_const(v):
+                return False
+        stop = shape["bound_val"] if shape["bound"] is not None else store.get(shape["bound_name"])
+        if type(stop) is not int:
+            return False
+
+        # 循环体里的纯算术小函数：就地内联（失败就不再往下试，缓存住结果）
+        cals = {}
+        key = []
+        for st in n.body:
+            ex = st.expr
+            if type(ex) is Call and type(ex.callee) is Var:
+                cn = ex.callee.name
+                f = store.get(cn)
+                if f is None:
+                    try:
+                        f = self.cur_env.get(cn)
+                    except Exception:
+                        f = None
+                info = self._vm_callee(f, len(ex.args))
+                if info is None:
+                    return False
+                cals[cn] = info
+                key.append((cn, id(f)))
+        key = tuple(key)
+
+        prog = fastvm.compile_loop(n, shape, names, cals, key)
+        if prog is None:
+            return False
+        if fastvm.available() is None:
+            return False
+
+        regs = [store[prog.names[i]] if i in prog.names else 0 for i in range(prog.nregs)]
+        step = prog.step
+        i = store[shape["var"]]
+        chunk = 1 << 22
+        total = 0
+        while True:
+            if step > 0:
+                if i >= stop:
+                    break
+                lim = i + chunk
+                if lim > stop:
+                    lim = stop
+            else:
+                if i <= stop:
+                    break
+                lim = i - chunk
+                if lim < stop:
+                    lim = stop
+            regs, iters, err = prog.run(regs, i, lim)
+            total += iters
+            i = regs[prog.lv]
+            if err is not None:
+                if not self.int64_mode:
+                    # 默认（任意精度）模式：C 虚拟机只会算 int64，一溢出就说明这一段
+                    # 需要大整数。循环体全是纯赋值＋纯函数，没有副作用，所以整段作废、
+                    # store 一个字都不改，直接交回 Python 计划重跑——输出与逐语句完全一致。
+                    n._fastvm_cnt = self._VM_FAIL
+                    return False
+                for idx, v in prog.names.items():
+                    store[v] = regs[idx]
+                self._tick_frames(total)
+                bad, frame = prog.nodes[err]
+                exc = ImporException("OverflowError", I64_MSG,
+                                     getattr(bad, "lineno", n.lineno),
+                                     col=getattr(bad, "col", n.col))
+                if frame is not None:
+                    # 出错在内联进来的小函数里：补一帧，与 _fast_def 的异常路径一致
+                    fname, fline, argregs, params = frame
+                    le = Env(outer=self.cur_env)
+                    for p, r in zip(params, argregs):
+                        le.store[p] = regs[r]
+                    exc.stack = [Frame(fname, le, fline, False)]
+                    exc._stack_kind = "collected"
+                raise exc
+        for idx, v in prog.names.items():
+            store[v] = regs[idx]
+        if total:
+            self._tick_frames(total)
+        return True
 
     def visit_While(self, n):
         # 4.1：稳定模式必须禁用「快速循环计划」，否则一整段 while 在一个 Python 帧里
         # 跑完几十万条 Impor 语句，计量器完全看不到（有闸门但闸门失效）。
-        plan = self._fast_while(n) if (not self.debug_mode and self.stab is None) else None
+        plan_ok = not self.debug_mode and self.stab is None
+        # 第二轮：纯算术计数循环整段下沉到 C（DLL 不可用时静默跳过）。
+        # 两种整数模式都走：default 模式下一旦溢出就整段作废重跑（见 _vm_try）。
+        if plan_ok:
+            try:
+                if self._vm_try(n):
+                    return
+            except ImporException:
+                raise
+            except Exception:
+                pass
+        plan = self._fast_while(n) if plan_ok else None
         if plan is not None:
+            fn, fn_i, fn_r, fn_rn, callees, sigs, cnt = plan
             store = self.cur_env.store
+            cals = None
             if all(name in store for name in n._fast_names) and \
                     not any(self.cur_env.is_const(x) for x in n._fast_assigned):
+                cals, safe = self._fast_callees(store, callees, sigs)
+                if cals is not None:
+                    # 变量全是 int 时用「省掉 type 判断」的快版；有一个不是 int
+                    # （字符串拼接、浮点等）就退回带类型闸门的版本。
+                    allint = True
+                    for name in n._fast_names:
+                        if type(store[name]) is not int:
+                            allint = False
+                            break
+                    if allint and fn_i is not None:
+                        fn = fn_i
+                    # 认得出计数循环时优先走 range 形态：控制流便宜一半。
+                    # 变量全是 int 且范围够小 → 连部分检查一起省；否则只要起点和界是
+                    # int 就能用 range，剩下的表达式仍走带类型闸门的版本。
+                    if cnt is not None:
+                        if fn_rn is not None and allint and safe and self._range_ok(store, cnt):
+                            fn = fn_rn
+                        elif fn_r is not None and self._range_types_ok(store, cnt):
+                            fn = fn_r
+            if cals is not None:
                 try:
-                    plan(store, self._tick_frame)
+                    fn(store, self._tick_frames, cals)
                 except ImporException:
                     raise
                 except Exception as e:
@@ -1499,6 +2192,21 @@ class Interpreter:
                 self._cur_self, self._cur_cls = old_self, old_cls
 
     def visit_Call(self, n):
+        # 5.18.0（S2）：裸内存内建只在原生档存在。解释器没有真实地址空间，
+        # 不能"假装成功"，否则同一份源码在两个档位上语义悄悄不同。
+        _callee_name = getattr(n.callee, "name", None)
+        if _callee_name in _STATIC_ONLY_BUILTINS:
+            raise ImporException(
+                "BackendError",
+                f"{_callee_name}() 目前只在原生档可用（impor native build）；"
+                f"解释器还没有 struct 布局表，无法给出与产物一致的数值",
+                n.lineno, col=n.col)
+        if _callee_name in _RAW_BUILTINS:
+            raise ImporException(
+                "BackendError",
+                f"{_callee_name}() 是裸内存操作，只能在原生档使用"
+                f"（impor native build）；解释器没有真实地址空间",
+                n.lineno, col=n.col)
         f = self.visit(n.callee)
         args = [self.visit(a) for a in n.args]
 
@@ -1514,6 +2222,23 @@ class Interpreter:
                 return task
             if getattr(f, "is_generator", False):
                 return self._run_generator(f, args, n)
+            # 5.17.6：纯算术单 return 的小函数走宿主编译版，省掉 Env/Frame/ReturnExc
+            ff = f.fastfn
+            if ff is None:
+                ff = self._fast_def(f)
+            if ff and f.fastint64 == self.int64_mode:
+                try:
+                    return ff(*args)
+                except ImporException as e:
+                    # 快速函数没有推 Frame，出错时补一帧，保证调用栈和树遍历一致
+                    if e.stack is None and getattr(e, "_stack_kind", None) != "snapshot":
+                        le = Env(outer=f.outer_env)
+                        for p, a in zip(f.params, args):
+                            le.store[p] = a
+                        e.stack = [Frame(f.name or "<匿名函数>", le,
+                                         getattr(n, "lineno", 0), False)]
+                        e._stack_kind = "collected"
+                    raise
             return self._call_closure(f, args, n)
 
         if callable(f):
@@ -2013,7 +2738,31 @@ class Interpreter:
             for s in body:
                 self._exec_stmt(s)
 
+    def _dispatch_catch(self, handlers, n, exc):
+        """把异常分派给第一个类型相符的 catch，返回是否已处理。
+
+        handlers 非空时按书写顺序匹配（et is None 即 `catch e {}` 通配，兜底）；
+        都不相符返回 False，让异常继续向上抛——这是多 catch 能"漏过去"的前提。
+        handlers 为空时退回 5.17.2 的单 catch 老路径（err_type / err_var / catch_body），
+        保证旧 AST 与其它后端构造的节点行为不变。
+        """
+        if not handlers:
+            if n.err_type is None or n.err_type == exc.name:
+                self.cur_env.set_local(n.err_var, exc)
+                for s in n.catch_body:
+                    self._exec_stmt(s)
+                return True
+            return False
+        for et, ev, body in handlers:
+            if et is None or et == exc.name:
+                self.cur_env.set_local(ev, exc)
+                for s in body:
+                    self._exec_stmt(s)
+                return True
+        return False
+
     def visit_TryCatch(self, n):
+        handlers = getattr(n, "handlers", None) or []
         try:
             try:
                 for s in n.body:
@@ -2021,19 +2770,11 @@ class Interpreter:
             except (BreakExc, ContinueExc, ExitScriptExc, ReturnExc):
                 raise
             except ImporException as e:
-                if n.err_type is None or n.err_type == e.name:
-                    self.cur_env.set_local(n.err_var, e)
-                    for s in n.catch_body:
-                        self._exec_stmt(s)
-                else:
-                    raise e
+                if not self._dispatch_catch(handlers, n, e):
+                    raise
             except Exception as e:
                 wrapped = wrap_py_error(e, n.lineno, n.col, self.filename)
-                if n.err_type is None or n.err_type == wrapped.name:
-                    self.cur_env.set_local(n.err_var, wrapped)
-                    for s in n.catch_body:
-                        self._exec_stmt(s)
-                else:
+                if not self._dispatch_catch(handlers, n, wrapped):
                     raise wrapped
         finally:
             if n.finally_body:
@@ -2200,7 +2941,43 @@ def strip_header(src, strict=False, warn=False):
     return stripped
 
 
+def _iter_ast_nodes(obj):
+    """广度遍历 AST：只用于一次性规范化，遇到列表/元组/带 __dict__ 的节点就下沉。"""
+    if isinstance(obj, (list, tuple)):
+        for x in obj:
+            for n in _iter_ast_nodes(x):
+                yield n
+    elif hasattr(obj, "__dict__"):
+        yield obj
+        for v in list(vars(obj).values()):
+            for n in _iter_ast_nodes(v):
+                yield n
+
+
+def _normalize_method_self(root):
+    """5.17.2：把「显式写 self」规范化掉——所有后端都按「self 不是实参」编译。
+
+    此前解释器/ctrans 都把 self 当成第 0 个形参：`c.add(1, 2)` 在解释器里报
+    "需要 3 个参数"，在 C 后端里悄悄变成 self=1、a=2、b 空（结果 2，rc=0）。
+    在这里一次性摘掉，后端只看到用户真正写的参数；`self` 仍由调用时绑定进环境。
+    """
+    for node in _iter_ast_nodes(root):
+        if node.__class__.__name__ != "ClassDef":
+            continue
+        for st in list(getattr(node, "body", []) or []):
+            if st.__class__.__name__ != "Def":
+                continue
+            ps = list(getattr(st, "params", []) or [])
+            if ps and ps[0] in ("self", "this", "cls"):
+                st.params = ps[1:]
+                pt = list(getattr(st, "param_types", []) or [])
+                if pt:
+                    st.param_types = pt[1:]
+
+
 def parse_source(body, filename=None):
     """把代码体解析成 AST；filename 用于语法错误定位。"""
     tokens = tokenize(body)
-    return Parser(tokens, filename).program()
+    ast = Parser(tokens, filename).program()
+    _normalize_method_self(ast)
+    return ast

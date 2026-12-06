@@ -1,0 +1,10 @@
+sched: two kernel tasks, separate stacks
+stack1 = 0x50FFC8
+stack2 = 0x51FFC8
+1: tick 0
+2: tick 0
+1: tick 1
+2: tick 1
+1: tick 2
+2: tick 2
+both tasks finished: ok

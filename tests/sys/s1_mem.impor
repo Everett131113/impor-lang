@@ -1,0 +1,29 @@
+// S2：裸内存操作必须写在 raw { } 块里；块外一律编译期拒绝。
+// 布局口径：第 i 个字段偏移 8*i，sizeof = 8*字段数。
+struct Point {
+    var x = 0
+    var y = 0
+    var z = 0
+}
+print(sizeof("u8"))
+print(sizeof("u16"))
+print(sizeof("u32"))
+print(sizeof("u64"))
+print(sizeof("Point"))
+print(offsetof("Point", "x"))
+print(offsetof("Point", "y"))
+print(offsetof("Point", "z"))
+raw {
+    var p = alloc(32)
+    memzero(p, 32)
+    poke8(p, 200)
+    poke16(p + 8, 40000)
+    poke32(p + 16, 3000000000)
+    poke64(p + 24, 1234567890123)
+    print(peek8(p))
+    print(peek16(p + 8))
+    print(peek32(p + 16))
+    print(peek64(p + 24))
+    memcpy(p + 24, p, 8)
+    print(peek64(p + 24))
+}

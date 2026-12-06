@@ -1,0 +1,4 @@
+Impor kernel up
+serial works -> out ran at CPL0
+CS  = 0x000008
+CR3 = 0x060000

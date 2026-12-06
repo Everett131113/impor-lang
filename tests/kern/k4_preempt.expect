@@ -1,0 +1,3 @@
+preempt: idt + pic + pit(100Hz) ready, two streams on separate stacks
+preempt: 20 ticks without any yield
+preempt ok

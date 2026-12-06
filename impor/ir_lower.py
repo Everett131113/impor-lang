@@ -48,6 +48,23 @@ _COMPOUND_OPS = {
 }
 
 
+# 5.18.0（S2）：只能在 raw 块内调用的内建。sizeof/offsetof 是编译期常量，不算。
+RAW_BUILTINS = frozenset({
+    "alloc", "peek8", "peek16", "peek32", "peek64",
+    "poke8", "poke16", "poke32", "poke64", "memzero", "memcpy",
+    # 产出一个地址，等价于裸内存操作，同样必须关在 raw 里
+    "elem",
+    # 5.19.0（S4）：系统调用直通。参数里有裸地址（buf），同样必须关在 raw 里
+    "os_read", "os_write", "os_open", "os_close",
+    "os_stat", "os_stat_size", "os_stat_mode", "os_lseek", "os_mmap_file",
+    "os_mmap_shared", "os_munmap", "os_argc", "os_argv", "os_strlen",
+    "os_map_at", "os_mprotect", "os_jump",
+    "outb", "inb", "cpu_cs", "cpu_cr3", "tlb_flush",
+    "ctx_switch",
+    "lidt", "cpu_cr2", "isr_addr", "sti",
+    "lgdt", "ltr", "enter_user"})
+
+
 class Lowerer:
     def __init__(self, filename=None, cls=None):
         self.filename = filename
@@ -56,6 +73,8 @@ class Lowerer:
         self._tmp = 0
         self._label = 0
         self._loop_stack = []     # [(continue_label, break_label)]
+        # 5.18.0（S2）：raw 块嵌套深度。0 表示不在裸内存边界内。
+        self.raw_depth = 0
 
     # ---------- 基础 ----------
     def emit(self, op, *args, **kw):
@@ -220,6 +239,14 @@ class Lowerer:
 
     def _call(self, n, want_value=True):
         callee = n.callee
+        # 5.18.0（S2）：裸内存内建的边界检查。
+        # 把它们关进 raw 块，是为了让"这段代码在直接改内存"成为可审计的事实，
+        # 而不是散落在业务逻辑里的一行 alloc()。
+        if isinstance(callee, A.Var) and callee.name in RAW_BUILTINS \
+                and self.raw_depth == 0:
+            raise UnsupportedNode(
+                "裸内存操作", n.lineno, n.col, self.filename,
+                f"裸内存操作必须写在 raw {{ }} 块里：{callee.name}() 在块外不可用")
         if isinstance(callee, A.AttrGet):
             args = tuple(self.expr(a) for a in n.args)
             dst = self.temp()
@@ -326,7 +353,14 @@ class Lowerer:
             # 这里显式降成空操作（而不是假装不支持）。
             return
         if t is A.Block:
-            self._stmts(n.stmts)
+            if getattr(n, "is_raw", False):
+                self.raw_depth += 1
+                try:
+                    self._stmts(n.stmts)
+                finally:
+                    self.raw_depth -= 1
+            else:
+                self._stmts(n.stmts)
             return
         if t is A.Def:
             raise UnsupportedNode("嵌套 def", n.lineno, n.col, self.filename,
@@ -472,13 +506,26 @@ def lower_function(node, filename=None, cls=None):
 
 
 def lower_class(node, filename=None):
-    """类定义 → IRClass：方法进 methods，`set self.x = ...` 进字段初始化。"""
+    """类定义 → IRClass：方法进 methods，`set self.x = ...` 进字段初始化。
+
+    5.18.0（系统语言 S1）：struct 声明体里的 `var 字段 = 默认值` 不再被拒；
+    按声明顺序记进 `struct_fields`，成为唯一的布局来源（偏移 8*i，对齐 8）。
+    默认值暂不参与布局，只为将来实现原生 `new` 保留。
+    """
     cls = node.cls_name
     methods = []
     field_body = []
+    struct_fields = []
+    is_struct = bool(getattr(node, "is_struct", False))
     for s in node.body:
         if isinstance(s, A.Def):
             methods.append(lower_function(s, filename, cls=cls))
+        elif isinstance(s, A.Assign) and is_struct:
+            if s.name in struct_fields:
+                raise UnsupportedNode("struct", getattr(s, "lineno", 0),
+                                      getattr(s, "col", 0), filename,
+                                      f"struct {cls} 字段 {s.name!r} 重复声明")
+            struct_fields.append(s.name)
         elif isinstance(s, A.AttrSet) and isinstance(s.obj_expr, A.Var) \
                 and s.obj_expr.name == "self":
             lw = Lowerer(filename, cls=cls)
@@ -489,7 +536,8 @@ def lower_class(node, filename=None):
             raise UnsupportedNode(type(s).__name__, getattr(s, "lineno", 0),
                                   getattr(s, "col", 0), filename,
                                   "类体只支持方法定义与 `set self.字段 = 值`")
-    return IRClass(cls, node.base_name or None, methods, field_body, node.lineno)
+    return IRClass(cls, node.base_name or None, methods, field_body, node.lineno,
+                   is_struct=is_struct, struct_fields=struct_fields)
 
 
 _IMPORT_NODES = ("ImportNode", "FromImportNode")

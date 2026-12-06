@@ -33,6 +33,25 @@ class TestVersionSource(unittest.TestCase):
             self.assertIn('open(os.path.join(ROOT, "VERSION")', rel)
             self.assertNotIn('VER = "3.', rel)
 
+    def test_no_derived_drift(self):
+        """14 个派生点必须与 VERSION 一致，且禁止出现假版本回退。"""
+        import subprocess
+        import sys
+        tool = os.path.join(ROOT, "tools", "version_sync.py")
+        p = subprocess.run([sys.executable, "-X", "utf8", tool, "--check"],
+                           capture_output=True, text=True, encoding="utf-8",
+                           cwd=ROOT, timeout=180)
+        self.assertEqual(p.returncode, 0,
+                         "版本口径漂移：\n%s\n%s" % (p.stdout[-3000:], p.stderr[-1500:]))
+
+    def test_no_fake_fallback_version(self):
+        """启动器与 version.py 不得硬编码看似真实的版本号。"""
+        for rel, bad in ((("Impor.py"), 'return "4.3.2"'),
+                         (os.path.join("impor", "version.py"), '_BASE = "4.5.0"')):
+            with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
+                src = f.read()
+            self.assertNotIn(bad, src, "%s 里还有假版本回退 %s" % (rel, bad))
+
 
 if __name__ == "__main__":
     unittest.main()

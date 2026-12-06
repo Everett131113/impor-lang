@@ -202,6 +202,23 @@ class TestTypeInference(unittest.TestCase):
         envs, _ = infer_types(build_module("var x = 42"))
         self.assertEqual(envs["__main__"]["x"], T_INT)
 
+    def test_peek_returns_int(self):
+        # peek64 必须推断成 int。它一旦是 unknown，`if a == b` 两侧都未知，
+        # 原生档要调 __rt_eq_dyn 做运行时分派，裸机档直接链接失败（E1099）。
+        src = ("def f(){\n var a = 0\n raw { a = peek64(0x1000) }\n"
+               " return a }\n")
+        envs, ret = infer_types(build_module(src))
+        self.assertEqual(envs["f"]["a"], T_INT)
+        self.assertEqual(ret["f"], T_INT)
+
+    def test_port_and_os_builtins_return_int(self):
+        src = ("def f(){\n var a = 0\n var b = 0\n"
+               " raw { a = inb(0x60)\n b = os_strlen(0x1000) }\n"
+               " return a + b }\n")
+        envs, _ = infer_types(build_module(src))
+        self.assertEqual(envs["f"]["a"], T_INT)
+        self.assertEqual(envs["f"]["b"], T_INT)
+
 
 # ============================================================
 # 4 & 5. 端到端真实运行 + 与解释器对拍

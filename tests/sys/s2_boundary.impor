@@ -1,0 +1,2 @@
+var p = alloc(16)
+print(peek8(p))

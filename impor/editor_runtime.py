@@ -8,6 +8,7 @@ import time
 import math
 import random
 import shutil
+import socket as socket_module
 import subprocess
 import threading
 import queue
@@ -21,6 +22,100 @@ from .editor_widgets import round_rect, FlatButton, TabStrip, ActivityBar, Minim
 from .observability import note_swallowed
 from .stability import stable_from_env, editor_limits, kill_tree
 from .pathsafe import rel_quiet
+
+# ---------------- 常驻执行器（5.17.3） ----------------
+# 旧路径每点一次「运行」都新起进程：解释器启动 ~120ms + import impor.cli ~800ms，
+# 走原生后端还要再等产物编译/启动（本机杀软扫新 exe，实测 1.5~5.5s）。
+# 改成交给常驻执行器后，脚本在已经热了的进程里跑，实测同一个文件 36~40ms。
+_RUNNER_PORT_FILE = os.path.join(os.environ.get("TEMP") or ".", "impor-runner.port")
+_RUNNER_END = "\x00IMPOR-RUN-END "
+_RUNNER_CMD_RE = re.compile(r'^"[^"]*"\s+-m\s+impor\s+run\s+(?:"([^"]+)"|(\S+))\s*$')
+
+
+def runner_port():
+    try:
+        with open(_RUNNER_PORT_FILE, "r", encoding="utf-8") as fh:
+            return int(fh.read().strip())
+    except Exception:
+        return None
+
+
+def runner_connect(timeout=0.35):
+    port = runner_port()
+    if not port:
+        return None
+    try:
+        return socket_module.create_connection(("127.0.0.1", port), timeout=timeout)
+    except Exception:
+        return None
+
+
+def runner_spawn():
+    """没有常驻就拉一个起来（脱离本进程，编辑器退出后仍然热着）。"""
+    script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                          "launcher", "impor_runner.py")
+    if not os.path.isfile(script):
+        return None
+    exe = sys.executable
+    pyw = os.path.join(os.path.dirname(exe), "pythonw.exe")
+    if os.path.isfile(pyw):
+        exe = pyw
+    flags = 0
+    if os.name == "nt":
+        flags = (getattr(subprocess, "DETACHED_PROCESS", 0)
+                 | getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    try:
+        subprocess.Popen([exe, "-S", script, "--serve"],
+                         cwd=os.path.dirname(os.path.dirname(script)),
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         stdin=subprocess.DEVNULL, creationflags=flags)
+    except Exception as exc:
+        note_swallowed("editor.runner.spawn", exc)
+        return None
+    deadline = time.time() + 6.0
+    while time.time() < deadline:
+        sock = runner_connect(0.3)
+        if sock is not None:
+            return sock
+        time.sleep(0.12)
+    return None
+
+
+def _sock_readable(sock, wait=0.0):
+    """socket 上现在还有没有待读数据（用来决定「这一批是不是该立刻推给 UI」）。"""
+    try:
+        import select
+        r, _w, _x = select.select([sock], [], [], wait)
+        return bool(r)
+    except Exception:
+        return False
+
+
+def runner_kill():
+    """让执行器退出（脚本跑飞了只能这样收场：Python 没法从外部杀掉一个正在跑的线程）。"""
+    sock = runner_connect(0.3)
+    if sock is None:
+        return False, "no runner"
+    pid = None
+    try:
+        sock.settimeout(1.5)
+        sock.sendall(b'{"cmd":"ping"}\n')
+        data = sock.recv(4096).decode("utf-8", "replace")
+        pid = (json.loads(data.strip()) or {}).get("pid")
+    except Exception:
+        pid = None
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+    if not pid:
+        return False, "no pid"
+    try:
+        ok, detail = kill_tree(pid)
+        return ok, detail
+    except Exception as exc:
+        return False, str(exc)
 
 
 class RuntimeMixin:
@@ -76,6 +171,17 @@ class RuntimeMixin:
 
     def _term_interrupt(self, e=None):
         try:
+            if getattr(self, "_runner_sock", None) is not None:
+                self._runner_abort = True
+                try:
+                    self._runner_sock.close()
+                except Exception:
+                    pass
+                self._runner_sock = None
+                ok, detail = runner_kill()
+                self.append_out("^C 已终止当前脚本（执行器已停，下次运行会自动拉起）"
+                                + (("：" + detail[:80]) if detail and not ok else ""), "warn")
+                return "break"
             if self._term_proc is not None and self._term_proc.poll() is None:
                 # 4.7.3：kill() 只杀 shell，gcc/exe 会变孤儿继续吃 CPU；
                 # 改为杀整棵进程树。
@@ -168,15 +274,38 @@ class RuntimeMixin:
             return raw, kind
 
         def worker():
+            path = None
+            m = _RUNNER_CMD_RE.match(cmd or "")
+            if m and not os.environ.get("IMPOR_NO_RUNNER"):
+                path = m.group(1) or m.group(2)
+            if path and os.path.isfile(path) and self._runner_stream(path, cwd, ansi_payload):
+                return
             try:
                 p = subprocess.Popen(cmd, shell=True, cwd=cwd, env=env,
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      text=True, encoding="utf-8", errors="replace")
                 self._term_proc = p
-                for line in p.stdout:
-                    raw, kind = ansi_payload(line)
-                    self._queue.put(("outtag", (raw, kind)))
-                    self._queue.put(("problem", raw))
+                # 5.17.3：整块读取 + 批推送。旧版每行往队列里塞两条消息，
+                # 500 行输出 = 1000 次队列操作 + 1000 次 append_out，UI 线程被拖住。
+                pending = ""
+                while True:
+                    chunk = p.stdout.read(65536)
+                    if not chunk:
+                        break
+                    pending += chunk
+                    if "\n" not in pending:
+                        continue
+                    parts = pending.split("\n")
+                    pending = parts.pop()
+                    batch = []
+                    for line in parts:
+                        raw, kind = ansi_payload(line)
+                        batch.append((raw, kind))
+                    if batch:
+                        self._queue.put(("outbatch", batch))
+                if pending:
+                    raw, kind = ansi_payload(pending)
+                    self._queue.put(("outbatch", [(raw, kind)]))
                 rc = p.wait()
                 self._queue.put(("out", "\n退出码 %d\n" % rc))
             except Exception as exc:
@@ -186,6 +315,95 @@ class RuntimeMixin:
                 self._queue.put(("done", None))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _runner_stream(self, path, cwd, ansi_payload):
+        """把脚本交给常驻执行器跑；接管成功返回 True（输出仍走同一个队列）。
+
+        失败（没执行器、执行器忙、连接断开）一律返回 False，由调用方回落到
+        原来的「起子进程」路径——这条兜底路径永远在，不会因为执行器出问题就运行不了。
+        """
+        sock = runner_connect()
+        if sock is None:
+            sock = runner_spawn()
+            if sock is None:
+                self._queue.put(("out", "（常驻执行器未就绪，改走新进程启动）\n"))
+                return False
+        self._runner_sock = sock
+        native = str(os.environ.get("IMPOR_RUN_NATIVE", "")).strip().lower() in ("1", "true", "yes", "on")
+        payload = {"cmd": "run", "path": os.path.abspath(path), "cwd": cwd or "", "native": native}
+        try:
+            sock.settimeout(None)
+            sock.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+        except Exception:
+            self._runner_sock = None
+            try:
+                sock.close()
+            except Exception:
+                pass
+            return False
+
+        pending = ""
+        rc = None
+        sent = 0
+        batch = []
+        busy = False
+        try:
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                pending += chunk.decode("utf-8", "replace")
+                if _RUNNER_END in pending:
+                    head, tail = pending.split(_RUNNER_END, 1)
+                    pending = head
+                    try:
+                        rc = int((tail.strip().splitlines() or ["0"])[0] or 0)
+                    except Exception:
+                        rc = 0
+                parts = pending.split("\n")
+                pending = parts.pop()
+                for line in parts:
+                    raw, kind = ansi_payload(line)
+                    batch.append((raw, kind))
+                if batch and (len(batch) >= 50 or not _sock_readable(sock)):
+                    # 攒够 50 行，或者这一批已经是「当前能拿到的全部」就立刻推给 UI。
+                    # 只按条数攒会让「慢慢打印」的脚本（游戏日志、进度）迟迟不出字。
+                    self._queue.put(("outbatch", batch))
+                    sent += len(batch)
+                    batch = []
+                if rc is not None:
+                    break
+            if pending:
+                raw, kind = ansi_payload(pending)
+                batch.append((raw, kind))
+            if batch:
+                self._queue.put(("outbatch", batch))
+                sent += len(batch)
+            if rc is None:
+                self._queue.put(("out", "\n执行器连接中断（脚本可能仍在跑，已按停止处理）\n"))
+                try:
+                    runner_kill()
+                except Exception:
+                    pass
+            elif rc == 7:
+                busy = True
+                self._queue.put(("out", "（上一个脚本还没结束，本次改走新进程）\n"))
+                return False
+            else:
+                self._queue.put(("out", "\n退出码 %d\n" % rc))
+        except Exception as exc:
+            if not getattr(self, "_runner_abort", False):
+                self._queue.put(("out", "执行器读取失败：%s\n" % exc))
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
+            self._runner_sock = None
+            self._runner_abort = False
+            if not busy:
+                self._queue.put(("done", None))
+        return True
 
     def open_pkg_manager(self):
         win = tk.Toplevel(self.root, bg=THEME["panel"])
@@ -524,6 +742,18 @@ class RuntimeMixin:
                     self.append_out(payload)
                 elif kind == "outtag":
                     self.append_out(payload[0], payload[1])
+                elif kind == "outbatch":
+                    # 一批行合并成一次写入：相邻同色段直接拼成一段文本
+                    segs = []
+                    for raw, kd in payload:
+                        if segs and segs[-1][1] == kd:
+                            segs[-1][0].append(raw)
+                        else:
+                            segs.append([ [raw], kd ])
+                    for lines, kd in segs:
+                        self.append_out("\n".join(lines) + "\n", kd)
+                    for raw, _kd in payload:
+                        self._consume_problem(raw)
                 elif kind == "problem":
                     self._consume_problem(payload)
                 elif kind == "test":
@@ -544,12 +774,22 @@ class RuntimeMixin:
                         pane.redraw_lineno()
                 elif kind == "done":
                     self._set_running(False)
-                    self._render_memory()
+                    # 5.17.3：内存统计（读进程内存 + 刷状态栏）实测要 200~300ms，
+                    # 留在这一轮里做，输出面板要等它做完才上屏，用户看到「跑完了但没字」。
+                    # 挪到下一轮事件循环，先让输出刷出来。
+                    self.root.after(1, self._render_memory)
                     self.append_out("✓ 运行结束", "ok")
                     self.toast("运行结束", "ok")
         except queue.Empty:
             pass
-        self.root.after(80, self._poll_queue)
+        # 5.17.3：空闲时 80ms 一次就够；正在跑脚本时缩到 20ms，
+        # 否则「运行」的体感延迟被这一层轮询吃掉（实测占 60~80ms）。
+        running = False
+        try:
+            running = str(self.btn_run.label).startswith("\u25cf")
+        except Exception:
+            running = False
+        self.root.after(20 if running else 80, self._poll_queue)
 
     def _test_suite_parent(self, name):
         suites = getattr(self, "_test_suites", None)

@@ -1,0 +1,7 @@
+real: kernel self w^x ok, .text 0x
+real: entry=0x
+real: PT_LOAD 0x00400000 filesz=0x00005000 memsz=0x00005000 flags=00000005
+real: cr0=0x80010011 (bit16 wp=1), w^x now holds for cpl0 too
+hi from impor
+real: program exited, status=00000000 bytes=0000000E syscalls=
+real: an impor native build product ran at cpl3: ok

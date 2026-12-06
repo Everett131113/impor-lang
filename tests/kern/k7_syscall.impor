@@ -1,0 +1,329 @@
+// S6 · 第五刀：中断里的浮点（XMM）状态。
+// 两条流各自做浮点累加，另有一个"镜子"量跟着加同样的步长，两者之差必须恒为 1.0。
+// 中断处理自己也做浮点——这才是必须存 XMM 的真正理由。
+def kputc(c) {
+    raw {
+        var busy = 1
+        while busy == 1 {
+            if inb(0x3FD) % 64 >= 32 {
+                busy = 0
+            }
+        }
+        outb(0x3F8, c)
+    }
+}
+
+def kputs(s) {
+    raw {
+        var n = os_strlen(s)
+        var i = 0
+        while i < n {
+            outb(0x3F8, peek8(s + i))
+            i = i + 1
+        }
+    }
+}
+
+def kdig(v, p) {
+    var d = 0
+    while v >= p {
+        v = v - p
+        d = d + 1
+    }
+    if d < 10 {
+        kputc(48 + d)
+    } else {
+        kputc(55 + d)
+    }
+    return v
+}
+
+def khex(v) {
+    v = kdig(v, 0x10000000)
+    v = kdig(v, 0x1000000)
+    v = kdig(v, 0x100000)
+    v = kdig(v, 0x10000)
+    v = kdig(v, 0x1000)
+    v = kdig(v, 0x100)
+    v = kdig(v, 0x10)
+    v = kdig(v, 1)
+}
+
+def krem(a, m) {
+    while a >= m {
+        a = a - m
+    }
+    return a
+}
+
+def kquo(a, m) {
+    var q = 0
+    while a >= m {
+        a = a - m
+        q = q + 1
+    }
+    return q
+}
+
+// S6 · 第五刀：int 0x80 系统调用门（DPL=3）。
+// ring3 能不能"请求内核干活"，是系统语言和"能跑用户代码"的分界：
+// 没有它，用户程序只是一个会自己崩溃的孤岛。
+// 这一刀验三件事：门对 CPL3 开放、参数借中断帧传进去、返回值借帧写回去。
+var IDT = 0x65000
+var IDTR = 0x66000
+var SLOT_FRAME = 0x67000
+var SLOT_VEC = 0x67008
+var CUR_SLOT = 0x67010
+var GDT = 0x68000
+var GDTR = 0x68500
+var TSS = 0x69000
+
+var USER_CODE = 0x200000
+var USER_STACK = 0x210000
+var KSTACK3 = 0x5A0000
+
+var calls = 0
+var irq_probe = 0
+
+// 帧内偏移（与 kern_rt.FRAME_* 一致）：rax=112 rdi=80 cs=136
+def kgate(vec, addr, attr) {
+    var lo = krem(addr, 65536)
+    var hi = kquo(addr, 65536)
+    var mid = krem(hi, 65536)
+    var high = kquo(hi, 65536)
+    var w0 = lo + 0x08 * 65536 + attr * 0x10000000000 + mid * 0x1000000000000
+    raw {
+        poke64(IDT + vec * 16, w0)
+        poke64(IDT + vec * 16 + 8, high)
+    }
+}
+
+def k_irq() {
+    var frame = 0
+    var vec = 0
+    raw {
+        frame = peek64(SLOT_FRAME)
+        vec = peek64(SLOT_VEC)
+    }
+    if vec == 128 {
+        // 系统调用：号和参数都在中断帧里（rax / rdi / rsi / rdx）。
+        var num = 0
+        var a0 = 0
+        var from_cs = 0
+        raw {
+            num = peek64(frame + 112)
+            a0 = peek64(frame + 80)
+            from_cs = peek64(frame + 136)
+        }
+        if krem(from_cs, 4) != 3 {
+            kputs("syscall from non-ring3, cs=0x")
+            khex(from_cs)
+            kputs("\n")
+            raw {
+                outb(0xF4, 6)
+            }
+            while 1 {
+            }
+        }
+        if num == 1 {
+            // write(串口)：等发送寄存器空再写，否则会丢字节
+            raw {
+                var busy = 1
+                while busy == 1 {
+                    if inb(0x3FD) % 64 >= 32 {
+                        busy = 0
+                    }
+                }
+                outb(0x3F8, a0)
+                poke64(frame + 112, 1)      // 返回值写回帧 → iretq 时进 rax
+            }
+            calls = calls + 1
+            return frame
+        }
+        if num == 60 {
+            raw {
+                poke64(frame + 112, 0)
+            }
+            kputs("\nsyscall: ")
+            khex(calls)
+            kputs(" calls handled at cpl3, user wrote HI! through int 0x80: ok\n")
+            if calls == 3 {
+                raw {
+                    outb(0xF4, 0)
+                }
+            } else {
+                raw {
+                    outb(0xF4, 7)
+                }
+            }
+            while 1 {
+            }
+        }
+        kputs("unknown syscall ")
+        khex(num)
+        kputs("\n")
+        raw {
+            outb(0xF4, 8)
+        }
+        while 1 {
+        }
+    }
+    kputs("unexpected vector ")
+    khex(vec)
+    kputs("\n")
+    raw {
+        outb(0xF4, 3)
+    }
+    while 1 {
+    }
+}
+
+if irq_probe == 1 {
+    k_irq()
+}
+
+raw {
+    // 0x80 的门 DPL 必须是 3（0xEE）：软件的 int 指令要求门 DPL >= CPL，
+    // 这是 int n 和硬件中断的区别——硬件中断不受这个限制。
+    kgate(8, isr_addr(8), 0x8E)
+    kgate(13, isr_addr(13), 0x8E)
+    kgate(14, isr_addr(14), 0x8E)
+    kgate(32, isr_addr(32), 0x8E)
+    kgate(128, isr_addr(128), 0xEE)
+    poke16(IDTR, 4095)
+    poke64(IDTR + 2, IDT)
+    lidt(IDTR)
+}
+
+raw {
+    poke64(GDT + 0x00, 0)
+    poke64(GDT + 0x08, 0x00AF9A000000FFFF)
+    poke64(GDT + 0x10, 0x00CF92000000FFFF)
+    poke64(GDT + 0x18, 0x00AFFA000000FFFF)
+    poke64(GDT + 0x20, 0x00CFF2000000FFFF)
+    poke64(GDT + 0x28, 0x0000890690000067)
+    poke64(GDT + 0x30, 0)
+    poke16(GDTR, 55)
+    poke64(GDTR + 2, GDT)
+}
+
+raw {
+    var i = 0
+    while i < 13 {
+        poke64(TSS + i * 8, 0)
+        i = i + 1
+    }
+    poke32(TSS + 4, KSTACK3)
+    poke16(TSS + 102, 104)
+    poke64(CUR_SLOT, 1)                 // 让中断桩的 FXSAVE 落在一块合法区上
+}
+
+raw {
+    lgdt(GDTR)
+    ltr(0x28)
+}
+
+// PIC 全屏蔽：默认 PIC 的 IRQ0 就是 vector 8，而 vector 8 在 ERR_CODE_VECTORS 里，
+// 桩不补假错误码；硬件中断又不压错误码 → 帧错位 8 字节，诊断信息全是假象。
+// 这个用例跑得比一个 18.2 Hz 节拍还快，所以历史上没撞上，但它是真实存在的竞态。
+raw {
+    outb(0x20, 0x11)
+    outb(0xA0, 0x11)
+    outb(0x21, 0x20)
+    outb(0xA1, 0x28)
+    outb(0x21, 0x04)
+    outb(0xA1, 0x02)
+    outb(0x21, 0x01)
+    outb(0xA1, 0x01)
+    outb(0x21, 0xFF)
+    outb(0xA1, 0xFF)
+}
+
+raw {
+    poke64(0x60000, peek64(0x60000) + 4)
+    poke64(0x61000, peek64(0x61000) + 4)
+    poke64(0x62008, peek64(0x62008) + 4)
+    tlb_flush()
+}
+
+raw {
+    // 用户程序：三次 write(1, 字符) + 一次 exit(60)，全靠 int 0x80。
+    //   mov rax, imm(48 C7 C0) / mov rdi, imm(48 C7 C7) / int 0x80(CD 80)
+    poke8(USER_CODE + 0, 0x48)
+    poke8(USER_CODE + 1, 0xC7)
+    poke8(USER_CODE + 2, 0xC0)
+    poke8(USER_CODE + 3, 0x01)
+    poke8(USER_CODE + 4, 0x00)
+    poke8(USER_CODE + 5, 0x00)
+    poke8(USER_CODE + 6, 0x00)
+    poke8(USER_CODE + 7, 0x48)
+    poke8(USER_CODE + 8, 0xC7)
+    poke8(USER_CODE + 9, 0xC7)
+    poke8(USER_CODE + 10, 0x48)
+    poke8(USER_CODE + 11, 0x00)
+    poke8(USER_CODE + 12, 0x00)
+    poke8(USER_CODE + 13, 0x00)
+    poke8(USER_CODE + 14, 0xCD)
+    poke8(USER_CODE + 15, 0x80)
+    poke8(USER_CODE + 16, 0x48)
+    poke8(USER_CODE + 17, 0xC7)
+    poke8(USER_CODE + 18, 0xC0)
+    poke8(USER_CODE + 19, 0x01)
+    poke8(USER_CODE + 20, 0x00)
+    poke8(USER_CODE + 21, 0x00)
+    poke8(USER_CODE + 22, 0x00)
+    poke8(USER_CODE + 23, 0x48)
+    poke8(USER_CODE + 24, 0xC7)
+    poke8(USER_CODE + 25, 0xC7)
+    poke8(USER_CODE + 26, 0x49)
+    poke8(USER_CODE + 27, 0x00)
+    poke8(USER_CODE + 28, 0x00)
+    poke8(USER_CODE + 29, 0x00)
+    poke8(USER_CODE + 30, 0xCD)
+    poke8(USER_CODE + 31, 0x80)
+    poke8(USER_CODE + 32, 0x48)
+    poke8(USER_CODE + 33, 0xC7)
+    poke8(USER_CODE + 34, 0xC0)
+    poke8(USER_CODE + 35, 0x01)
+    poke8(USER_CODE + 36, 0x00)
+    poke8(USER_CODE + 37, 0x00)
+    poke8(USER_CODE + 38, 0x00)
+    poke8(USER_CODE + 39, 0x48)
+    poke8(USER_CODE + 40, 0xC7)
+    poke8(USER_CODE + 41, 0xC7)
+    poke8(USER_CODE + 42, 0x21)
+    poke8(USER_CODE + 43, 0x00)
+    poke8(USER_CODE + 44, 0x00)
+    poke8(USER_CODE + 45, 0x00)
+    poke8(USER_CODE + 46, 0xCD)
+    poke8(USER_CODE + 47, 0x80)
+    poke8(USER_CODE + 48, 0x48)
+    poke8(USER_CODE + 49, 0xC7)
+    poke8(USER_CODE + 50, 0xC0)
+    poke8(USER_CODE + 51, 0x3C)
+    poke8(USER_CODE + 52, 0x00)
+    poke8(USER_CODE + 53, 0x00)
+    poke8(USER_CODE + 54, 0x00)
+    poke8(USER_CODE + 55, 0x48)
+    poke8(USER_CODE + 56, 0xC7)
+    poke8(USER_CODE + 57, 0xC7)
+    poke8(USER_CODE + 58, 0x00)
+    poke8(USER_CODE + 59, 0x00)
+    poke8(USER_CODE + 60, 0x00)
+    poke8(USER_CODE + 61, 0x00)
+    poke8(USER_CODE + 62, 0xCD)
+    poke8(USER_CODE + 63, 0x80)
+    poke8(USER_CODE + 64, 0xEB)
+    poke8(USER_CODE + 65, 0xFE)
+}
+
+kputs("syscall: gdt + tss + int 0x80 gate, dropping to cpl3 ...\n")
+
+raw {
+    enter_user(USER_CODE, USER_STACK)
+}
+
+kputs("this line must never print\n")
+raw {
+    outb(0xF4, 9)
+}

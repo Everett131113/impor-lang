@@ -1,0 +1,6 @@
+// 安全区不许藏未定义行为：除零必须中止，而不是静默得到 inf。
+// 解释器抛 ZeroDivisionError [E1001]，原生档必须同样停下来。
+var z = 0
+print("除零前")
+print(10 / z)
+print("不该到这里")

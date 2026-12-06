@@ -25,12 +25,11 @@ import tempfile
 import threading
 import time
 import tkinter as tk
-from . import editor_pane, editor_dialogs, editor_groups, editor_panels, editor_runtime
+from . import editor_pane, editor_groups, editor_panels, editor_runtime
 from . import editor_widgets
 from . import ai_assist, largefile
 from . import i18n
 from .editor_pane import EditorPane
-from .editor_dialogs import CommandPalette, Finder, AboutDialog, ExampleBrowser
 from .editor_groups import EditorGroupsMixin
 from .editor_panels import PanelsMixin
 from .editor_runtime import RuntimeMixin
@@ -41,17 +40,60 @@ from . import __version__
 from .icons import apply_window_icon
 from .lexer import KEYWORDS, BUILTIN_NAMES, HIGHLIGHT_KEYWORDS
 from .parser import Parser
-from .analysis import analyze, style_lint
-from .typecheck import check_source, infer_expression
-from .project import load_project, save_project
 from .lexer import tokenize
 from .interpreter import Interpreter, ImporException, strip_header
-from .diagnostics import parse_position, fix_for, explain
 from .builtins import BUILTIN_DOCS
-from .symbol_index import ProjectIndex
-from .keymap import Keymap
 from .observability import note_swallowed
 from .pathsafe import rel_quiet
+from .lazy import LazyModule, lazy_class, lazy_function
+
+# ---- 启动优化：下面这些模块打开窗口时用不到，改为首次使用时才导入 ----
+# 实测可省 60~90ms（符号索引 24ms、对话框+filedialog 约 40ms、诊断/分析各约 10ms）
+analyze = lazy_function(".analysis", "analyze")
+style_lint = lazy_function(".analysis", "style_lint")
+check_source = lazy_function(".typecheck", "check_source")
+infer_expression = lazy_function(".typecheck", "infer_expression")
+load_project = lazy_function(".project", "load_project")
+save_project = lazy_function(".project", "save_project")
+parse_position = lazy_function(".diagnostics", "parse_position")
+fix_for = lazy_function(".diagnostics", "fix_for")
+explain = lazy_function(".diagnostics", "explain")
+ProjectIndex = lazy_class(".symbol_index", "ProjectIndex")
+Keymap = lazy_class(".keymap", "Keymap")
+
+
+def _inject_editor_globals(mod):
+    """editor_dialogs 等的运行期依赖 editor 模块的全局名（EXAMPLES / THEME 帮手等）。"""
+    mod.__dict__.update({k: v for k, v in globals().items() if k != "__builtins__"})
+
+
+# editor_dialogs 整个模块也按需导入（它自己会拉起 filedialog/simpledialog），
+# 第一次用到时再把它需要的 editor 全局名注入进去。
+editor_dialogs = LazyModule(".editor_dialogs", on_load=_inject_editor_globals)
+
+
+def _dialog_factory(name):
+    def _make(*args, **kwargs):
+        return getattr(editor_dialogs, name)(*args, **kwargs)
+    _make.__name__ = name
+    _make.__qualname__ = name
+    return _make
+
+
+CommandPalette = _dialog_factory("CommandPalette")
+Finder = _dialog_factory("Finder")
+AboutDialog = _dialog_factory("AboutDialog")
+ExampleBrowser = _dialog_factory("ExampleBrowser")
+
+# 回退开关：IMPOR_EAGER_IMPORT=1 时启动即全部导入（排查惰性导入问题的对照用）
+if os.environ.get("IMPOR_EAGER_IMPORT") == "1":
+    from importlib import import_module as _import_module
+    for _m in (".analysis", ".typecheck", ".project", ".diagnostics",
+               ".symbol_index", ".keymap", ".editor_dialogs"):
+        try:
+            _import_module(_m, __package__)
+        except Exception:
+            pass
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INSTALL_ROOT = ROOT_DIR
@@ -431,7 +473,7 @@ def preferred_mono(root):
 
 
 from .editor_widgets import (
-    round_rect, FlatButton, TabStrip, ActivityBar, Minimap, MiniScrollbar,
+    round_rect, FlatButton, ButtonBar, TabStrip, ActivityBar, Minimap, MiniScrollbar,
 )
 
 
@@ -454,7 +496,8 @@ class App(EditorGroupsMixin, PanelsMixin, RuntimeMixin):
         enable_dpi_awareness()
         i18n.install_tk()
         self.root = root
-        apply_window_icon(self.root, root=True)
+        # 启动优化：设置标题栏图标要解析 .ico 并等 Explorer 回包，实测约 150ms，
+        # 挪到窗口显示之后（_reveal_shell 里排程），不占首帧关键路径。
         self.root.title(f"Impor (I++) {__version__} · Code Studio")
         ax, ay, aw, ah = work_area(root)
         w, h = min(1400, aw - 80), min(880, ah - 84)
@@ -556,6 +599,10 @@ class App(EditorGroupsMixin, PanelsMixin, RuntimeMixin):
         self._uia_bridge = None
         self.panes = []
         self.active_pane = None
+        # 外部修改检测基线：必须在 __init__ 就绪，否则启动收尾（stage 2）之前
+        # 按 Ctrl+S 会因 App 上没有 _file_mtimes 而整段保存失败。
+        self._file_mtimes = {}
+        self._external_warned = set()
         self._queue = queue.Queue()
         self._running = False
         self._stop_requested = False
@@ -575,6 +622,8 @@ class App(EditorGroupsMixin, PanelsMixin, RuntimeMixin):
         self._term_hist = []
         self._term_hist_pos = 0
         self._term_proc = None
+        self._runner_sock = None
+        self._runner_abort = False
         self._test_watch = False
         self._test_watch_job = None
         self._test_last_files = []
@@ -654,6 +703,29 @@ class App(EditorGroupsMixin, PanelsMixin, RuntimeMixin):
         except Exception:
             note_swallowed("reveal shell")
         root._impor_revealed = True
+        # 图标/深色标题栏这类"看得见但不挡操作"的收尾，排到首帧之后再做
+        try:
+            root.after(80, self._late_chrome)
+        except Exception:
+            note_swallowed("reveal shell late chrome")
+
+    def _late_chrome(self):
+        """首帧之后的窗口装饰：标题栏图标（约 150ms）等。"""
+        try:
+            apply_window_icon(self.root, root=True)
+        except Exception:
+            note_swallowed("late icon")
+        if str(os.environ.get("IMPOR_NO_RUNNER", "")).strip() in ("", "0"):
+            threading.Thread(target=self._warm_runner, daemon=True).start()
+
+    def _warm_runner(self):
+        """后台确认常驻执行器在不在，不在就拉一个，省掉第一次点运行的 1.5s 冷启动。"""
+        try:
+            from .editor_runtime import runner_connect, runner_spawn
+            if runner_connect(0.25) is None:
+                runner_spawn()
+        except Exception as exc:
+            note_swallowed("editor.warm_runner", exc)
 
     def _finish_startup(self):
         if self._startup_done:
@@ -681,8 +753,8 @@ class App(EditorGroupsMixin, PanelsMixin, RuntimeMixin):
             self._tick_memory()
             self._after_safe(30000, self._autosave_tick)
             self._after_safe(3000, self._recovery_tick)
-            self._file_mtimes = {}
-            self._external_warned = set()
+            self._file_mtimes = getattr(self, "_file_mtimes", {})
+            self._external_warned = getattr(self, "_external_warned", set())
             self.root.after(1200, self._watch_files)
         elif stage == 3:
             try:
@@ -760,11 +832,27 @@ class App(EditorGroupsMixin, PanelsMixin, RuntimeMixin):
         if getattr(self, "_building_bottom", False):
             return self.bottom
         self._building_bottom = True
+        # 5.17.3：底部面板是延迟创建的，如果用户在它建好之前就点了运行，
+        # 前几行输出会写进马上就要被换掉的旧 Text 里（表现为「跑完了面板却是空的」）。
+        # 建新面板时把旧内容搬过来。
+        prev_text = ""
+        prev = getattr(self, "out", None)
+        if prev is not None:
+            try:
+                prev_text = prev.get("1.0", tk.END)
+            except Exception:
+                prev_text = ""
         try:
             self.bottom = tk.Frame(self.center, bg=THEME["panel"])
             self._build_bottom(self.bottom)
             self.center.add(self.bottom, height=230, minsize=120)
             self._bottom_ready = True
+            if prev_text.strip():
+                try:
+                    self.out.insert("1.0", prev_text)
+                    self.out.see(tk.END)
+                except Exception:
+                    note_swallowed("editor.ensure_bottom carry over")
             self.show_bottom(self._bottom_kind if hasattr(self, "_bottom_kind") else "out")
         finally:
             self._building_bottom = False
@@ -1068,29 +1156,82 @@ class App(EditorGroupsMixin, PanelsMixin, RuntimeMixin):
 
         tk.Frame(bar, bg=THEME["border"], width=1).pack(side=tk.LEFT, fill=tk.Y, padx=13, pady=13)
 
-        for text, cb in (("新建", lambda: self.open_new_tab()),
-                         ("打开", self.open_file),
-                         ("保存", self.save_file)):
-            FlatButton(bar, text, command=cb).pack(side=tk.LEFT, padx=2, pady=11)
+        # 5.17.3：左组按钮合并到一个 Canvas（原来是 5 个独立 Canvas 控件），
+        # 拖窗口时 Tk 只需要给这一个 Canvas 换尺寸。
+        self.tb_left = ButtonBar(bar, height=30, bg=THEME["titlebar"])
+        self.tb_left.pack(side=tk.LEFT, pady=11)
+        self.tb_left.add("新建", command=lambda: self.open_new_tab())
+        self.tb_left.add("打开", command=self.open_file)
+        self.tb_left.add("保存", command=self.save_file)
         tk.Frame(bar, bg=THEME["border"], width=1).pack(side=tk.LEFT, fill=tk.Y, padx=9, pady=13)
 
-        self.btn_run = FlatButton(bar, "\u25b6 运行", command=self.run_code, kind="success", width=90)
-        self.btn_run.pack(side=tk.LEFT, padx=2, pady=11)
-        self.btn_build = FlatButton(bar, "\u26a1 构建", command=self.build_exe, kind="primary", width=90)
-        self.btn_build.pack(side=tk.LEFT, padx=2, pady=11)
+        self.btn_run = self.tb_left.add("\u25b6 运行", command=self.run_code,
+                                        kind="success", width=90)
+        self.btn_build = self.tb_left.add("\u26a1 构建", command=self.build_exe,
+                                          kind="primary", width=90)
 
         right = tk.Frame(bar, bg=THEME["titlebar"])
         right.pack(side=tk.RIGHT, padx=12)
-        self.btn_lang = FlatButton(right, i18n.button_label(), command=self.show_language_menu,
-                                   width=82)
-        self.btn_lang.pack(side=tk.RIGHT, padx=4, pady=11)
-        FlatButton(right, "⌘ 命令面板", command=self.open_palette, width=112).pack(side=tk.RIGHT, padx=4, pady=11)
-        FlatButton(right, "内核3.0 预览", command=self.launch_kernel3_preview,
-                   width=104).pack(side=tk.RIGHT, padx=4, pady=11)
-        self.btn_sandbox = FlatButton(right, "沙盒: 关", command=self.toggle_sandbox, width=84)
-        self.btn_sandbox.pack(side=tk.RIGHT, padx=4, pady=11)
-        self.btn_debug = FlatButton(right, "调试: 关", command=self.toggle_debug, width=84)
-        self.btn_debug.pack(side=tk.RIGHT, padx=4, pady=11)
+        # 右组同理：6 个按钮一个 Canvas。顺序按视觉从左到右排（原来用 pack(RIGHT) 反着塞）。
+        self.tb_right = ButtonBar(right, height=30, bg=THEME["titlebar"])
+        self.tb_right.pack()
+        self.btn_debug = self.tb_right.add("调试: 关", command=self.toggle_debug, width=84)
+        self.btn_sandbox = self.tb_right.add("沙盒: 关", command=self.toggle_sandbox, width=84)
+        self.tb_right.add("内核3.0 预览", command=self.launch_kernel3_preview, width=104)
+        self.tb_right.add("\u2318 命令面板", command=self.open_palette, width=112)
+        self.btn_font = self.tb_right.add("字体", command=self.show_font_menu, width=64)
+        self.btn_lang = self.tb_right.add(i18n.button_label(), command=self.show_language_menu,
+                                          width=82)
+
+    # ---------- 字体 ----------
+    def show_font_menu(self):
+        """「字体」按钮：字号快调（9–18），当前档打勾，改完立即生效并记住。"""
+        menu = tk.Menu(self.root, tearoff=0, bg=THEME["panel"], fg=THEME["fg"],
+                       activebackground=THEME["accent_soft"],
+                       activeforeground=THEME["fg_bright"])
+        menu.add_command(label="放大 (Ctrl+=)", command=lambda: self.set_font_size(self.font_size + 1))
+        menu.add_command(label="缩小 (Ctrl+-)", command=lambda: self.set_font_size(self.font_size - 1))
+        menu.add_separator()
+        for size in range(9, 19):
+            mark = "✓ " if size == self.font_size else "   "
+            menu.add_command(label=mark + "字号 %d" % size,
+                             command=lambda s=size: self.set_font_size(s))
+        try:
+            x = self.btn_font.winfo_rootx()
+            y = self.btn_font.winfo_rooty() + self.btn_font.winfo_height() + 4
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+
+    def set_font_size(self, size):
+        """统一入口：改字号 → 刷标签/行号/缩略图 → 写配置。"""
+        try:
+            size = max(9, min(18, int(size)))
+        except Exception:
+            return
+        if size == self.font_size:
+            return
+        self.font_size = size
+        self.cfg["font_size"] = size
+        for pane in list(getattr(self, "panes", []) or []):
+            try:
+                pane.text.configure(font=(self.mono, size))
+                pane._configure_tags()
+                pane.highlight()
+                pane.redraw_lineno()
+                mm = getattr(pane, "minimap", None)
+                if mm is not None:
+                    mm.redraw_map()
+            except Exception:
+                pass
+        try:
+            self._save_config()
+        except Exception:
+            pass
+        try:
+            self.toast("字号 %d" % size, "ok")
+        except Exception:
+            pass
 
     # ---------- 界面语言 ----------
     def show_language_menu(self):
@@ -1143,7 +1284,23 @@ class App(EditorGroupsMixin, PanelsMixin, RuntimeMixin):
             return True
 
     def _build_trust_bar(self):
-        """未信任工作区的受限模式横幅；不阻断浏览，只阻断执行类操作。"""
+        """未信任工作区的受限模式横幅；不阻断浏览，只阻断执行类操作。
+
+        启动优化：工作区已信任时这条横幅建完就立刻 grid_remove，白花约 90ms，
+        所以改成「没信任才建」，信任状态下 trust_bar 保持 None。
+        """
+        self.trust_bar = None
+        self.trust_label = None
+        if getattr(self, "workspace_trusted", False):
+            return None
+        return self._create_trust_bar()
+
+    def _ensure_trust_bar(self):
+        if getattr(self, "trust_bar", None) is None:
+            self._create_trust_bar()
+        return self.trust_bar
+
+    def _create_trust_bar(self):
         self.trust_bar = tk.Frame(self.root, bg=THEME["panel_alt"], height=30)
         self.trust_bar.grid(row=1, column=0, sticky="ew")
         self.trust_bar.grid_propagate(False)
@@ -1156,12 +1313,15 @@ class App(EditorGroupsMixin, PanelsMixin, RuntimeMixin):
         FlatButton(self.trust_bar, "信任此工作区", command=self.trust_current_workspace,
                    kind="primary", width=104, height=22).pack(side=tk.RIGHT, padx=10, pady=4)
         self.trust_bar.grid_remove()
+        return self.trust_bar
 
     def _apply_workspace_trust(self):
         try:
             if self.workspace_trusted:
-                self.trust_bar.grid_remove()
+                if getattr(self, "trust_bar", None) is not None:
+                    self.trust_bar.grid_remove()
             else:
+                self._ensure_trust_bar()
                 self.trust_bar.grid()
                 self.trust_label.configure(
                     text="受限模式：%s 尚未信任，运行 / 构建 / 终端 / 项目插件已禁用"
@@ -1201,7 +1361,7 @@ class App(EditorGroupsMixin, PanelsMixin, RuntimeMixin):
         except Exception:
             pass
         try:
-            self.trust_bar.grid()
+            self._ensure_trust_bar().grid()
         except Exception:
             pass
         return False
@@ -1463,9 +1623,16 @@ class App(EditorGroupsMixin, PanelsMixin, RuntimeMixin):
                 self._external_warned.discard(path)
             except Exception:
                 pass
-        self.show_bottom("out")
-        self._set_out(f"已打开 {path}\n", "dim")
+        # 5.17.3：输出面板写入推到首帧之后，别和新文档抢第一次绘制
+        self.root.after_idle(lambda p=path: self._announce_opened(p))
         return pane
+
+    def _announce_opened(self, path):
+        try:
+            self.show_bottom("out")
+            self._set_out("已打开 %s\n" % path, "dim")
+        except Exception:
+            pass
 
     def open_file(self):
         p = filedialog.askopenfilename(filetypes=SPYP_FILETYPES, initialdir=ROOT_DIR)
@@ -1500,7 +1667,7 @@ class App(EditorGroupsMixin, PanelsMixin, RuntimeMixin):
                 except Exception:
                     pass
             try:
-                old_mtime = self._file_mtimes.get(pane.path)
+                old_mtime = getattr(self, "_file_mtimes", {}).get(pane.path)
                 disk_mtime = os.path.getmtime(pane.path)
                 if old_mtime and disk_mtime != old_mtime:
                     ans = messagebox.askyesnocancel(
@@ -1873,12 +2040,55 @@ class App(EditorGroupsMixin, PanelsMixin, RuntimeMixin):
 
     # ---------- 输出 ----------
     def _set_out(self, text, kind="info"):
-        self.out.insert(tk.END, text, kind)
-        self.out.see(tk.END)
+        """输出面板写入（合并刷新）。
+
+        脚本连着 print 时，原来每一行都 insert + see(END) 一次：500 行实测 120ms，
+        而且期间界面点不动。这里先攒进缓冲，50ms 一次性写入，同色相邻的合并成一段。
+        """
+        buf = getattr(self, "_out_buf", None)
+        if buf is None:
+            buf = self._out_buf = []
+        buf.append((text, kind))
+        if getattr(self, "_out_flush_job", None) is None:
+            try:
+                self._out_flush_job = self.root.after(50, self._flush_out)
+            except Exception:
+                self._out_flush_job = None
+                self._flush_out()
+        elif len(buf) >= 400:
+            self._flush_out()
+
+    def _flush_out(self):
+        """把缓冲的输出一次性写进面板（同色合并，尾部只 see 一次）。"""
+        job = getattr(self, "_out_flush_job", None)
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+            self._out_flush_job = None
+        buf = getattr(self, "_out_buf", None)
+        if not buf:
+            return
+        self._out_buf = []
+        merged = []
+        for text, kind in buf:
+            if merged and merged[-1][1] == kind:
+                merged[-1][0] += text
+            else:
+                merged.append([text, kind])
         win = getattr(self, "_out_win", None)
-        if win is not None and win.winfo_exists():
-            self._out_win_text.insert(tk.END, text, kind)
-            self._out_win_text.see(tk.END)
+        live = win is not None and win.winfo_exists()
+        for text, kind in merged:
+            self.out.insert(tk.END, text, kind)
+            if live:
+                self._out_win_text.insert(tk.END, text, kind)
+        try:
+            self.out.see(tk.END)
+            if live:
+                self._out_win_text.see(tk.END)
+        except Exception:
+            pass
 
     def open_out_window(self):
         """把输出弹到独立窗口，与底部输出实时同步（含颜色）。"""
@@ -1904,6 +2114,7 @@ class App(EditorGroupsMixin, PanelsMixin, RuntimeMixin):
                            ("dim", THEME["muted"])):
             txt.tag_config(tag, foreground=color)
         # 把已有输出原样复制，再按源控件的 tag 区间逐段补上颜色（内容一致，索引一一对应）
+        self._flush_out()
         txt.insert("1.0", self.out.get("1.0", "end-1c"))
         for tag_name in ("info", "ok", "err", "warn", "dim"):
             ranges = self.out.tag_ranges(tag_name)
@@ -2485,6 +2696,14 @@ class App(EditorGroupsMixin, PanelsMixin, RuntimeMixin):
             self._toast_win = None
 
     def clear_output(self):
+        # 丢掉还没刷进面板的缓冲，避免清空后又冒出旧行
+        self._out_buf = []
+        if getattr(self, "_out_flush_job", None) is not None:
+            try:
+                self.root.after_cancel(self._out_flush_job)
+            except Exception:
+                pass
+            self._out_flush_job = None
         self.out.delete("1.0", tk.END)
         self.problems.delete("1.0", tk.END)
         self.watch_tree.delete(*self.watch_tree.get_children())
@@ -6702,11 +6921,7 @@ class App(EditorGroupsMixin, PanelsMixin, RuntimeMixin):
         return pane
 
     def _zoom(self, delta):
-        self.font_size = max(9, min(18, self.font_size + delta))
-        for pane in self.panes:
-            pane.text.configure(font=(self.mono, self.font_size))
-            pane._configure_tags()
-            pane.highlight()
+        self.set_font_size(self.font_size + delta)
 
     # ---------- 关闭 ----------
     def on_close(self):
@@ -6745,7 +6960,7 @@ def _reveal_root(root):
     root.after(400, lambda: enable_dwm(root))
 
 
-_split_modules = (editor_pane, editor_dialogs, editor_groups, editor_panels, editor_runtime,
+_split_modules = (editor_pane, editor_groups, editor_panels, editor_runtime,
                   editor_widgets)
 # 5.17.0：editor_widgets 一起注入。Minimap.redraw_map 里用到了 FLOW_WORDS，
 # 之前没注入，每次 <Configure> 都抛 NameError → 每个窗口事件写一次 crash.log（约 120ms/次），

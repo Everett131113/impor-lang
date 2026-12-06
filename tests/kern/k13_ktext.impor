@@ -1,0 +1,370 @@
+// S7 · 第五刀：内核收自己的权。段表由链接器刻进映像。
+//
+// 前四刀把用户页的 W^X 做成了硬件管的事，但内核自己那块一直是 "P|RW，可执行"：
+// 因为它**不知道自己长什么样**——Multiboot 只给模块表，不给内核自己的程序头，
+// 代码到哪结束、数据从哪开始，运行时无从得知。
+//
+// 解法不是猜，是让链接器说：`link_elf32_kernel` 把三段边界写成 7 个 qword，
+// 刻在映像第 0 页 0xF00 处（第一个 PT_LOAD 必然载入，且落在 .text 之前的填充里）。
+// 内核起来读这张表，按它给自己收权：
+//
+//   .text   P,可执行,不可写      ← 代码段写不进去
+//   .rodata P,不可写,不可执行    ← 字面量段跳不进去
+//   .data   P|W,不可执行         ← 数据段跳不进去
+//
+// 然后开 CR0.WP，往 .text 写一个字节 —— 必须 #PF err=0x3。
+def kputc(c) {
+    raw {
+        var busy = 1
+        while busy == 1 {
+            if inb(0x3FD) % 64 >= 32 {
+                busy = 0
+            }
+        }
+        outb(0x3F8, c)
+    }
+}
+
+def kputs(s) {
+    raw {
+        var n = os_strlen(s)
+        var i = 0
+        while i < n {
+            outb(0x3F8, peek8(s + i))
+            i = i + 1
+        }
+    }
+}
+
+def kdig(v, p) {
+    var d = 0
+    while v >= p {
+        v = v - p
+        d = d + 1
+    }
+    if d < 10 {
+        kputc(48 + d)
+    } else {
+        kputc(55 + d)
+    }
+    return v
+}
+
+def khex(v) {
+    v = kdig(v, 0x10000000)
+    v = kdig(v, 0x1000000)
+    v = kdig(v, 0x100000)
+    v = kdig(v, 0x10000)
+    v = kdig(v, 0x1000)
+    v = kdig(v, 0x100)
+    v = kdig(v, 0x10)
+    v = kdig(v, 1)
+}
+
+def krem(a, m) {
+    while a >= m {
+        a = a - m
+    }
+    return a
+}
+
+def kquo(a, m) {
+    var q = 0
+    while a >= m {
+        a = a - m
+        q = q + 1
+    }
+    return q
+}
+
+var IDT = 0x65000
+var IDTR = 0x66000
+var SLOT_FRAME = 0x67000
+var SLOT_VEC = 0x67008
+
+// 链接器刻表的位置：base(0x100000) + 0xF00
+var SEGTAB = 0x100F00
+var SEG_MAGIC = 0x5345475441423031
+
+var PT_BASE = 0x6A000
+var PT_COUNT = 32
+var irq_probe = 0
+var probe = 0
+
+var t0 = 0
+var t1 = 0
+var r0 = 0
+var r1 = 0
+var d0 = 0
+var d1 = 0
+
+def kgate(vec, addr, attr) {
+    var lo = krem(addr, 65536)
+    var hi = kquo(addr, 65536)
+    var mid = krem(hi, 65536)
+    var high = kquo(hi, 65536)
+    var w0 = lo + 0x08 * 65536 + attr * 0x10000000000 + mid * 0x1000000000000
+    raw {
+        poke64(IDT + vec * 16, w0)
+        poke64(IDT + vec * 16 + 8, high)
+    }
+}
+
+// flags 只取低三位（P|W|U）；nx 走 PTE 高 32 位，避开 i64 字面量的坑
+def umap(addr, flags, nx) {
+    var slot = PT_BASE + kquo(addr, 0x200000) * 0x1000 + kquo(krem(addr, 0x200000), 0x1000) * 8
+    var page = addr - krem(addr, 0x1000)
+    raw {
+        poke64(slot, page + flags)
+        if nx == 1 {
+            poke32(slot + 4, 0x80000000)
+        }
+    }
+}
+
+def umap_range(a, b, flags, nx) {
+    var p = a - krem(a, 0x1000)
+    while p < b {
+        umap(p, flags, nx)
+        p = p + 0x1000
+    }
+}
+
+def p4build() {
+    var mi = 0
+    var pt = 0
+    var a = 0
+    var j = 0
+    raw {
+        poke64(0x60000, 0x61000 + 7)
+        poke64(0x61000, 0x62000 + 7)
+        while mi < PT_COUNT {
+            pt = PT_BASE + mi * 0x1000
+            a = mi * 0x200000
+            j = 0
+            while j < 512 {
+                poke64(pt + j * 8, a + 3)
+                a = a + 0x1000
+                j = j + 1
+            }
+            poke64(0x62000 + mi * 8, pt + 7)
+            mi = mi + 1
+        }
+        tlb_flush()
+    }
+}
+
+def k_irq() {
+    var frame = 0
+    var vec = 0
+    raw {
+        frame = peek64(SLOT_FRAME)
+        vec = peek64(SLOT_VEC)
+    }
+    if vec == 14 {
+        var cr2 = 0
+        var err = 0
+        var from_cs = 0
+        raw {
+            cr2 = cpu_cr2()
+            err = peek64(frame + 120)
+            from_cs = peek64(frame + 136)
+        }
+        if err == 3 {
+            kputs("k13: ring0 write to kernel .text -> #PF err=0x")
+            khex(err)
+            kputs(" cr2=0x")
+            khex(cr2)
+            kputs("\n")
+            if cr2 == t0 {
+                kputs("k13: kernel w^x closed for cpl0: ok\n")
+                raw {
+                    outb(0xF4, 0)
+                }
+            } else {
+                // 地址不是 .text 起点：说明开到一半就有别的东西在写只读页了，
+                // cr2 会把那个"别的东西"指出来，别当成成功。
+                kputs("k13: FAILED — 撞的不是 .text 起点\n")
+                raw {
+                    outb(0xF4, 7)
+                }
+            }
+            while 1 {
+            }
+        }
+        kputs("k13: unexpected pf err=0x")
+        khex(err)
+        kputs(" cr2=0x")
+        khex(cr2)
+        kputs(" cs=0x")
+        khex(from_cs)
+        kputs("\n")
+        raw {
+            outb(0xF4, 9)
+        }
+        while 1 {
+        }
+    }
+    kputs("unexpected vector ")
+    khex(vec)
+    kputs("\n")
+    raw {
+        outb(0xF4, 3)
+    }
+    while 1 {
+    }
+}
+
+if irq_probe == 1 {
+    k_irq()
+}
+
+raw {
+    kgate(8, isr_addr(8), 0x8E)
+    kgate(13, isr_addr(13), 0x8E)
+    kgate(14, isr_addr(14), 0x8E)
+    kgate(32, isr_addr(32), 0x8E)
+    poke16(IDTR, 4095)
+    poke64(IDTR + 2, IDT)
+    lidt(IDTR)
+}
+
+// PIC 重映射并全屏蔽：默认 IRQ0 就是 vector 8
+raw {
+    outb(0x20, 0x11)
+    outb(0xA0, 0x11)
+    outb(0x21, 0x20)
+    outb(0xA1, 0x28)
+    outb(0x21, 0x04)
+    outb(0xA1, 0x02)
+    outb(0x21, 0x01)
+    outb(0xA1, 0x01)
+    outb(0x21, 0xFF)
+    outb(0xA1, 0xFF)
+}
+
+raw {
+    p4build()
+}
+
+// ---- 读链接器刻的段表 ----
+var magic = 0
+raw {
+    magic = peek64(SEGTAB)
+}
+if magic != SEG_MAGIC {
+    kputs("k13: FAILED — 映像里没有段表，magic=0x")
+    khex(magic)
+    kputs("\n")
+    raw {
+        outb(0xF4, 4)
+    }
+    while 1 {
+    }
+}
+
+raw {
+    t0 = peek64(SEGTAB + 8)
+    t1 = peek64(SEGTAB + 16)
+    r0 = peek64(SEGTAB + 24)
+    r1 = peek64(SEGTAB + 32)
+    d0 = peek64(SEGTAB + 40)
+    d1 = peek64(SEGTAB + 48)
+}
+
+kputs("k13: segtab ok\n")
+kputs("k13: .text   0x")
+khex(t0)
+kputs("-0x")
+khex(t1)
+kputs("\nk13: .rodata 0x")
+khex(r0)
+kputs("-0x")
+khex(r1)
+kputs("\nk13: .data   0x")
+khex(d0)
+kputs("-0x")
+khex(d1)
+kputs("\n")
+
+// 三段必须首尾相接、页对齐——不页对齐就表达不成页权限，
+// 那说明链接器的 _align 没生效，这时候硬收权只会收错页。
+raw {
+    probe = 0
+    if t1 == r0 {
+        if r1 == d0 {
+            if krem(t0, 0x1000) == 0 {
+                if krem(t1, 0x1000) == 0 {
+                    if krem(d1, 0x1000) == 0 {
+                        probe = 1
+                    }
+                }
+            }
+        }
+    }
+}
+if probe != 1 {
+    kputs("k13: FAILED — 段边界不是页对齐/不连续\n")
+    raw {
+        outb(0xF4, 5)
+    }
+    while 1 {
+    }
+}
+
+// ---- 给自己收权 ----
+raw {
+    umap_range(t0, t1, 1, 0)       // .text   : P，可执行，不可写
+    umap_range(r0, r1, 1, 1)       // .rodata : P，不可写，不可执行
+    umap_range(d0, d1, 3, 1)       // .data   : P|W，不可执行
+    // 内核自己的数据区也一并收：栈、页表区、FXSAVE、ring3 栈槽都不该能执行
+    umap_range(0x3F0000, 0x400000, 3, 1)
+    umap_range(0x60000, 0x6A000, 3, 1)
+    umap_range(0x540000, 0x541000, 3, 1)
+    umap_range(0x5A0000, 0x5B0000, 3, 1)
+    tlb_flush()
+}
+kputs("k13: reclaimed: .text r-x, .rodata r-nx, .data rw-nx, kernel data nx\n")
+
+// ---- 开 WP，然后证明三件事 ----
+var cr0 = 0
+raw {
+    cr0 = cpu_wp_on()
+}
+kputs("k13: cr0=0x")
+khex(cr0)
+kputs(" (wp=1)\n")
+
+// 1) 还能读 .rodata（kputs 读的就是它）——上面每一行都是证据
+// 2) 还能写 .data：全局量 + 一块内核 RW 页
+probe = 0
+probe = 0x5A5A
+raw {
+    poke8(0x6FE00, 0x41)
+    if peek8(0x6FE00) == 0x41 {
+        if probe == 0x5A5A {
+            probe = 0x77
+        }
+    }
+}
+if probe != 0x77 {
+    kputs("k13: FAILED — 收权之后内核连自己的数据都写不了\n")
+    raw {
+        outb(0xF4, 6)
+    }
+    while 1 {
+    }
+}
+kputs("k13: kernel still reads .rodata and writes .data: ok\n")
+
+// 3) 往 .text 写 —— 必须 #PF
+kputs("k13: now ring0 writes its own .text ...\n")
+raw {
+    poke8(t0, 0x90)
+}
+kputs("k13: FAILED — ring0 wrote kernel .text\n")
+raw {
+    outb(0xF4, 1)
+}
+while 1 {
+}

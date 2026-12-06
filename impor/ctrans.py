@@ -907,6 +907,24 @@ RUNTIME_C = _load_runtime_c()
 
 
 
+# ---------------- C 符号名转写 ----------------
+def _csym(name):
+    """Impor 类名 → 合法 C 符号名（5.17.2）。
+
+    中文类名（`class 计算器`）原来直接拼进 `mt_计算器/ci_计算器` 这类 C 标识符，
+    gcc 会报 "stray '\\350' in program"——脚本没错，报错却像语法错。
+    这里把非 ASCII 字符逐个转成 `_u<码点>_`，一个类名对应一个稳定符号；
+    显示名仍保留在 ClassInfo 的 name/disp 字段里，错误信息照旧是中文类名。
+    """
+    out = []
+    for ch in str(name):
+        if ch.isascii() and (ch.isalnum() or ch == "_"):
+            out.append(ch)
+        else:
+            out.append("_u%x_" % ord(ch))
+    return "".join(out) or "_"
+
+
 # ---------------- C 字符串字面量转义 ----------------
 def c_escape_str(text):
     """Impor 字符串值 → C 字符串字面量（UTF-8 中文直接保留）。"""
@@ -983,6 +1001,16 @@ class CGen:
         self._arg_seq += 1
         arr = "_ia%d" % self._arg_seq
         return arr, len(args)
+
+    def _arg_seq_init(self, arr, args):
+        """按源码顺序逐个求值的初始化语句（5.17.1）。
+
+        C99 花括号初始化列表、以及函数实参，求值顺序都是“未指定”，
+        gcc 在 x86-64 上实际按从右到左求值，于是 `f(g(1), g(2))` 会先跑 g(2)。
+        解释器是严格的从左到右，两边就不一致了。这里改成一条条赋值语句，
+        语句顺序在 C 里是有保证的，三个后端从此同序。
+        """
+        return " ".join("%s[%d] = %s;" % (arr, i, e) for i, e in enumerate(args))
 
     # ---- 命名 ----
     def _gname(self, name):
@@ -1477,25 +1505,27 @@ class CGen:
                 out.extend(self._gen_method(cls.cls_name, mname, params, body))
         for cls in self.classes:
             cn = cls.cls_name
+            cs = _csym(cn)   # 5.17.2：C 符号只能用 ASCII，中文类名要转写
             out.append("")
-            out.append("static const Method mt_%s[] = {" % cn)
+            out.append("/* Impor 类：%s */" % cn)
+            out.append("static const Method mt_%s[] = {" % cs)
             for mname, params, body in self.class_methods[cn]:
                 out.append('    {"%s", %s},' % (mname, self.method_cnames[(cn, mname)]))
             out.append("    {NULL, NULL},")
             out.append("};")
             if self.class_fields[cn]:
-                out.append("static void fi_%s(Obj *o) {" % cn)
+                out.append("static void fi_%s(Obj *o) {" % cs)
                 self._cur_fn = None
                 self._cur_method_self = None
                 for fname, fexpr in self.class_fields[cn]:
                     out.append('    rt_objset(o, "%s", %s);' % (fname, self._gen_expr(fexpr)))
                 out.append("}")
             else:
-                out.append("static void fi_%s(Obj *o) { (void)o; }" % cn)
+                out.append("static void fi_%s(Obj *o) { (void)o; }" % cs)
             base = '"%s"' % cls.base_name if cls.base_name else "NULL"
             disp = getattr(cls, "orig_name", cn)
             out.append("static ClassInfo ci_%s = {%s, %s, %s, mt_%s, fi_%s};" %
-                       (cn, '"%s"' % cn, '"%s"' % disp, base, cn, cn))
+                       (cs, '"%s"' % cn, '"%s"' % disp, base, cs, cs))
         # ---- v4.2：顶层函数作为一等值（包装成统一 (env, args) 签名） ----
         if self.funcs:
             out.append("")
@@ -1656,13 +1686,18 @@ class CGen:
         for name, cname in cnames.items():
             decl = next(x for x in stmts[start:i] if x.name == name)
             init.append("%s = %s" % (cname, iexpr(decl.expr)))
-        lines = ["long long %s;" % ", ".join(init) + " /* fast-int loop */"]
+        # 5.17.4：整段包一层 C 作用域。此前两个数值快循环落在同一层会各声明一次
+        # `long long _fi0, _fi1;`，gcc 报 redefinition of '_fi0'，整份 C 编不出来，
+        # 脚本于是静默回落解释器（多循环脚本因此一直没享受到原生速度）。
+        lines = ["{ /* fast-int loop */"]
+        lines.append("long long %s;" % ", ".join(init))
         lines.append("while (%s %s %s) {" % (cond, loop.cond.op, rhs))
         for b in body:
             lines.append("    " + b)
         lines.append("}")
         for name, cname in cnames.items():
             lines.append("%s = v_int(%s);" % (self._gname(name), cname))
+        lines.append("}")
         return lines, i + 1
 
     def _gen_block(self, out, stmts, indent):
@@ -1801,7 +1836,7 @@ class CGen:
                                                    c_escape_str(n.attr_name),
                                                    self._gen_expr(n.value))]
         if t is ClassDef:
-            return ["reg_class(&ci_%s);" % n.cls_name]
+            return ["reg_class(&ci_%s);" % _csym(n.cls_name)]
         if t is ExceptionDef:
             return []  # v4.1：声明本身无代码，名字已在收集阶段登记
         if t is Raise:
@@ -1812,21 +1847,52 @@ class CGen:
 
     def _gen_print(self, n):
         from impor.ast_nodes import Str, FStr
-        out = []
         items = n.items
-        for i, e in enumerate(items):
-            if isinstance(e, Str):
-                out.append("rt_pstr(%s);" % c_escape_str(e.val))
-            elif isinstance(e, FStr):
-                out.extend(self._gen_fstr_parts(e))
-            else:
-                out.append("rt_print_val(%s);" % self._gen_expr(e))
-            if i != len(items) - 1:
-                out.append("rt_print_sep();")
         if not items:
-            out.append("rt_print_nl();")
-        else:
-            out.append("rt_print_nl();")
+            return ["rt_print_nl();"]
+        # 5.17.1：先把所有实参按源码顺序求值进临时数组，再按顺序输出。
+        # 解释器就是这个语义；原先前端边求值边打印，g(1)、g(2) 里内层的 print
+        # 会插进外层这一行中间，同一份源码在解释器和 C 后端输出不一样。
+        plan = []
+        exprs = []
+        for e in items:
+            if isinstance(e, Str):
+                plan.append(("text", e.val))
+            elif isinstance(e, FStr):
+                sub = []
+                ei = 0
+                for kind, val in e.parts:
+                    if kind == "text":
+                        sub.append(("text", val))
+                    else:
+                        sub.append(("val", len(exprs)))
+                        exprs.append(self._gen_expr(e.exprs[ei]))
+                        ei += 1
+                plan.append(("fstr", sub))
+            else:
+                plan.append(("val", len(exprs)))
+                exprs.append(self._gen_expr(e))
+        out = []
+        arr = None
+        if exprs:
+            self._arg_seq += 1
+            arr = "_pa%d" % self._arg_seq
+            out.append("Val %s[%d];" % (arr, len(exprs)))
+            out.append(" ".join("%s[%d] = %s;" % (arr, i, x)
+                                for i, x in enumerate(exprs)))
+
+        def emit(entries):
+            for kind, value in entries:
+                if kind == "text":
+                    out.append("rt_pstr(%s);" % c_escape_str(value))
+                else:
+                    out.append("rt_print_val(%s[%d]);" % (arr, value))
+
+        for i, entry in enumerate(plan):
+            emit(entry[1] if entry[0] == "fstr" else [entry])
+            if i != len(plan) - 1:
+                out.append("rt_print_sep();")
+        out.append("rt_print_nl();")
         return out
 
     def _gen_fstr_parts(self, n):
@@ -1931,18 +1997,45 @@ class CGen:
         out.append("        g_jmp_n = %s;" % tj)
         out.append("    } else {")
         out.append("        g_jmp_n = %s;" % tj)
-        if n.catch_body:
-            ev = n.err_var or "__err"
-            target = self._lname(ev) if self._cur_fn else self._gname(ev)
+        # 5.17.3：多 catch —— 按书写顺序生成 if / else if / else 链。
+        # 解释器的匹配语义是"第一个类型相符的生效，通配 catch e {} 兜底"，
+        # 这里逐个 rt_err_matches 探测，顺序与解释器一致；全都不符才置 _rh 重抛。
+        # 通配 catch 之后的分支永远走不到，直接截断，与解释器行为一致。
+        handlers = getattr(n, "handlers", None) or []
+        if not handlers and n.catch_body:
+            handlers = [(n.err_type, n.err_var or "__err", n.catch_body)]
+        if handlers:
+            ev0 = handlers[0][1] or "__err"
+            target = self._lname(ev0) if self._cur_fn else self._gname(ev0)
             out.append("        Val %s = rt_err_obj();" % target)
-            if n.err_type:
-                out.append("        if (rt_err_matches(%s)) {" % c_escape_str(n.err_type))
-                self._gen_block(out, n.catch_body, indent=3)
+            effective, wildcard = [], None
+            for et, ev, body in handlers:
+                if et is None:
+                    wildcard = (ev or "__err", body)
+                    break
+                effective.append((et, ev or "__err", body))
+            for i, (et, ev, body) in enumerate(effective):
+                kw = "if" if i == 0 else "} else if"
+                out.append("        %s (rt_err_matches(%s)) {" % (kw, c_escape_str(et)))
+                bind = self._lname(ev) if self._cur_fn else self._gname(ev)
+                if bind != target:
+                    out.append("            Val %s = %s;" % (bind, target))
+                self._gen_block(out, body, indent=3)
+            if wildcard is not None:
+                wev, wbody = wildcard
+                wdepth = 3 if effective else 2
+                if effective:
+                    out.append("        } else {")
+                bind = self._lname(wev) if self._cur_fn else self._gname(wev)
+                if bind != target:
+                    out.append("    " * wdepth + "Val %s = %s;" % (bind, target))
+                self._gen_block(out, wbody, indent=wdepth)
+                if effective:
+                    out.append("        }")
+            elif effective:
                 out.append("        } else {")
                 out.append("            %s = 1;" % rh)
                 out.append("        }")
-            else:
-                self._gen_block(out, n.catch_body, indent=2)
         else:
             out.append("        %s = 1;" % rh)
         out.append("    }")
@@ -2091,8 +2184,8 @@ class CGen:
             if not args:
                 return "rt_new(%s, NULL, 0)" % c_escape_str(n.cls_name)
             arr, cnt = self._arg_array(args)
-            return ("({ Val %s[%d] = {%s}; rt_new(%s, %s, %d); })" %
-                    (arr, cnt, ", ".join(args), c_escape_str(n.cls_name), arr, cnt))
+            return ("({ Val %s[%d]; %s rt_new(%s, %s, %d); })" %
+                    (arr, cnt, self._arg_seq_init(arr, args), c_escape_str(n.cls_name), arr, cnt))
         if t is SuperCall:
             raise UnsupportedFeature(
                 "super() 只能用于方法调用 super().方法()", n.lineno, n.col)
@@ -2306,15 +2399,15 @@ class CGen:
                         self._cur_method_self, c_escape_str(self._cur_cls),
                         c_escape_str(cal.attr_name))
                 arr, cnt = self._arg_array(args)
-                return ("({ Val %s[%d] = {%s}; rt_supercall(%s.o, %s, %s, %s, %d); })" % (
-                    arr, cnt, ", ".join(args), self._cur_method_self,
+                return ("({ Val %s[%d]; %s rt_supercall(%s.o, %s, %s, %s, %d); })" % (
+                    arr, cnt, self._arg_seq_init(arr, args), self._cur_method_self,
                     c_escape_str(self._cur_cls), c_escape_str(cal.attr_name), arr, cnt))
             obj = self._gen_expr(cal.obj_expr)
             if not args:
                 return "rt_method(%s, %s, NULL, 0)" % (obj, c_escape_str(cal.attr_name))
             arr, cnt = self._arg_array(args)
-            return ("({ Val %s[%d] = {%s}; rt_method(%s, %s, %s, %d); })" % (
-                arr, cnt, ", ".join(args), obj, c_escape_str(cal.attr_name), arr, cnt))
+            return ("({ Val %s[%d]; %s rt_method(%s, %s, %s, %d); })" % (
+                arr, cnt, self._arg_seq_init(arr, args), obj, c_escape_str(cal.attr_name), arr, cnt))
         if not isinstance(cal, Var):
             raise UnsupportedFeature("仅支持直接函数调用（不支持属性/索引调用）",
                                      n.lineno, n.col)
@@ -2381,8 +2474,8 @@ class CGen:
             if not args:
                 return "rt_call(%s, NULL, 0)" % target
             arr, cnt = self._arg_array(args)
-            return ("({ Val %s[%d] = {%s}; rt_call(%s, %s, %d); })" %
-                    (arr, cnt, ", ".join(args), target, arr, cnt))
+            return ("({ Val %s[%d]; %s rt_call(%s, %s, %d); })" %
+                    (arr, cnt, self._arg_seq_init(arr, args), target, arr, cnt))
         raise UnsupportedFeature("未定义函数：%s" % name, n.lineno, n.col)
 
     def _gen_fstr_expr(self, n):
@@ -2479,6 +2572,10 @@ def c_transpile(ast_node, source_name=None, stats=None, source_lines=None,
     gen.source_name = source_name
     gen.emit_main = emit_main
     c = gen.gen_program(ast_node)
+    # 5.17.5 试验结论（未采用）：按可达性裁剪运行库能把 4099 行压到 2203 行，
+    # 但 cc1 时间 2813 ms → 2847 ms —— 本机编译耗时由 gcc 进程与杀软扫描的地板
+    # 决定，与代码量几乎无关。裁剪只会引入风险，不带来收益，故不启用。
+    # 原始实现留在 docs 说明里；要重试先给 gcc 目录加白名单再测。
     if stats is not None:
         stats["exports"] = list(gen.exports)
         mono = getattr(gen, "mono", None) or {}

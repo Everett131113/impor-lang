@@ -1,0 +1,392 @@
+// S7 · 第三刀：4 KB 页粒度 + 每段自己的 R/W/X（W^X）。
+//
+// k10 把真实产物跑起来了，但权限是"整片 2 MB 页开给用户"——一个 2 MB 页里同时住着
+// 产物段、FXSAVE 区、ring3 栈顶槽，谁都能读写谁。那不是"加载器"，那是"把字节拷进去"。
+//
+// 这一刀换成 4 KB 叶子 PTE，并且**从反面证明**权限真的生效：
+//   1. 代码页（R+X）：往里面写一个字节 → #PF，err=0x7（P|W|U，I/D=0）
+//   2. 数据页（RW+NX）：跳进去取指 → #PF，err=0x15（P|U|I/D，W=0）
+// 两个 err 的差别本身就是证据：一个是"写不许"、一个是"取指不许"，硬件分得很清楚。
+//
+// 第一次 #PF 之后不是停机，而是改帧里的 RIP 跳到第二段代码——同一个进程里连着演两次，
+// 这才叫"保护是常态"，而不是"崩了就算数"。
+def kputc(c) {
+    raw {
+        var busy = 1
+        while busy == 1 {
+            if inb(0x3FD) % 64 >= 32 {
+                busy = 0
+            }
+        }
+        outb(0x3F8, c)
+    }
+}
+
+def kputs(s) {
+    raw {
+        var n = os_strlen(s)
+        var i = 0
+        while i < n {
+            outb(0x3F8, peek8(s + i))
+            i = i + 1
+        }
+    }
+}
+
+def kdig(v, p) {
+    var d = 0
+    while v >= p {
+        v = v - p
+        d = d + 1
+    }
+    if d < 10 {
+        kputc(48 + d)
+    } else {
+        kputc(55 + d)
+    }
+    return v
+}
+
+def khex(v) {
+    v = kdig(v, 0x10000000)
+    v = kdig(v, 0x1000000)
+    v = kdig(v, 0x100000)
+    v = kdig(v, 0x10000)
+    v = kdig(v, 0x1000)
+    v = kdig(v, 0x100)
+    v = kdig(v, 0x10)
+    v = kdig(v, 1)
+}
+
+def krem(a, m) {
+    while a >= m {
+        a = a - m
+    }
+    return a
+}
+
+def kquo(a, m) {
+    var q = 0
+    while a >= m {
+        a = a - m
+        q = q + 1
+    }
+    return q
+}
+
+var IDT = 0x65000
+var IDTR = 0x66000
+var SLOT_FRAME = 0x67000
+var SLOT_VEC = 0x67008
+var CUR_SLOT = 0x67010
+var KSP = 0x67020
+var GDT = 0x68000
+var GDTR = 0x68500
+var TSS = 0x69000
+
+// 四个页，四种权限，正好一页一种
+var CODE = 0x400000       // R+X ：blob1 在 +0，blob2 在 +0x20
+var RODATA = 0x401000     // R   ：blob1 要往里写，必须被拦住
+var DATA = 0x402000       // RW  ：里面躺着 mov eax,1 / ret，跳进去必须被拦住
+var USTACK = 0x403000     // RW  ：用户栈（同样 NX——栈上不该有能执行的字节）
+var USTACK_TOP = 0x404000
+
+var KSTACK3 = 0x5A0000
+var PT_BASE = 0x6A000
+var PT_COUNT = 32
+var stage = 0
+var irq_probe = 0
+var cur = 0
+
+def kgate(vec, addr, attr) {
+    var lo = krem(addr, 65536)
+    var hi = kquo(addr, 65536)
+    var mid = krem(hi, 65536)
+    var high = kquo(hi, 65536)
+    var w0 = lo + 0x08 * 65536 + attr * 0x10000000000 + mid * 0x1000000000000
+    raw {
+        poke64(IDT + vec * 16, w0)
+        poke64(IDT + vec * 16 + 8, high)
+    }
+}
+
+// 铺一条指令流（这个后端没有内联汇编块，只能一个个字节写）
+def p8(v) {
+    raw {
+        poke8(cur, v)
+    }
+    cur = cur + 1
+}
+
+// mov rax,231 / xor edi,edi / syscall / jmp $
+// stage 0 走通就是"写进了只读页"，stage 1 走通就是"从 NX 页取指成功"，都算失败
+def emit_bail() {
+    p8(0x48)
+    p8(0xC7)
+    p8(0xC0)
+    p8(0xE7)
+    p8(0x00)
+    p8(0x00)
+    p8(0x00)
+    p8(0x31)
+    p8(0xFF)
+    p8(0x0F)
+    p8(0x05)
+    p8(0xEB)
+    p8(0xFE)
+}
+
+// ---- 4 KB 叶子 ----
+def umap(addr, flags, nx) {
+    var slot = PT_BASE + kquo(addr, 0x200000) * 0x1000 + kquo(krem(addr, 0x200000), 0x1000) * 8
+    var page = addr - krem(addr, 0x1000)
+    raw {
+        poke64(slot, page + flags)
+        if nx == 1 {
+            poke32(slot + 4, 0x80000000)
+        }
+    }
+}
+
+// 0..64 MB 从 2 MB 大页换 4 KB 页：先填满 PT、再翻 PD。
+// 翻的那一瞬间 TLB 里还是老的 2 MB 项，新旧映射指向同一片物理内存，正在跑的代码不会踩空。
+def p4build() {
+    var mi = 0
+    var pt = 0
+    var a = 0
+    var j = 0
+    raw {
+        poke64(0x60000, 0x61000 + 7)           // PML4[0] → PDPT，P|RW|U
+        poke64(0x61000, 0x62000 + 7)           // PDPT[0] → PD，  P|RW|U
+        while mi < PT_COUNT {
+            pt = PT_BASE + mi * 0x1000
+            a = mi * 0x200000
+            j = 0
+            while j < 512 {
+                poke64(pt + j * 8, a + 3)      // 内核页：P|RW，U=0，可执行
+                a = a + 0x1000
+                j = j + 1
+            }
+            poke64(0x62000 + mi * 8, pt + 7)   // P|RW|U：门禁在叶子上
+            mi = mi + 1
+        }
+        tlb_flush()
+    }
+}
+
+def k_irq() {
+    var frame = 0
+    var vec = 0
+    raw {
+        frame = peek64(SLOT_FRAME)
+        vec = peek64(SLOT_VEC)
+    }
+    if vec == 14 {
+        var cr2 = 0
+        var err = 0
+        var from_cs = 0
+        raw {
+            cr2 = cpu_cr2()
+            err = peek64(frame + 120)
+            from_cs = peek64(frame + 136)
+        }
+        if krem(from_cs, 4) != 3 {
+            kputs("wx: fault from non-ring3, cs=0x")
+            khex(from_cs)
+            kputs("\n")
+            raw {
+                outb(0xF4, 6)
+            }
+            while 1 {
+            }
+        }
+        if stage == 0 {
+            if err == 7 {
+                kputs("wx[1] write to r-x page -> #PF err=0x")
+                khex(err)
+                kputs(" cr2=0x")
+                khex(cr2)
+                kputs("\n")
+                stage = 1
+                raw {
+                    // 不重试那条写指令，直接改帧里的 RIP 跳到第二段代码：
+                    // 同一进程里再演一次"从 NX 页取指"
+                    poke64(frame + 128, CODE + 0x20)
+                }
+                return frame
+            }
+            kputs("wx[1] unexpected err=0x")
+            khex(err)
+            kputs(" cr2=0x")
+            khex(cr2)
+            kputs("\n")
+            raw {
+                outb(0xF4, 9)
+            }
+            while 1 {
+            }
+        }
+        if err == 0x15 {
+            kputs("wx[2] exec from nx page -> #PF err=0x")
+            khex(err)
+            kputs(" cr2=0x")
+            khex(cr2)
+            kputs("\n")
+            kputs("wx: w^x enforced at cpl3: ok\n")
+            raw {
+                outb(0xF4, 0)
+            }
+            while 1 {
+            }
+        }
+        kputs("wx[2] unexpected err=0x")
+        khex(err)
+        kputs(" cr2=0x")
+        khex(cr2)
+        kputs("\n")
+        raw {
+            outb(0xF4, 9)
+        }
+        while 1 {
+        }
+    }
+    // SYSCALL 入口桩也走这里：两条"不该发生的路"跑到这里就是保护没生效
+    if vec == 129 {
+        kputs("wx: FAILED stage ")
+        khex(stage)
+        kputs(" — 不该发生的内存访问没有触发 #PF\n")
+        raw {
+            outb(0xF4, 1)
+        }
+        while 1 {
+        }
+    }
+    kputs("unexpected vector ")
+    khex(vec)
+    kputs("\n")
+    raw {
+        outb(0xF4, 3)
+    }
+    while 1 {
+    }
+}
+
+if irq_probe == 1 {
+    k_irq()
+}
+
+raw {
+    kgate(8, isr_addr(8), 0x8E)
+    kgate(13, isr_addr(13), 0x8E)
+    kgate(14, isr_addr(14), 0x8E)
+    kgate(32, isr_addr(32), 0x8E)
+    kgate(128, isr_addr(128), 0xEE)
+    poke16(IDTR, 4095)
+    poke64(IDTR + 2, IDT)
+    lidt(IDTR)
+}
+
+raw {
+    poke64(GDT + 0x00, 0)
+    poke64(GDT + 0x08, 0x00AF9A000000FFFF)
+    poke64(GDT + 0x10, 0x00CF92000000FFFF)
+    poke64(GDT + 0x18, 0x00AFFA000000FFFF)
+    poke64(GDT + 0x20, 0x00CFF2000000FFFF)
+    poke64(GDT + 0x28, 0x0000890690000067)
+    poke64(GDT + 0x30, 0)
+    poke16(GDTR, 55)
+    poke64(GDTR + 2, GDT)
+}
+
+raw {
+    var i = 0
+    while i < 13 {
+        poke64(TSS + i * 8, 0)
+        i = i + 1
+    }
+    poke32(TSS + 4, KSTACK3)
+    poke16(TSS + 102, 104)
+    poke64(CUR_SLOT, 1)
+}
+
+raw {
+    lgdt(GDTR)
+    ltr(0x28)
+    poke64(KSP, KSTACK3)
+    p4build()
+}
+
+raw {
+    var entry = syscall_enable()
+    kputs("wx: syscall entry=0x")
+    khex(entry)
+    kputs("\n")
+}
+
+// PIC 重映射并全屏蔽：默认 IRQ0 就是 vector 8，进 ring3 后会被它冒充成"双故障"
+raw {
+    outb(0x20, 0x11)
+    outb(0xA0, 0x11)
+    outb(0x21, 0x20)
+    outb(0xA1, 0x28)
+    outb(0x21, 0x04)
+    outb(0xA1, 0x02)
+    outb(0x21, 0x01)
+    outb(0xA1, 0x01)
+    outb(0x21, 0xFF)
+    outb(0xA1, 0xFF)
+}
+
+// ---- 四个页的权限：一页一种 ----
+raw {
+    umap(CODE, 5, 0)              // R+X
+    umap(RODATA, 5, 1)            // R，不可执行
+    umap(DATA, 7, 1)              // RW，不可执行
+    umap(USTACK, 7, 1)            // RW，不可执行
+    tlb_flush()
+}
+
+// ---- 两段代码 ----
+raw {
+    // blob1：往只读页写一个字节
+    cur = CODE
+    p8(0xB8)
+    p8(0x00)
+    p8(0x10)
+    p8(0x40)
+    p8(0x00)                      // mov eax, 0x401000
+    p8(0xC6)
+    p8(0x00)
+    p8(0x41)                      // mov byte [rax], 0x41
+    emit_bail()
+
+    // blob2：跳到数据页去取指
+    cur = CODE + 0x20
+    p8(0xB8)
+    p8(0x00)
+    p8(0x20)
+    p8(0x40)
+    p8(0x00)                      // mov eax, 0x402000
+    p8(0xFF)
+    p8(0xD0)                      // call rax
+    emit_bail()
+
+    // 数据页里放一段"合法机器码"：能取指就一定能跑回来，那就说明 NX 没生效
+    poke8(DATA, 0xB8)
+    poke8(DATA + 1, 0x01)
+    poke8(DATA + 2, 0x00)
+    poke8(DATA + 3, 0x00)
+    poke8(DATA + 4, 0x00)
+    poke8(DATA + 5, 0xC3)         // mov eax,1 / ret
+}
+
+kputs("wx: 4k pages, code r+x / rodata r / data rw+nx, dropping to cpl3 ...\n")
+
+raw {
+    enter_user(CODE, USTACK_TOP)
+}
+
+kputs("this line must never print\n")
+raw {
+    outb(0xF4, 9)
+}

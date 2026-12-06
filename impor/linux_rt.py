@@ -23,16 +23,48 @@ R10 = REG["r10"]
 # syscall 号
 SYS_READ = 0
 SYS_WRITE = 1
+SYS_OPEN = 2
+SYS_CLOSE = 3
+SYS_STAT = 4
+SYS_LSEEK = 8
 SYS_MMAP = 9
+SYS_MPROTECT = 10
+SYS_MUNMAP = 11
 SYS_EXIT = 60
-SYS_EXIT_GROUP = 233
+# x86-64 的 exit_group 是 **231**；旧值 233 是错的（该号不存在，syscall 返回
+# -ENOSYS 后继续执行，表现为"输出正确但退出时 SIGSEGV"）。S0 在真 Linux 上实跑后修正。
+SYS_EXIT_GROUP = 231
 
 # mmap 保护与标志
 PROT_READ = 1
 PROT_WRITE = 2
+PROT_EXEC = 4
 MAP_PRIVATE = 2
+MAP_SHARED = 1
 MAP_ANONYMOUS = 0x20
+# 5.20.0：装载器要用它把段铺到 p_vaddr 指定的地址上
+MAP_FIXED = 0x10
 MAP_FAILED = -1
+
+# open 的 flags（与 Linux 一致；Impor 侧用数字传给 os_open）
+O_RDONLY = 0
+O_WRONLY = 1
+O_RDWR = 2
+O_CREAT = 0x40
+O_TRUNC = 0x200
+O_APPEND = 0x400
+
+# lseek 的 whence
+SEEK_SET = 0
+SEEK_CUR = 1
+SEEK_END = 2
+
+# struct stat（x86-64）里两个真正会被读到的字段偏移。全结构 144 字节。
+# 这里只登记"离线可查、且我们对外承诺"的那几个；其余字段不承诺布局，
+# 免得把内核内部的占位槽变成语言契约。
+STAT_MODE_OFF = 24      # __mode_t（4 字节）
+STAT_SIZE_OFF = 48      # __off_t（8 字节）
+STAT_BYTES = 144
 
 
 def emit_exit(a, code):
@@ -73,4 +105,12 @@ def emit_anon_mmap(a, size_reg, prot_imm):
     a.mov_imm64(R10, MAP_PRIVATE | MAP_ANONYMOUS)
     a.mov_imm64(R8, 0xFFFFFFFFFFFFFFFF)      # fd = -1
     a.xor_rr(R9, R9)                         # offset = 0
+    a.syscall()
+
+
+def emit_munmap(a, addr_reg, len_reg):
+    """munmap(addr, len)。破坏 RAX/RDI/RSI。"""
+    a.mov_imm32(RAX, SYS_MUNMAP)
+    a.mov_rr(RDI, addr_reg)
+    a.mov_rr(RSI, len_reg)
     a.syscall()
