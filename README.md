@@ -6,10 +6,12 @@
 
 有报错、想吐槽语法、想问「这里为什么这么设计」，去 [社区](https://everett131113.github.io/impor-site/community) 说，作者本人在线回。
 
+> **源码分两处**：Python 版完整实现（本仓库）· 原生 C 核心 [impor-core](https://github.com/Everett131113/impor-core)。代码 Apache-2.0，可改可商用；「Impor」「I++」和图标是保留商标，fork 之后要改名换图标。
+
 ---
 
 
-> English: **[README.en.md](README.en.md)** · 版本 **5.36.0** · 许可 MIT · 第三方组件见 [THIRD-PARTY.md](THIRD-PARTY.md)
+> English: **[README.en.md](README.en.md)** · 版本 **5.36.0** · 代码 **Apache-2.0**（商标另计，见 [TRADEMARK.md](TRADEMARK.md)）· 第三方组件见 [THIRD-PARTY.md](THIRD-PARTY.md)
 
 ## 30 秒搞清这是什么
 
