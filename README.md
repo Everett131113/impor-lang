@@ -1,5 +1,7 @@
 # Impor (I++)
 
+> **要下载安装包、看官网？** → [Everett131113/Impor](https://github.com/Everett131113/Impor)（安装包与站点在那，本仓库只放源码）
+
 <!-- impor-community-banner -->
 
 **[▶ 在线试玩](https://everett131113.github.io/impor-site/play)** · **[50 个可以直接拷走的示例](https://everett131113.github.io/impor-site/gallery)** · **[社区讨论区](https://everett131113.github.io/impor-site/community)** — 不用装 Python，浏览器里就能跑。
